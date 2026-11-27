@@ -7,7 +7,9 @@ import assert from 'node:assert/strict'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import * as CredentialsLocalModule from '@deepseek-ai/dsh-credentials-local'
 import * as MemoryModule from '../memory/index.js'
+import { NotesError } from '../memory/notes.js'
 import { describeIndexChange, indexText } from '../memory/store.js'
 import { makeHarness } from './harness.mjs'
 
@@ -29,7 +31,7 @@ function fakeEmbedder(calls) {
     }
 }
 
-async function setup(t, { embedder = true } = {}) {
+async function setup(t, { embedder = true, memoryConfig = {} } = {}) {
     const h = await makeHarness(t, { controller: true })
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
@@ -53,7 +55,7 @@ async function setup(t, { embedder = true } = {}) {
     await h.ctx.core.sessions.assign('writer', 'worker', { by: BY })
     await h.ctx.core.sessions.assign('gardener', 'worker', { by: BY })
     await new Promise(resolve => setTimeout(resolve, 50))
-    const memoryFiber = await h.ctx.plugin(MemoryModule, {})
+    const memoryFiber = await h.ctx.plugin(MemoryModule, memoryConfig)
     t.after(() => memoryFiber.dispose())
     const endpoints = {}
     const call = async (id, name, args) => {
@@ -190,6 +192,167 @@ test('便签分本：项目会话写自己项目那本，别的项目看不到�
     assert.match(await readFile(join(content, 'notes', `${projectBook}.md`), 'utf8'), /小说的进度/)
 })
 
+/** 经真实登记路由建立可写的外部调用方；连接只承载本测试的设置路由，不连接现役。 */
+async function registerExternalFixture(t, h) {
+    const credentials = await h.ctx.plugin(CredentialsLocalModule.default ?? CredentialsLocalModule, { path: join(h.root, 'credentials.json'), dshHome: h.root, watch: false })
+    t.after(() => credentials.dispose())
+    const routes = new Map()
+    const connection = await h.ctx.plugin({
+        name: 'development_fake-notes-sample-connection',
+        apply(child) {
+            child.provide('connection', { fetch: { register: route => { routes.set(`${route.methods[0]} ${route.path}`, route); return () => routes.delete(`${route.methods[0]} ${route.path}`) } } })
+        },
+    })
+    t.after(() => connection.dispose())
+    const route = routes.get('POST /api/mind-framework/external/register')
+    assert.ok(route, '外部调用方的登记路由已装配')
+    const response = await route.fetch(new Request(`http://localhost${route.path}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'sample-notes-client', readOnly: false }),
+    }))
+    assert.equal(response.status, 200)
+    return (await response.json()).sessionId
+}
+
+const projectNotesOf = async (h, sessionId, conversation = `notes-sample-${sessionId}`) =>
+    (await h.ctx.core.segments.open(conversation, sessionId)).find(entry => entry.name === 'project-notes')?.text ?? ''
+
+/** MCP 只序列化错误文字；在同一个工具实现上另核 NotesError 的结构化 code。 */
+async function rejectsNoteWrite(h, sessionId, args, code) {
+    await assert.rejects(h.ctx.tools.get('assistant_note_write').execute(args, { agent: h.ctx.agents.get(sessionId) }), error => {
+        assert.ok(error instanceof NotesError)
+        assert.equal(error.code, code)
+        return true
+    })
+}
+
+test('中枢指定已登记项目的本子，增改删和局部编辑保留并发保护，项目会话读得到', async (t) => {
+    const { h, content, book, call } = await setup(t)
+    const target = `project-${book.id}`
+    const added = await call('main', 'assistant_note_write', { action: 'add', book: target, body: '样本项目待办甲' })
+    assert.equal(added.book, target, '中枢的 book 应指向项目本子，而不是 hub')
+    const found = await call('writer', 'assistant_notes_search', { query: '待办甲' })
+    assert.equal(found.items[0].noteId, added.noteId)
+    const updated = await call('main', 'assistant_note_write', { action: 'update', book: target, noteId: added.noteId, body: '样本项目进度乙', fileHash: found.fileHash })
+    assert.equal(updated.book, target)
+    for (const action of ['update', 'remove']) {
+        const args = { action, book: target, noteId: added.noteId, body: '不应写入', fileHash: found.fileHash }
+        const rejected = await call('main', 'assistant_note_write', args)
+        assert.match(rejected.error, /已经变了/)
+        await rejectsNoteWrite(h, 'main', args, 'REFERENCE_ERROR')
+    }
+    const another = await call('writer', 'assistant_note_write', { action: 'add', body: '另一条也有进度乙' })
+    const edited = await call('main', 'assistant_note_write', { action: 'edit', book: target, noteId: added.noteId, fileHash: updated.fileHash, edits: [{ old: '进度乙', new: '进度丙' }] })
+    assert.equal(edited.book, target, 'edit 不核过时的整本版本，只核这一条')
+    const own = await call('writer', 'assistant_notes_read', { noteId: added.noteId, fileHash: edited.fileHash })
+    assert.equal(own.text, '样本项目进度丙')
+    const mismatched = { action: 'edit', book: target, noteId: added.noteId, edits: [{ old: '进度乙', new: '不应写入' }] }
+    assert.match((await call('main', 'assistant_note_write', mismatched)).error, /old 在当前文本里找不到/)
+    await rejectsNoteWrite(h, 'main', mismatched, 'REFERENCE_ERROR')
+    const removed = await call('main', 'assistant_note_write', { action: 'remove', book: target, noteId: added.noteId, fileHash: edited.fileHash })
+    assert.equal(removed.book, target)
+    const remaining = await call('writer', 'assistant_notes_search', { query: '进度乙 进度丙' })
+    assert.deepEqual(remaining.items.map(item => item.noteId), [another.noteId], '删的只是一条，别的条不变')
+    assert.doesNotMatch(await readFile(join(content, 'notes', `${target}.md`), 'utf8'), /进度丙/)
+})
+
+test('中枢能写已存在的普通本子，不能创建未登记项目或不存在的普通本子，名字不能越目录', async (t) => {
+    const { h, content, call } = await setup(t)
+    await h.createSession('sample-loose')
+    const existing = await call('sample-loose', 'assistant_note_write', { action: 'add', body: '普通本子的样本' })
+    for (const [target, reason] of [['project-unregistered-sample', /未登记|没有登记|没有项目|未注册/], ['missing-sample-book', /不存在|没有便签本/], ['../outside', /没有便签本|本名/], ['.hidden', /没有便签本|本名/], ['nested/book', /没有便签本|本名/], ['nested\\book', /没有便签本|本名/], ['project-%ZZ', /没有便签本|未登记|编号/]]) {
+        await t.test(`拒绝目标 ${target}`, async () => {
+            const args = { action: 'add', book: target, body: '不应写入' }
+            const rejected = await call('main', 'assistant_note_write', args)
+            assert.match(rejected.error, reason)
+            await rejectsNoteWrite(h, 'main', args, 'INVALID_ARGUMENT')
+        })
+    }
+    assert.equal((await readFile(join(content, 'notes', 'hub.md'), 'utf8').catch(error => error.code === 'ENOENT' ? '' : Promise.reject(error))), '')
+    const written = await call('main', 'assistant_note_write', { action: 'add', book: existing.book, body: '中枢写已有本子' })
+    assert.equal(written.book, existing.book, '已存在的非项目本子也可写')
+})
+
+test('后台思考、交接整理、项目、team 和外部调用方不能指定别的本子，不带 book 仍写原来的本子', async (t) => {
+    const { h, content, book, call } = await setup(t)
+    await h.createSession('sample-tidy', { cwd: book.path })
+    await h.ctx.core.sessions.assign('sample-tidy', 'tidy', { by: BY })
+    await h.createSession('sample-team', { cwd: book.path })
+    await h.ctx.core.sessions.assign('sample-team', 'team', { team: 'sample', member: 'author', by: BY })
+    const external = await registerExternalFixture(t, h)
+    for (const [id, expected] of [['idle', 'hub'], ['sample-tidy', 'hub'], ['writer', `project-${book.id}`], ['sample-team', 'team-sample-author'], [external, 'hub']]) {
+        await t.test(`${id} 的写入边界`, async () => {
+            const args = { action: 'add', book: 'other-sample-book', body: '不应写入' }
+            const rejected = await call(id, 'assistant_note_write', args)
+            assert.match(rejected.error, /只有中枢能写别的本子/)
+            await rejectsNoteWrite(h, id, args, 'INVALID_ARGUMENT')
+            const own = await call(id, 'assistant_note_write', { action: 'add', body: `自用样本 ${id}` })
+            assert.equal(own.book, expected, '省略 book 时保留原来的分本行为')
+            const same = await call(id, 'assistant_note_write', { action: 'add', book: expected, body: `同本名样本 ${id}` })
+            assert.equal(same.book, expected, '显式指定自己那本，按同本名例外保留原行为')
+        })
+    }
+    assert.equal((await h.ctx.core.content.list('notes')).some(entry => entry.path.endsWith('/other-sample-book.md')), false)
+    assert.ok((await readFile(join(content, 'notes', 'hub.md'), 'utf8')).includes('自用样本'))
+})
+
+test('开头段给项目会话全文和说明，别处更新只给通知，自己写的不重复通知', async (t) => {
+    const { h, content, book, call } = await setup(t)
+    const written = await call('writer', 'assistant_note_write', { action: 'add', body: '样本待办甲\n进度乙\n等用户定的事丙' })
+    await call('writer', 'assistant_memory_write', { title: '样本目录', summary: '用于核对开头段顺序', body: '开发样本。' })
+    const text = await projectNotesOf(h, 'writer')
+    assert.match(text, /本项目的便签本/, '项目会话的开头应带本项目的本子')
+    assert.ok(text.includes(`project-${book.id}`))
+    assert.match(text, /待办、进度、等用户定的事记在这里/)
+    assert.ok(text.endsWith(await readFile(join(content, 'notes', `${written.book}.md`), 'utf8')), '包含本子全文，不只是命中片段')
+    assert.equal(text, `这是本项目的便签本（${written.book}），待办、进度、等用户定的事记在这里。\n${await readFile(join(content, 'notes', `${written.book}.md`), 'utf8')}`, '不截断时逐字保留原来的段落文字')
+    const opening = await h.ctx.core.segments.open('notes-sample-order', 'writer')
+    assert.ok(opening.find(entry => entry.name === 'project-notes').order < opening.find(entry => entry.name === MemoryModule.INDEX_SEGMENT).order)
+    await call('writer', 'assistant_note_write', { action: 'edit', noteId: written.noteId, edits: [{ old: '进度乙', new: '进度丁' }] })
+    assert.deepEqual(await h.ctx.core.segments.changes('notes-sample-writer', 'writer'), [], '会话自己改的不说成由别处更新')
+    const current = await call('writer', 'assistant_notes_search', { query: '进度丁' })
+    await call('main', 'assistant_note_write', { action: 'update', book: written.book, noteId: written.noteId, fileHash: current.fileHash, body: '中枢移来的样本进度' })
+    const changes = await h.ctx.core.segments.changes('notes-sample-writer', 'writer')
+    assert.equal(changes.length, 1)
+    assert.match(changes[0], /本项目的便签本已由别处更新/)
+    assert.match(changes[0], /assistant_notes_search/)
+    assert.doesNotMatch(changes[0], /中枢移来的样本进度/, '通知不重发全文')
+})
+
+test('开头段按 Unicode 字符截断正文，写明剩余字数和看全的方法', async (t) => {
+    const max = 80
+    const { h, content, call } = await setup(t, { memoryConfig: { projectNotesChars: max } })
+    const written = await call('writer', 'assistant_note_write', { action: 'add', body: '🚀'.repeat(90) })
+    const full = await readFile(join(content, 'notes', `${written.book}.md`), 'utf8')
+    const characters = Array.from(full)
+    const text = await projectNotesOf(h, 'writer')
+    assert.ok(text.includes(characters.slice(0, max).join('')), '截断后的内容仍保留完整 Unicode 字符')
+    assert.ok(!text.includes(characters.slice(0, max + 1).join('')), '正文严格按配置的字符上限截断')
+    assert.match(text, new RegExp(`还有 ${characters.length - max} 字`))
+    assert.match(text, /assistant_notes_search/)
+})
+
+test('notes.projectBook 与项目会话的本名共用拼法，包括需要编码的项目编号', async (t) => {
+    const { h, book, call } = await setup(t)
+    assert.equal(typeof h.ctx.notes.projectBook, 'function', '服务交出纯函数 projectBook')
+    assert.equal(h.ctx.notes.projectBook(book.id), (await call('writer', 'assistant_note_write', { action: 'add', body: '普通编号样本' })).book)
+    // development_fake：仅替换登记查询的编号投影，目录和会话归属仍由真实 core.sessions.projectOf 判定。
+    const encodedId = 'sample/甲 %\\🚀'
+    const list = h.ctx.workspaceRegistry.list.bind(h.ctx.workspaceRegistry)
+    t.mock.method(h.ctx.workspaceRegistry, 'list', () => list().map(item => item.id === book.id ? { id: encodedId, path: item.path, title: item.title, sessionIds: item.sessionIds } : item))
+    const expected = encodeURIComponent(`project-${encodedId}`)
+    const get = h.ctx.workspaceRegistry.get.bind(h.ctx.workspaceRegistry)
+    t.mock.method(h.ctx.workspaceRegistry, 'get', id => id === encodedId ? { id: encodedId, path: book.path, title: book.title, sessionIds: book.sessionIds } : get(id))
+    assert.equal(h.ctx.notes.projectBook(encodedId), expected)
+    const fromHub = await call('main', 'assistant_note_write', { action: 'add', book: expected, body: '中枢编码样本' })
+    assert.equal(fromHub.book, expected, '中枢查登记时应还原编码过的项目编号')
+    const written = await call('writer', 'assistant_note_write', { action: 'add', body: '编码编号样本' })
+    assert.equal(written.book, expected)
+    const text = await projectNotesOf(h, 'writer')
+    assert.ok(text.includes(expected))
+    assert.match(text, /编码编号样本/)
+    assert.equal(h.ctx.notes.projectBook(encodedId), expected, '计算本名不依赖本子是否存在')
+})
+
 test('检索写明搜了什么：记忆和便签都带 searched，空结果写明没搜到不代表没有；便签按空白分词', async (t) => {
     const { h, call } = await setup(t)
     await call('main', 'assistant_memory_write', { title: '猫的样本', summary: '样本里有一只猫', body: '猫叫甲。' })
@@ -207,4 +370,30 @@ test('检索写明搜了什么：记忆和便签都带 searched，空结果写�
     assert.equal(words.items.length, 2, '按空白分词，只命中一个词也算')
     assert.equal(words.items[0].wordsMatched, 2, '命中词多的在前')
     assert.equal((await h.ctx.notes.sample()).id, words.items.find(item => item.wordsMatched === 1).noteId)
+})
+
+test('改已有记忆交 edits：只改那一句，title、summary 不变，不给 baseHash 也成功', async (t) => {
+    const { call, content } = await setup(t)
+    const written = await call('main', 'assistant_memory_write', { title: '样本', summary: '样本摘要', body: '第一句。第二句。第三句。' })
+    const edited = await call('main', 'assistant_memory_write', { id: written.id, edits: [{ old: '第二句', new: '第二句（改）' }] })
+    assert.match(edited.id, /^mem-/)
+    const read = await call('main', 'assistant_memory_read', { id: written.id })
+    assert.equal(read.title, '样本')
+    assert.equal(read.summary, '样本摘要')
+    assert.equal(read.body, '第一句。第二句（改）。第三句。')
+    const file = await readFile(join(content, 'memories', `${written.id}.md`), 'utf8')
+    assert.match(file, /第二句（改）/)
+    assert.doesNotMatch(file, /第二句。/)
+})
+
+test('改已有记忆交 edits 有一条对不上：整批拒、文件不变；新建交 edits 报错；改已有交 body 不给 baseHash 照旧被拒', async (t) => {
+    const { call, content } = await setup(t)
+    const written = await call('main', 'assistant_memory_write', { title: '样本', summary: '样本摘要', body: '第一句。第二句。' })
+    const before = await readFile(join(content, 'memories', `${written.id}.md`), 'utf8')
+    const rejected = await call('main', 'assistant_memory_write', { id: written.id, edits: [{ old: '不存在的句子', new: 'x' }] })
+    assert.match(rejected.error, /第 1 条的 old 在当前文本里找不到/)
+    assert.match(rejected.error, /这一批一条都没改/)
+    assert.equal(await readFile(join(content, 'memories', `${written.id}.md`), 'utf8'), before, '对不上不动文件')
+    assert.match((await call('main', 'assistant_memory_write', { title: 'x', summary: 'x', edits: [{ old: 'a', new: 'b' }] })).error, /新建记忆要交 body/)
+    assert.match((await call('main', 'assistant_memory_write', { id: written.id, body: '整条重写' })).error, /已经变了/, '交 body 不给 baseHash 照旧被拒')
 })

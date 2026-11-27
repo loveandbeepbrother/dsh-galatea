@@ -13,15 +13,23 @@ const clockIn = timezone => time => new Date(time).toLocaleString('zh-CN', { hou
 /**
  * 醒来时框架填的事实。
  * @param options.last - 上一轮 `{ at, outcome, summary }`，没有时为 `null`。
+ * @param options.continued - 这次是不是留在原对话接着上一次做（出错的那种要写明；被打断的照旧按 outcome 写）。
  * @param options.contributions - `[{ name, lines | null }]`，`null` 是这一轮读取失败。
  */
-export function factsText({ now, last, contact, pendingContacts, range, contributions = [], timezone }) {
+export function factsText({ now, last, continued, history = [], contact, pendingContacts, pendingTexts = [], range, contributions = [], timezone }) {
     const clock = clockIn(timezone)
     const lines = ['【后台思考】（系统安排，不是用户发言）', `现在是 ${clock(now)}。`]
     if (last === null) lines.push('这是第一次后台思考。')
     else if (last.outcome === 'yielded' || last.outcome === 'interrupted') lines.push(`上次被打断（${clock(last.at)} 开始），先接着把没做完的部分做完。`)
+    else if (continued === true) lines.push(`上次后台思考（${clock(last.at)} 开始）以 ${last.outcome} 结束、没做完；这段对话里有它做到哪，先接着把没做完的部分做完。`)
     else lines.push(`上次后台思考结束于 ${clock(last.at)}（${last.outcome}）：${last.summary || '（没有留下小结）'}`)
-    lines.push(`主动联系${contact.enabled ? '已开启' : '未开启'}；还没告诉用户的留言 ${pendingContacts} 条。`)
+    // 每次醒来是一段新对话：上次以外最近几次的结果写在这里（模板第 4 步里的 B“事实段里最近几次”指的就是上次加这几行）。
+    const earlier = history.filter(item => last === null || item.at !== last.at).slice(0, 4)
+    if (earlier.length > 0) {
+        lines.push('最近几次里再往前的（新的在前）：', ...earlier.map(item => `- ${clock(item.at)}（${item.outcome}）：${Array.from(item.summary || '（没有留下小结）').slice(0, 120).join('')}`))
+    }
+    lines.push(`主动联系${contact.enabled ? '已开启' : '未开启'}；还没告诉用户的留言 ${pendingContacts} 条${pendingTexts.length > 0 ? '（各一行开头，别再留重复的）：' : '。'}`)
+    for (const text of pendingTexts.slice(0, 10)) lines.push(`- ${Array.from(String(text).replace(/\s+/g, ' ').trim()).slice(0, 60).join('')}`)
     lines.push(`下次间隔可以在 ${range.min}–${range.max} 分钟之间。`)
     for (const { name, lines: contributed } of contributions) {
         if (contributed === null) lines.push(`${name} 这一轮读取失败。`)
@@ -30,19 +38,14 @@ export function factsText({ now, last, contact, pendingContacts, range, contribu
     return lines.join('\n')
 }
 
-function modelText(message) {
-    return (message?.content ?? []).filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim()
-}
-
 /**
- * 编号为 `messageId` 的输入所在那一轮的结果。
+ * 编号为 `messageId` 的输入所在轮次及结束原因；不负责读取回复正文。
  * @returns `{ found: false }`（日志里还没有这条），`{ found: true, ended: false }`（那一轮还没结束），
- *   或 `{ found: true, ended: true, outcome, text }`。
+ *   或 `{ found: true, ended: true, outcome, turn }`。
  */
 export function turnOutcome(events, messageId) {
     let current = null
     let turn = null
-    let text = ''
     for (const event of events) {
         const data = event?.data
         if (event?.type === 'turn/start') {
@@ -53,11 +56,8 @@ export function turnOutcome(events, messageId) {
             if (event?.type === 'user/message' && String(data?.id) === messageId) turn = current
             continue
         }
-        if (event.type === 'assistant/message' && data?.turn === turn && data.interrupted !== true) {
-            const said = modelText(data.message)
-            if (said !== '') text = said
-        } else if (event.type === 'turn/end' && data?.turn === turn) {
-            return { found: true, ended: true, outcome: data.reason?.kind ?? 'unknown', text }
+        if (event?.type === 'turn/end' && data?.turn === turn) {
+            return { found: true, ended: true, outcome: data.reason?.kind ?? 'unknown', turn }
         }
     }
     return turn === null ? { found: false } : { found: true, ended: false }

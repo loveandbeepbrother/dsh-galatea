@@ -64,8 +64,12 @@ function loadPage() {
             },
         },
     }
-    vm.runInNewContext(CLIENT_SOURCE, sandbox, { filename: 'client.js' })
+    const context = vm.createContext(sandbox)
+    vm.runInContext(CLIENT_SOURCE, context, { filename: 'client.js' })
     assert.ok(registration !== null, 'client.js 应经 window.__ModuleLoader__.load 注册')
+    // DSH 把各插件的前端脚本放进同一个全局作用域、factory 稍后才执行：另一个插件这时声明同名的顶层变量，
+    // 也不能改掉本页登记用的包名（Team 的脚本曾这样把连接卡登记到 Team 名下）。
+    vm.runInContext("var PACKAGE_NAME = '@example/other-bundle'; var PLUGIN_ID = '@example/other-bundle'", context)
     // 模块 id 必须是本包的包名。
     assert.equal(registration.id, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name)
 

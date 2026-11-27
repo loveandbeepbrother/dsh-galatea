@@ -50,6 +50,38 @@ export function arrivalText(ms, timezone) {
     return `${p.month}-${p.day} ${WEEKDAYS[p.weekday]} ${p.hour}:${p.minute} ${offsetText(p.offset)}`
 }
 
+/** 转来的话进收件箱以后等了多久才交到模型，超过这个就在标注里写明（排着队等了一阵，别当成刚发的）。 */
+export const LATE_ARRIVAL_MS = 60_000
+
+/** 模型看到的上一条消息离现在超过这个，输入的标头里就写上距上一条过了多久（太短的不必写）。 */
+export const ELAPSED_NOTE_MS = 5 * 60_000
+
+/**
+ * 一段时长的文字：不到 60 分钟写 `N 分钟`（四舍五入到分钟），满 60 分钟写 `H 小时`（分钟不为 0 时接 ` M 分钟`），
+ * 满 48 小时写 `D 天`（向下取整）。
+ */
+export function spanText(ms) {
+    if (ms >= 48 * 3_600_000) return `${Math.floor(ms / 86_400_000)} 天`
+    const minutes = Math.round(ms / 60_000)
+    if (minutes < 60) return `${minutes} 分钟`
+    return `${Math.floor(minutes / 60)} 小时${minutes % 60 === 0 ? '' : ` ${minutes % 60} 分钟`}`
+}
+
+/**
+ * 标注里的时刻。转来的话（不是用户本人说的）进收件箱以后排队超过 `LATE_ARRIVAL_MS` 才交到模型时，写成
+ * `发于 MM-DD 周X HH:MM +08:00，排队 7 分钟后才交到`；本人的晚到来信按渠道给的原发与收件时刻写，其余只写到达时刻。
+ * @param arrivedAt - 进收件箱的时刻；`now` - 交给模型的时刻。
+ */
+export function arrivalStamp(arrivedAt, now, timezone, { owner = true, spokeAt, receivedAt } = {}) {
+    if (owner && spokeAt !== undefined && receivedAt !== undefined) {
+        return `发于 ${arrivalText(spokeAt, timezone)}，${spanText(receivedAt - spokeAt)}后才收到`
+    }
+    const text = arrivalText(arrivedAt, timezone)
+    const waited = now - arrivedAt
+    if (owner || waited < LATE_ARRIVAL_MS) return text
+    return `发于 ${text}，排队 ${spanText(waited)}后才交到`
+}
+
 /** 离现在多久：`刚才`、`5 分钟前`、`3 小时前`、`2 天前`、`4 个月前`、`1 年前`；在将来的写“之后”。 */
 export function agoText(ms, now = Date.now()) {
     const delta = now - ms

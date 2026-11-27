@@ -4,6 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
+import { createExecutors } from '../core/executors.js'
 import { ROUTE, SessionId, createUserMessage, makeHarness, waitFor } from './harness.mjs'
 
 const ALL_REQUIRED = { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true, usage: () => null, newConversation: () => ({ scheduled: false, reason: 'test' }) }
@@ -14,28 +15,46 @@ test('缺必备能力的执行方不能注册；可选能力没有的每项报�
     h.ctx.core.onReport(entry => reports.push(entry))
     assert.throws(() => h.ctx.core.executors.register({ id: 'half', handles: () => false, required: { runTurn: true } }), /缺必备能力：openingSegments/)
     assert.throws(() => h.ctx.core.executors.register({ id: 'odd', handles: () => false, required: ALL_REQUIRED, optional: { teleport: true } }), /没有的可选能力：teleport/)
-    const off = h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true } })
+    const off = h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true, hooks: ['turnEnd'] } })
     const ofCc = () => reports.filter(entry => entry.kind === 'core/executor-capability-missing' && entry.data.executor === 'cc')
     await waitFor(() => ofCc().length > 0, '缺失能力报出来')
     const missing = ofCc().map(entry => entry.data.capability)
-    assert.ok(missing.includes('endCheck') && missing.includes('quotaGate'))
+    assert.ok(missing.includes('hooks.turnStart') && missing.includes('hooks.turnSettled') && missing.includes('quotaGate'))
+    assert.ok(missing.includes('finalDisplay'), '通用检查也核非原生执行方的最终显示能力')
+    assert.ok(!missing.includes('hooks.turnEnd'), '声明了的时机不算缺')
     assert.ok(!missing.includes('resume'))
     assert.ok(ofCc().every(entry => entry.data.subject === `cc/${entry.data.capability}`), '每项一条，subject 是执行方/能力名')
     assert.throws(() => h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED }), /已经登记过/)
     assert.deepEqual(h.ctx.core.executors.list().map(entry => entry.id), ['cc', 'native'])
-    assert.ok(!reports.some(entry => entry.kind === 'core/executor-capability-missing' && entry.data.executor === 'native'), '原生不在登记时报')
+    assert.ok(reports.some(entry => entry.kind === 'core/executor-capability-missing' && entry.data.executor === 'native' && entry.data.capability === 'finalDisplay'), '原生在启动检查时报最终显示能力缺失')
 
     // 重启（撤销后用同样的能力重新登记）：缺失集合没变，不再重报。
     const before = ofCc().length
     off()
-    const again = h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true } })
+    const again = h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true, hooks: ['turnEnd'] } })
     await new Promise(resolve => setTimeout(resolve, 100))
     assert.equal(ofCc().length, before, '集合没变就不报')
-    // 有了 endCheck：只为它报一条 resolved，别的不重报。
+    // 多声明一个时机：只为它报一条 resolved，别的不重报。
     again()
-    h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true, endCheck: true } })
+    h.ctx.core.executors.register({ id: 'cc', handles: () => false, required: ALL_REQUIRED, optional: { resume: true, compact: () => ({ compacted: true }), steer: true, hooks: ['turnStart', 'turnEnd'] } })
     await waitFor(() => ofCc().length > before, '有了的那一项报 resolved')
-    assert.deepEqual(ofCc().slice(before).map(entry => [entry.data.capability, entry.data.resolved]), [['endCheck', true]])
+    assert.deepEqual(ofCc().slice(before).map(entry => [entry.data.capability, entry.data.resolved]), [['hooks.turnStart', true]])
+})
+
+test('钩子能力按数组作答：has(会话, hooks.<时机>) 看 optional.hooks 里有没有这个时机', async (t) => {
+    const h = await makeHarness(t)
+    await h.createSession('main')
+    const probe = await h.pluginContext('probe-hook-has')
+    probe.core.executors.register({
+        id: 'agent-sdk',
+        handles: selection => selection.provider === ROUTE.provider,
+        required: ALL_REQUIRED,
+        optional: { hooks: ['turnEnd'] },
+    })
+    assert.equal((await h.ctx.core.executors.executorOf('main')).id, 'agent-sdk', '按会话的模型选择')
+    assert.equal(await h.ctx.core.executors.has('main', 'hooks.turnEnd'), true)
+    assert.equal(await h.ctx.core.executors.has('main', 'hooks.turnStart'), false)
+    assert.equal(await h.ctx.core.executors.has('main', 'hooks.nope'), false, '不认识的时机按没有')
 })
 
 test('会话按模型选择归执行方：别的执行方先问，都不接的归原生；额度状态按执行方作答，没有闸门的是 unknown', async (t) => {
@@ -43,7 +62,7 @@ test('会话按模型选择归执行方：别的执行方先问，都不接的�
     await h.createSession('main')
     assert.equal((await h.ctx.core.executors.executorOf('main')).id, 'native')
     assert.equal(await h.ctx.core.quota.state('main'), 'unknown', '原生没有额度闸门')
-    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'unknown', since: null, resetsAt: null, window: null, outageId: null, windows: null })
+    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'unknown', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null })
 
     let gate = 'limited'
     const probe = await h.pluginContext('probe-executor')
@@ -91,6 +110,7 @@ test('能力的值就是实现：必备的换新对话、用量要是函数；�
     assert.throws(() => probe.core.executors.register({ id: 'x', handles: () => false, required: { ...ALL_REQUIRED, usage: true } }), /缺必备能力：usage/)
     assert.throws(() => probe.core.executors.register({ id: 'y', handles: () => false, required: ALL_REQUIRED, optional: { compact: true } }), /可选能力写得不对：compact/)
     assert.throws(() => probe.core.executors.register({ id: 'z', handles: () => false, required: ALL_REQUIRED, optional: { fallbackThreshold: true } }), /fallbackThreshold/)
+    assert.throws(() => probe.core.executors.register({ id: 'sample', handles: () => false, required: ALL_REQUIRED, optional: { steerSeen: true } }), /可选能力写得不对：steerSeen/)
     // 原生：没装压缩引擎时换新对话写明做不了、没有主动压缩；补上以后就有了。
     const native = await h.ctx.core.executors.executorOf('main')
     assert.equal(native.id, 'native')
@@ -129,6 +149,45 @@ test('启动完成时原生还没有压缩引擎就报一次；装上了就不�
     assert.match(missing2()[0]?.text ?? '', /压缩引擎卸下了/)
 })
 
+test('原生缺少最终显示能力只报一次，存储跨重启去重，补齐后报 resolved', async () => {
+    const records = new Map()
+    const domain = { table: () => ({ get: async key => records.get(key), put: async (key, value) => records.set(key, value) }) }
+    const reports = []
+    const make = () => createExecutors({
+        selectionOf: async () => ({}),
+        report: (kind, entry) => reports.push({ kind, ...entry }),
+        domain,
+    })
+    const nativeDefinition = optional => ({ id: 'native', handles: () => true, required: ALL_REQUIRED, optional })
+
+    const executors = make()
+    executors.register(nativeDefinition({}), { native: true })
+    executors.checkNative()
+    await waitFor(() => reports.filter(entry => entry.kind === 'core/executor-capability-missing').length === 1, '原生最终显示能力缺失报出')
+    const missing = reports.filter(entry => entry.kind === 'core/executor-capability-missing')
+    assert.equal(missing[0].data.capability, 'finalDisplay')
+    assert.equal(missing[0].data.executor, 'native')
+    assert.equal(records.get('native').missing.includes('finalDisplay'), true, '缺失记录保存在执行方能力域')
+
+    executors.checkNative()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(reports.filter(entry => entry.kind === 'core/executor-capability-missing').length, 1, '同一进程不重报')
+
+    const restarted = make()
+    restarted.register(nativeDefinition({}), { native: true })
+    restarted.checkNative()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(reports.filter(entry => entry.kind === 'core/executor-capability-missing').length, 1, '重启后仍不重报')
+
+    const upgraded = make()
+    upgraded.register(nativeDefinition({ finalDisplay: true }), { native: true })
+    upgraded.checkNative()
+    await waitFor(() => reports.filter(entry => entry.kind === 'core/executor-capability-missing' && entry.data.resolved === true).length === 1, '原生补齐能力后报 resolved')
+    const [resolved] = reports.filter(entry => entry.kind === 'core/executor-capability-missing' && entry.data.resolved === true)
+    assert.equal(resolved.data.capability, 'finalDisplay')
+    assert.equal(resolved.data.executor, 'native')
+})
+
 test('启动完成时还没有中枢：报 core/no-hub，告诉用户在要作中枢的会话里输入 /hub；有中枢就不报', async (t) => {
     let settle
     const settled = new Promise(resolve => { settle = resolve })
@@ -152,12 +211,12 @@ test('启动完成时还没有中枢：报 core/no-hub，告诉用户在要作�
     assert.equal(reports2.filter(entry => entry.kind === 'core/no-hub').length, 0)
 })
 
-test('会话的活动是执行方的可选能力：能力的值就是函数；交回的只取后台任务数和最后输出时间；没有这项能力、读不出时为 null，读不出还要报', async (t) => {
+test('会话的活动是执行方的可选能力：能力的值就是函数；交回后台任务数、最后输出时间和可选的布尔 busy；没有这项能力、读不出时为 null，读不出还要报', async (t) => {
     const h = await makeHarness(t)
     await h.createSession('main')
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
-    assert.equal(await h.ctx.core.executors.activity('main'), null, '原生没有这项能力')
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, lastOutputAt: null, busy: false }, '原生空闲、没在跑的后台任务、没记过输出')
     const probe = await h.pluginContext('probe-activity')
     assert.throws(() => probe.core.executors.register({ id: 'bad', handles: () => false, required: ALL_REQUIRED, optional: { activity: true } }), /activity/)
     let answer = { background: 2, lastOutputAt: 1234, extra: 'x' }
@@ -167,7 +226,13 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
         required: ALL_REQUIRED,
         optional: { activity: () => { if (answer instanceof Error) throw answer; return answer } },
     })
-    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 })
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 }, '缺省 busy 时省略该字段')
+    answer = { background: 2, lastOutputAt: 1234, busy: true }
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234, busy: true })
+    answer = { background: 2, lastOutputAt: 1234, busy: false }
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234, busy: false })
+    answer = { background: 2, lastOutputAt: 1234, busy: 'true' }
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 }, '非布尔 busy 时省略该字段')
     answer = { background: -1, lastOutputAt: 'later' }
     assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, lastOutputAt: null }, '不合法的值按没有')
     answer = null
@@ -177,7 +242,7 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
     assert.ok(reports.some(entry => entry.kind === 'core/activity-failed' && entry.sessionId === 'main'))
 })
 
-test('额度详情：state 只从闸门的 state() 来，detail() 只补充 since、resetsAt、window、outageId、windows，多给的不往外传；读不出时只给状态并报出来', async (t) => {
+test('额度详情：state 只从闸门的 state() 来，detail() 只补充 since、resetsAt、window、outageId、windows、cause、reason，多给的不往外传；读不出时只给状态并报出来', async (t) => {
     const h = await makeHarness(t)
     await h.createSession('main')
     const reports = []
@@ -191,14 +256,32 @@ test('额度详情：state 只从闸门的 state() 来，detail() 只补充 sinc
         optional: { quotaGate: { state: () => 'limited', codes: ['USAGE_LIMIT'], detail: sessionId => detail(sessionId) } },
     })
     assert.deepEqual(await h.ctx.core.quota.detail('main'),
-        { state: 'limited', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } } }, 'detail 里的 state 不算，多给的 model 不传')
+        { state: 'limited', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } }, cause: null, reason: null }, 'detail 里的 state 不算，多给的 model 不传')
     detail = () => { throw new Error('读不出') }
-    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'limited', since: null, resetsAt: null, window: null, outageId: null, windows: null })
+    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'limited', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null })
     assert.ok(reports.some(entry => entry.kind === 'core/quota-detail-failed'))
     assert.throws(() => probe.core.executors.register({
         id: 'bad', handles: () => false, required: ALL_REQUIRED, optional: { quotaGate: { state: () => 'ok', detail: 'x' } },
     }), /quotaGate/)
     await probe.fiber.dispose()
+})
+
+test('surface 只收 { source }：别的形状登记时抛 TypeError，不悄悄当成没声明；登记时复制并冻结，之后改原对象不影响', () => {
+    const executors = createExecutors({ selectionOf: async () => ({ provider: 'agent-sdk', model: 'opus' }), report: () => {} })
+    const register = surface => executors.register({ id: 'agent-sdk', handles: () => true, required: ALL_REQUIRED, optional: { surface } })
+    for (const bad of [true, false, '', '   ', ['x'], null, {}, { source: '' }, { source: '   ' }, { source: 1 }, { source: 'x', extra: 'y' }]) {
+        assert.throws(() => register(bad), { name: 'TypeError', message: /surface 要写成 \{ source \}/ }, JSON.stringify(bad))
+    }
+    const declared = { source: '  agent-sdk  ' }
+    const off = register(declared)
+    assert.equal(executors.surfaceSourceOf('agent-sdk'), 'agent-sdk', '去掉首尾空白后存')
+    declared.source = '别的插件'
+    assert.equal(executors.surfaceSourceOf('agent-sdk'), 'agent-sdk', '登记以后改原对象，读到的不变')
+    assert.ok(Object.isFrozen(executors.executorFor({ provider: 'agent-sdk' }).optional.surface), '存的是冻结过的副本')
+    assert.equal(executors.surfaceSourceOf('native'), null, '没声明这项能力的是 null')
+    assert.equal(executors.surfaceSourceOf('没这个执行方'), null)
+    off()
+    assert.equal(executors.surfaceSourceOf('agent-sdk'), null, '撤销登记以后读不到')
 })
 
 test('定中枢：用户在会话里输入 /hub；原来的中枢不再有角色；还没开过轮、带参数、外部调用方的会话不行', async (t) => {

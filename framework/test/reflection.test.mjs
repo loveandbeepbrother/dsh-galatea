@@ -7,7 +7,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import * as ReflectionModule from '../reflection/index.js'
-import { createUserMessage, makeHarness, waitFor } from './harness.mjs'
+import { hostHas, createUserMessage, makeHarness, waitFor, withTimeout } from './harness.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 const CONFIG = {
@@ -16,28 +16,48 @@ const CONFIG = {
     minMinutes: 60, defaultMinutes: 180, maxMinutes: 720, lostAfterMinutes: 180,
 }
 
-function textReply(text) {
+function textReply(text, reason = { kind: 'stop' }) {
     return function* () {
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text }
         yield { type: 'block-end', index: 0, block: { type: 'text', text } }
         yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
+        yield { type: 'finish', reason }
     }
 }
 
-async function setup(t) {
-    const h = await makeHarness(t, { controller: true })
+function multiTextReply(texts, reason = { kind: 'stop' }) {
+    return function* () {
+        for (const [index, text] of texts.entries()) {
+            yield { type: 'block-start', index, blockType: 'text' }
+            yield { type: 'text-delta', index, text }
+            yield { type: 'block-end', index, block: { type: 'text', text } }
+        }
+        yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+        yield { type: 'finish', reason }
+    }
+}
+
+async function setup(t, config = CONFIG, previous = null) {
+    const clock = { now: 30_000_000 }
+    let root, cleanSeed
+    if (previous !== null) {
+        const seed = await makeHarness({ after: fn => { cleanSeed = fn } }, { core: false })
+        root = seed.root
+        const domain = await seed.ctx.storageDomain.open(ReflectionModule.reflectionDomainSpec)
+        await domain.table('state').put('state', previous)
+    }
+    const h = await makeHarness(t, { root, controller: true, coreDeps: { now: () => clock.now } })
+    if (cleanSeed !== undefined) t.after(cleanSeed)
     const reports = []
     // 只看不接：没有消费方接手的异常照样交给后台思考。
     h.ctx.core.onReport(item => reports.push(item), { takes: [] })
-    const clock = { now: Date.parse('2026-11-05T14:00:00+08:00') }
     const hub = await h.createSession('main')
     await h.ctx.core.sessions.setHub('main', { by: BY })
     const fiber = await h.ctx.plugin({
         name: 'reflection-under-test',
         inject: ReflectionModule.inject,
-        apply: child => ReflectionModule.apply(child, CONFIG, { now: () => clock.now }),
+        apply: child => ReflectionModule.apply(child, config, { now: () => clock.now }),
     })
     t.after(() => fiber.dispose())
     const background = () => h.ctx.core.sessions.withRole('background')[0]
@@ -80,6 +100,71 @@ test('第一次醒：建后台会话（角色 background），交给它事实、
     assert.ok(reports.some(item => item.kind === 'reflection/no-done'))
 })
 
+test('兜底小结只取核心定稿：一条模型消息多个文字块时取末块', async (t) => {
+    const { h, background } = await setup(t)
+    h.adapter.scripts.push(async function* () { yield* multiTextReply(['前面的过程结论', '核心末块定稿'])() })
+    await h.ctx.reflection.tick()
+    await waitFor(async () => (await h.turnEnds(background())).length === 1, '后台这一轮跑完')
+    await h.ctx.reflection.tick()
+    assert.equal(h.ctx.reflection.state().last.summary, '核心末块定稿')
+})
+
+test('completed 加 withheld/unavailable/silent/wait/open：跑完但无小结，按默认间隔安排且不重跑', async (t) => {
+    for (const [kind, reply, expectedText] of [
+        ['withheld', { kind: 'withheld', notice: '未通过' }, '这一轮的回复没有通过检查'],
+        ['unavailable', { kind: 'unavailable', cause: 'record-missing' }, '这一轮的回复取不到（记录不全）'],
+        ['silent', { kind: 'silent' }, '这一轮只写了标记，没有小结'],
+        ['wait', { kind: 'wait' }, '这一轮只写了标记，没有小结'],
+        ['open', { kind: 'open' }, '这一轮的回复取不到（记录不全）'],
+    ]) {
+        const { h, reports, clock, background } = await setup(t)
+        h.adapter.scripts.push(textReply('不应当成为小结的原稿'))
+        const original = h.ctx.core.replyOf
+        let readEvents
+        h.ctx.core.replyOf = async (sessionId, turn, events) => {
+            readEvents = events
+            return reply
+        }
+        await h.ctx.reflection.tick()
+        await waitFor(async () => (await h.turnEnds(background())).length === 1, '后台这一轮跑完')
+        const actualEvents = await h.events(background())
+        await h.ctx.reflection.tick()
+        const state = h.ctx.reflection.state()
+        assert.equal(state.last.outcome, 'completed', kind)
+        assert.equal(state.last.summary, '', kind)
+        assert.equal(state.nextAt, clock.now + 180 * 60_000, kind)
+        assert.equal(state.running, undefined, kind)
+        assert.ok(readEvents?.length > 0, 'replyOf 收到本轮事件快照')
+        assert.deepEqual(readEvents, actualEvents, '复用同一次读出的事件')
+        assert.ok(reports.some(item => item.kind === 'reflection/no-summary' && item.text === expectedText), kind)
+        await h.ctx.reflection.tick()
+        assert.equal((await h.turnEnds(background())).length, 1, '沒有立刻重跑')
+        assert.equal(h.adapter.requests.filter(request => String(request.sessionId) === background()).length, 1, '没有再次请求后台会话')
+        const internal = reports.filter(item => item.kind === 'core/internal')
+        assert.equal(internal.length, kind === 'open' ? 1 : 0, kind)
+        if (kind === 'open') {
+            assert.equal(internal[0].sessionId, background())
+            assert.match(internal[0].text, /后台思考 .*已结束，但核心回复仍是 open/)
+        }
+        h.ctx.core.replyOf = original
+    }
+})
+
+test('max-tokens 仍按未正常结束处理：最短间隔，不读兜底回复', async (t) => {
+    const { h, clock, background } = await setup(t)
+    h.adapter.scripts.push(async function* () { yield* textReply('截断内容', { kind: 'max-tokens' })() })
+    const original = h.ctx.core.replyOf
+    let replyReads = 0
+    h.ctx.core.replyOf = async (...args) => { replyReads += 1; return original(...args) }
+    await h.ctx.reflection.tick()
+    await waitFor(async () => (await h.turnEnds(background())).length === 1, '截断轮结束')
+    await h.ctx.reflection.tick()
+    assert.equal(h.ctx.reflection.state().last.outcome, 'max-tokens')
+    assert.equal(h.ctx.reflection.state().last.summary, '')
+    assert.equal(h.ctx.reflection.state().nextAt, clock.now + 60 * 60_000)
+    assert.equal(replyReads, 0)
+})
+
 test('没有别的插件接手的异常，按类别计数交进事实段；有消费方接手的类别不交', async (t) => {
     const { h, background, inputs } = await setup(t)
     h.ctx.core.onReport(() => {}, { takes: ['handled/'] })
@@ -95,8 +180,11 @@ test('没有别的插件接手的异常，按类别计数交进事实段；有�
     assert.ok(background())
 })
 
-test('调过 assistant_reflection_done 的一轮正常结束：按声明的分钟数（夹在范围里），小结照声明', async (t) => {
+test('调过 assistant_reflection_done 的一轮正常结束：按声明间隔，小结照工具结果且不读核心回复', async (t) => {
     const { h, clock, background, call } = await setup(t)
+    const replyOf = h.ctx.core.replyOf
+    let replyReads = 0
+    h.ctx.core.replyOf = async (...args) => { replyReads += 1; return replyOf(...args) }
     let release
     const gate = new Promise(resolve => { release = resolve })
     h.adapter.scripts.push(async function* () {
@@ -112,6 +200,7 @@ test('调过 assistant_reflection_done 的一轮正常结束：按声明的分�
     await h.ctx.reflection.tick()
     assert.deepEqual(h.ctx.reflection.state().last.summary, '整理了记忆')
     assert.equal(h.ctx.reflection.state().nextAt, clock.now + 60 * 60_000, '夹到最少 60 分钟')
+    assert.equal(replyReads, 0, '工具结果优先，不读取 replyOf')
 })
 
 test('用户本人在中枢说话：后台这一轮让位，下次马上接着来，输入写"上次被打断"', async (t) => {
@@ -124,7 +213,19 @@ test('用户本人在中枢说话：后台这一轮让位，下次马上接着�
     })
     await h.ctx.reflection.tick()
     await waitFor(() => h.ctx.agents.get(background())?.status === 'running', '后台这一轮开始')
-    hub.followup(createUserMessage({ content: [{ type: 'text', text: '我回来了' }], source: { kind: 'user' } }))
+    const user = { kind: 'user' }
+    for (const source of [
+        { kind: 'user', speaker: user },
+        { kind: 'user', principal: { kind: 'account' }, speaker: user },
+        { kind: 'agent-message', senderSessionId: 'work', speaker: user },
+        { kind: 'subagent-settled', senderSessionId: 'work', speaker: user },
+        { kind: 'user', speakerOrigin: 'host', speaker: { kind: 'party', exit: 'group' } },
+    ]) {
+        await hub.session.append('user/message', createUserMessage({ content: [], source }), { surfaceOp: 'append' })
+    }
+    await h.ctx.reflection.tick()
+    assert.equal(h.ctx.reflection.state().running.yielding, false)
+    hub.followup(createUserMessage({ content: [{ type: 'text', text: '我回来了' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
     await waitFor(async () => (await h.turnEnds(background())).length === 1, '后台这一轮被打断')
     await waitFor(async () => (await h.turnEnds('main')).length === 1, '中枢回完')
     await h.ctx.reflection.tick()
@@ -133,6 +234,60 @@ test('用户本人在中枢说话：后台这一轮让位，下次马上接着�
     await h.ctx.reflection.tick()
     await waitFor(async () => (await inputs()).length === 2, '下一轮开始')
     assert.match((await inputs())[1].data.content[0].text, /上次被打断/)
+})
+
+test('重启读到已逾期的 nextAt 仍须等启动、恢复与本人的安静时间', async t => {
+    const minute = 60_000
+    const previous = { nextAt: minute, running: null, last: null }
+    const { h, hub, clock, background } = await setup(t, { ...CONFIG, quietMinutes: 10 }, previous)
+    assert.equal(h.ctx.reflection.state().nextAt, previous.nextAt)
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined, '逾期不能绕过启动等待')
+    clock.now += 11 * minute
+    let broken = true
+    h.ctx.core.provenance.recoverSource('测试来源', () => { if (broken) throw new Error('暂不可用'); return [] })
+    await h.ctx.core.provenance.initialize()
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined, '逾期不能绕过恢复')
+    broken = false
+    await h.ctx.core.provenance.initialize()
+    hub.followup(createUserMessage({ content: [{ type: 'text', text: '我回来了' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+    await waitFor(() => h.ctx.core.provenance.lastUserSpoke().last?.at === clock.now, '真实首次入箱记下本人发言')
+    await hub.whenIdle()
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined, '前台已空闲，但本人刚说过话')
+    clock.now += 10 * minute
+    await h.ctx.reflection.tick()
+    assert.ok(background())
+})
+
+test('静默时长从最后一条有本人证据的消息起算', async (t) => {
+    const { h, hub, clock, background } = await setup(t, { ...CONFIG, quietMinutes: 10 })
+    const minute = 60_000
+    const owner = { kind: 'user', principal: { kind: 'owner' } }
+    async function send(source, expectedAt) {
+        hub.followup(createUserMessage({ content: [{ type: 'text', text: '测试输入' }], source }))
+        await hub.whenIdle()
+        await waitFor(() => h.ctx.core.provenance.lastUserSpoke().last?.at === expectedAt, '从真实入箱读本人发言时刻')
+    }
+    clock.now += 11 * minute
+    await send(owner, clock.now)
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined)
+
+    const firstAt = clock.now
+    clock.now += 11 * minute
+    await send({ kind: 'user', speakerOrigin: 'host', speaker: { kind: 'user' } }, firstAt)
+    await send(owner, clock.now)
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined)
+
+    const lastAt = clock.now
+    clock.now += 11 * minute
+    await send({ kind: 'user', speaker: { kind: 'user' } }, lastAt)
+    await h.ctx.reflection.tick()
+    assert.ok(background())
+    await waitFor(async () => (await h.turnEnds(background())).length === 1, '后台这一轮跑完')
 })
 
 test('主动联系：留言交给中枢；待告知留言段只对中枢有内容、变化时只报新增；打开只认用户本人的口令', async (t) => {
@@ -161,9 +316,21 @@ test('主动联系：留言交给中枢；待告知留言段只对中枢有内�
     assert.deepEqual(more, [`（DSH 提示，不是用户发言）新的待告知留言：\n- ${third.id}：第三件`], '段还在时只报新增')
 
     assert.match((await call('main', 'assistant_contact_settings', { enabled: true })).error, /需要用户本人在这个会话里说"开启主动联系"/)
-    hub.followup(createUserMessage({ content: [{ type: 'text', text: '开启 主动联系 吧' }], source: { kind: 'user' } }))
-    await waitFor(async () => (await h.turnEnds('main')).length >= 1, '中枢这一轮')
+    // 前面交给中枢的留言可能已经让它跑过一轮：等口令这一轮自己的结束，不能拿之前的轮充数。
+    const before = (await h.turnEnds('main')).length
+    hub.followup(createUserMessage({ content: [{ type: 'text', text: '开启 主动联系 吧' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+    await waitFor(async () => (await h.turnEnds('main')).length > before, '中枢这一轮')
     assert.deepEqual(await call('main', 'assistant_contact_settings', { enabled: true }), { enabled: true })
+})
+
+test('部署前排空时不醒，排空结束后下一次检查照常醒', async (t) => {
+    const { h, background } = await setup(t)
+    await h.ctx.core.drain.begin({ by: '测试', maxMs: 60_000 })
+    await h.ctx.reflection.tick()
+    assert.equal(background(), undefined, '排空中不醒（也就没建后台会话）')
+    await h.ctx.core.drain.end()
+    await h.ctx.reflection.tick()
+    assert.ok(background(), '排空结束后醒了')
 })
 
 test('前台空闲也看接着出口的会话：接群的会话在跑时不醒，空下来以后再醒', async (t) => {
@@ -177,7 +344,7 @@ test('前台空闲也看接着出口的会话：接群的会话在跑时不醒�
         await gate
         yield* textReply('群里回完了')()
     })
-    group.followup(createUserMessage({ content: [{ type: 'text', text: '群里有人说话' }], source: { kind: 'user' } }))
+    group.followup(createUserMessage({ content: [{ type: 'text', text: '群里有人说话' }], source: { kind: 'user', speakerOrigin: 'host', speaker: { kind: 'party', exit: 'group' } } }))
     await waitFor(() => group.status === 'running', '接群的会话在跑')
     await h.ctx.reflection.tick()
     assert.equal(background(), undefined, '前台在跑，不醒（也就没建后台会话）')
@@ -185,4 +352,153 @@ test('前台空闲也看接着出口的会话：接群的会话在跑时不醒�
     await waitFor(async () => (await h.turnEnds('grp')).length === 1, '群里这一轮完了')
     await h.ctx.reflection.tick()
     assert.ok(background(), '空下来以后醒了')
+})
+
+/** 装一个假的上下文服务：记下 handoff 调用；`refuse` 给了就拒绝。 */
+async function fakeContext(h, t, { refuse } = {}) {
+    const calls = []
+    const fiber = await h.ctx.plugin({
+        name: 'fake-context',
+        apply(child) {
+            child.provide('context', {
+                handoff: async (sessionId, document) => {
+                    calls.push({ sessionId: String(sessionId), document })
+                    return refuse === undefined ? { scheduled: true } : { scheduled: false, reason: refuse }
+                },
+            })
+        },
+    })
+    t.after(() => fiber.dispose())
+    return calls
+}
+
+/** 跑完一次后台思考（醒、跑完、收结果），再把时钟拨到下次该醒以后。 */
+async function wakeOnce(h, clock, background) {
+    const before = background() === undefined ? 0 : (await h.turnEnds(background())).length
+    await h.ctx.reflection.tick()
+    await waitFor(async () => (await h.turnEnds(background())).length === before + 1, '这一次跑完')
+    await h.ctx.reflection.tick()
+    clock.now = h.ctx.reflection.state().nextAt + 60_000
+}
+
+test('每次醒来开新对话：第一次不换，之后每次投放前经上下文模块换新对话；事实段列更早几次的结果和未告知留言的开头', async (t) => {
+    const { h, clock, background, inputs } = await setup(t)
+    const handoffs = await fakeContext(h, t)
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 0, '第一次没有上一次，不换')
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 1)
+    assert.equal(handoffs[0].sessionId, background())
+    assert.match(handoffs[0].document, /background-session\.md$/)
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 2)
+    const text = (await inputs()).at(-1).data.content.map(block => block.text).join('\n')
+    assert.match(text, /上次后台思考结束于/)
+    assert.match(text, /最近几次里再往前的（新的在前）：\n- .*（completed）/, '更早几次列出来')
+    assert.equal(h.ctx.reflection.state().history.length, 3)
+})
+
+test('上次被打断（让位）：下一次不换新对话，留在原对话接着做', async (t) => {
+    const { h, hub, clock, background, inputs } = await setup(t)
+    const handoffs = await fakeContext(h, t)
+    await wakeOnce(h, clock, background)
+    h.adapter.scripts.push(async function* (options) {
+        await new Promise((resolve, reject) => {
+            options.signal?.addEventListener('abort', () => reject(options.signal.reason ?? new Error('aborted')))
+        })
+        yield* textReply('不会到这里')()
+    })
+    await h.ctx.reflection.tick()
+    assert.equal(handoffs.length, 1, '上次正常结束：这次换了')
+    await waitFor(() => h.ctx.agents.get(background())?.status === 'running', '后台这一轮开始')
+    hub.followup(createUserMessage({ content: [{ type: 'text', text: '我回来了' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+    await waitFor(async () => (await h.turnEnds(background())).length === 2, '后台这一轮被打断')
+    await waitFor(async () => (await h.turnEnds('main')).length === 1, '中枢回完')
+    await h.ctx.reflection.tick()
+    assert.equal(h.ctx.reflection.state().last.outcome, 'yielded')
+    await h.ctx.reflection.tick()
+    await waitFor(async () => (await inputs()).length === 3, '下一轮开始')
+    assert.equal(handoffs.length, 1, '上次被打断：不换')
+    assert.match((await inputs())[2].data.content[0].text, /上次被打断/)
+})
+
+test('换不了新对话：照旧投进原对话，报 reflection/fresh-failed', async (t) => {
+    const { h, reports, clock, background, inputs } = await setup(t)
+    await fakeContext(h, t, { refuse: '还有 1 个后台任务在跑' })
+    await wakeOnce(h, clock, background)
+    await wakeOnce(h, clock, background)
+    assert.equal((await inputs()).length, 2, '照样投进去了')
+    const failed = reports.filter(item => item.kind === 'reflection/fresh-failed')
+    assert.equal(failed.length, 1)
+    assert.match(failed[0].text, /还有 1 个后台任务在跑/)
+})
+
+test('上次出错没做完：下一次不换新对话、接着做；连着两次出错，再下一次换', async (t) => {
+    const { h, clock, background, inputs } = await setup(t)
+    const handoffs = await fakeContext(h, t)
+    const fail = () => h.adapter.scripts.push(async function* () { throw new Error('模型接口出错（测试）') })
+    await wakeOnce(h, clock, background)
+    fail()
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 1, '上次正常结束：这次换了')
+    assert.notEqual(h.ctx.reflection.state().last.outcome, 'completed', '这次出错')
+    fail()
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 1, '上次出错：不换，接着做')
+    assert.match((await inputs()).at(-1).data.content.map(block => block.text).join('\n'), /结束、没做完；这段对话里有它做到哪/)
+    await wakeOnce(h, clock, background)
+    assert.equal(handoffs.length, 2, '连着两次出错：换')
+})
+
+
+test('后台思考首步准入时让位，撤掉刚放回的旧提示', async t => {
+    const { h, hub, reports, clock, background, inputs } = await setup(t)
+    const held = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    t.after(() => held.resolve())
+    const probe = await h.pluginContext('development-fake-reflection-gate')
+    let oldId, restoresClaims
+    probe.on('agent/pre-step', async (payload, next) => {
+        const prompt = payload.messages.find(message => message.source?.kind === 'reflection')
+        if (prompt && oldId === undefined) {
+            oldId = prompt.id
+            restoresClaims = hostHas(payload, 'restoreClaim')
+            entered.resolve()
+            await held.promise
+        }
+        return next()
+    }, { prepend: true })
+    await h.ctx.reflection.tick()
+    await withTimeout(entered.promise, '后台提示已领取、仍停在首步准入')
+    const agent = h.ctx.agents.get(background())
+    const queued = () => [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(message => message.id)
+    assert.ok(!queued().includes(oldId))
+    const cancel = agent.cancel.bind(agent)
+    let afterCancel
+    t.mock.method(agent, 'cancel', (...args) => { cancel(...args); afterCancel = queued() })
+    const remove = agent.inbox.remove.bind(agent.inbox)
+    let removed
+    t.mock.method(agent.inbox, 'remove', id => { const result = remove(id); if (id === oldId) removed = result; return result })
+    try {
+        hub.followup(createUserMessage({ content: [{ type: 'text', text: '再看一下这个样本' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+        await waitFor(() => afterCancel !== undefined, '前台来信触发后台让位')
+        if (restoresClaims) {
+            assert.ok(afterCancel.includes(oldId), '取消返回时提示已回箱')
+            assert.equal(removed, true, '紧接着撤掉的是刚回箱的提示')
+        } else {
+            assert.ok(!afterCancel.includes(oldId), '官方宿主取消时不放回已领走的提示')
+            assert.notEqual(removed, true, '旧提示已离箱，没有重复撤掉')
+        }
+        assert.ok(!queued().includes(oldId))
+    } finally { held.resolve() }
+    await withTimeout(agent.whenIdle(), '后台中止并空闲')
+    await withTimeout(hub.whenIdle(), '前台完成')
+    await waitFor(() => h.ctx.reflection.state().last?.outcome === 'interrupted', '中止已记录')
+    clock.now += (CONFIG.lostAfterMinutes + 1) * 60_000
+    await h.ctx.reflection.tick()
+    await waitFor(async () => (await h.turnEnds(background())).length === 2, '下一次后台只运行新提示')
+    assert.equal(reports.some(report => report.kind === 'reflection/lost'), false)
+    const [input, ...extra] = await inputs()
+    assert.ok(input && input.data.id !== oldId)
+    assert.deepEqual(extra, [])
 })

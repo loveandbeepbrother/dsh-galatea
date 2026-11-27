@@ -8,10 +8,22 @@ import { join } from 'node:path'
 import * as ContextModule from '../context/index.js'
 import * as ReflectionModule from '../reflection/index.js'
 import { permissions } from '../mind/index.js'
-import { makeHarness, textReply, waitFor } from './harness.mjs'
+import { makeHarness, waitFor } from './harness.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 const CONFIG = new ReflectionModule.Config({ provider: 'development_fake-framework', model: 'framework-model-1', tidyProvider: 'development_fake-framework', tidyModel: 'framework-model-1' })
+
+function multiTextReply(texts, reason = 'stop') {
+    return function* () {
+        for (const [index, text] of texts.entries()) {
+            yield { type: 'block-start', index, blockType: 'text' }
+            yield { type: 'text-delta', index, text }
+            yield { type: 'block-end', index, block: { type: 'text', text } }
+        }
+        yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+        yield { type: 'finish', reason: { kind: reason } }
+    }
+}
 
 async function setup(t, overrides = {}, deps = {}) {
     const h = await makeHarness(t, { controller: true })
@@ -83,42 +95,87 @@ test('tidy 的权限：能写常驻记忆，不能写人格和长期认知', () 
     assert.equal(can.personaDaily, false)
 })
 
-test('工具结果：写明用时和小结；失败写明没做完；没跑不多话', () => {
-    const noteOf = ContextModule.tidyNote
-    assert.match(noteOf({ status: 'failed', reason: '超过 5 分钟', seconds: 300 }), /交接整理没做完（超过 5 分钟）/)
-    const done = noteOf({ status: 'done', summary: '改了常驻记忆一处', gaps: '文档补了一条', seconds: 42, tokens: 70000 })
-    assert.match(done, /用时 42 秒，上下文约 70000 token/)
-    assert.match(done, /改了常驻记忆一处/)
-    assert.match(done, /要你知道的：文档补了一条/)
+test('调过 assistant_tidy_done：completed 按声明结果，max-tokens 仍失败，均不读核心回复；只有 tidy 能调；没在跑时不记', async (t) => {
+    for (const reason of ['stop', 'max-tokens']) {
+        const { h, document, target } = await setup(t)
+        let replyReads = 0
+        h.ctx.core.replyOf = async () => { replyReads += 1; return { kind: 'unavailable', cause: 'record-missing' } }
+        let release
+        const gate = new Promise(resolve => { release = resolve })
+        h.adapter.scripts.push(async function* () {
+            await gate
+            yield* multiTextReply(['整理完了'], reason)()
+        })
+        const running = h.ctx.reflection.tidy('main', { document })
+        await waitFor(() => target() !== undefined && h.ctx.agents.get(target())?.status === 'running', '整理这一轮开始')
+        const call = async (id, args) => {
+            const endpoint = await h.ctx.core.toolEndpoint.open(id)
+            const response = await fetch(endpoint.url, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_tidy_done', arguments: args } }),
+            })
+            const body = JSON.parse(await response.text())
+            return body.error?.message ?? body.result.content[0].text
+        }
+        assert.match(await call('main', { summary: 'x' }), /./)
+        assert.deepEqual(JSON.parse(await call(target(), { summary: '常驻记忆改了一处', gaps: '文档补了一条' })), { recorded: true })
+        release()
+        const result = await running
+        if (reason === 'stop') {
+            assert.equal(result.status, 'done')
+            assert.equal(result.summary, '常驻记忆改了一处')
+            assert.equal(result.gaps, '文档补了一条')
+        } else {
+            assert.equal(result.status, 'failed')
+            assert.equal(result.reason, '这一轮以 max-tokens 结束')
+            assert.equal(result.summary, undefined, '截断轮即使交过工具结果也不能算成功')
+            assert.equal(result.gaps, undefined)
+        }
+        assert.equal(replyReads, 0, '先判结束原因，正常结束时显式工具结果优先，不读取 replyOf')
+        assert.equal((await h.turnEnds(target())).length, 1)
+        assert.equal(h.adapter.requests.filter(request => String(request.sessionId) === target()).length, 1, '没有重跑整理会话')
+        assert.deepEqual(JSON.parse(await call(target(), { summary: '晚了' })).recorded, false)
+    }
 })
 
-test('调过 assistant_tidy_done：按声明的小结和要说的话交回；只有 tidy 能调；没在跑时不记', async (t) => {
+test('兜底回复只取核心定稿末块，摘要截 300 字', async (t) => {
     const { h, document, target } = await setup(t)
-    let release
-    const gate = new Promise(resolve => { release = resolve })
-    h.adapter.scripts.push(async function* () {
-        await gate
-        yield* textReply('整理完了')
-    })
-    const running = h.ctx.reflection.tidy('main', { document })
-    await waitFor(() => target() !== undefined && h.ctx.agents.get(target())?.status === 'running', '整理这一轮开始')
-    const call = async (id, args) => {
-        const endpoint = await h.ctx.core.toolEndpoint.open(id)
-        const response = await fetch(endpoint.url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_tidy_done', arguments: args } }),
-        })
-        const body = JSON.parse(await response.text())
-        return body.error?.message ?? body.result.content[0].text
+    h.adapter.scripts.push(async function* () { yield* multiTextReply(['过程里的旧结论', '核心定稿'])() })
+    const result = await h.ctx.reflection.tidy('main', { document })
+    assert.equal(result.status, 'done')
+    assert.equal(result.summary, '核心定稿')
+    assert.equal(result.gaps, '')
+    assert.equal((await h.turnEnds(target())).length, 1)
+})
+
+test('兜底没有可用结果时失败且不重跑：withheld/silent/wait/open 与 max-tokens 正文', async (t) => {
+    for (const [reply, reason, finishReason = 'stop'] of [
+        [{ kind: 'withheld', notice: '未通过' }, '回复没有通过检查'],
+        [{ kind: 'silent' }, '只写了标记，没有整理结果'],
+        [{ kind: 'wait' }, '只写了标记，没有整理结果'],
+        [{ kind: 'open' }, '回复记录不全'],
+        [{ kind: 'reply', text: '截断正文', truncated: true }, '这一轮以 max-tokens 结束', 'max-tokens'],
+    ]) {
+        const { h, document, target, reports } = await setup(t)
+        let replyReads = 0
+        h.ctx.core.replyOf = async () => { replyReads += 1; return reply }
+        h.adapter.scripts.push(multiTextReply(['不应当回读的原稿', '截断正文'], finishReason))
+        const result = await h.ctx.reflection.tidy('main', { document })
+        assert.equal(result.status, 'failed')
+        assert.equal(result.reason, reason)
+        assert.equal(result.summary, undefined, '不回读原稿，也不拿截断正文当整理结果')
+        assert.equal(result.gaps, undefined)
+        assert.equal((await h.turnEnds(target())).length, 1)
+        assert.equal(h.adapter.requests.filter(request => String(request.sessionId) === target()).length, 1, '没有重跑整理会话')
+        assert.equal(replyReads, finishReason === 'max-tokens' ? 0 : 1, '先判结束原因，再决定是否读核心兜底')
+        const internal = reports.filter(item => item.kind === 'core/internal')
+        assert.equal(internal.length, reply.kind === 'open' ? 1 : 0)
+        if (reply.kind === 'open') {
+            assert.equal(internal[0].sessionId, target())
+            assert.match(internal[0].text, /交接整理 .*已结束，但核心回复仍是 open/)
+        }
     }
-    assert.match(await call('main', { summary: 'x' }), /./)
-    assert.deepEqual(JSON.parse(await call(target(), { summary: '常驻记忆改了一处', gaps: '文档补了一条' })), { recorded: true })
-    release()
-    const result = await running
-    assert.equal(result.summary, '常驻记忆改了一处')
-    assert.equal(result.gaps, '文档补了一条')
-    assert.deepEqual(JSON.parse(await call(target(), { summary: '晚了' })).recorded, false)
 })
 
 test('交接工具和整理接在一起：执行方接受之后才整理，整理的结果写进工具结果；执行方拒了不整理', async (t) => {
@@ -148,7 +205,7 @@ test('交接工具和整理接在一起：执行方接受之后才整理，整�
         const response = await fetch(endpoint.url, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_context_handoff', arguments: { document } } }),
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_context_handoff', arguments: { document, resume: false } } }),
         })
         const body = JSON.parse(await response.text())
         return body.result.content[0].text

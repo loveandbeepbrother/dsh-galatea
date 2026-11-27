@@ -1,24 +1,35 @@
 /**
  * 消息出处 `core.provenance`：这条消息是谁说的。
  *
- * - 程序放消息走 `core.deliver`，出处在放进去时就写进 `source`。
- * - 经上游 `prompt` 进来的（`source.kind === 'user'`）：入口在调 `prompt` 之前用 `declare(requestId, …)` 声明，
- *   核心在 `agent/pre-step` 按 `rpcId` 找到声明，只往 `source` 里加字段（`speaker`、`via`、`link`），
- *   `kind`、`rpcId` 不动。没声明的按用户本人算；带 `principal` 的（上游只在发消息的不是主人时记它）不算。
- * - 声明只放在内存里，写进日志就清掉。所以 Host 重启后才领走的 `user` 消息（本进程没见它进收件箱）
- *   找不到声明，记成"未知"，不当用户本人。
- * - 读的人读 `user/message` 的 `source.speaker`；要求"用户本人"的地方调 `latestFromUser`，只认 `speaker.kind === 'user'`。
- * - 分类、来源标注、记下开启这一轮的消息也在同一个 pre-step 里做，下一步加。
+ * 作者根据消息携带的 `source` 和按 kind 登记的声明解释。
+ * `stamp` 将解释结果写进消息，`latestFromUser` 按同一规则读取日志原件。
  *
  * @module @loveandbeepbrother/dsh-galatea/core/provenance
  */
 
+import { isDeepStrictEqual } from 'node:util'
+import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import { z } from 'zod'
+import { describeError } from '../executor/errors.js'
+
+/** 本人最近一次真实发言：唯一 owner 键，只存时刻和入口，不存正文。 */
+export const provenanceDomainSpec = defineDomain({
+    name: 'mind_framework_core_provenance',
+    version: 1,
+    layout: 'per-record',
+    tables: {
+        user_spoke: {
+            valueSchema: z.object({ at: z.number().int().nonnegative(), entry: z.string().min(1) }).strict(),
+        },
+    },
+})
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import { withoutAnnotation } from './classify.js'
 
 /** 认不出是谁说的。 */
 export const UNKNOWN_SPEAKER = Object.freeze({ kind: 'unknown' })
 const USER_SPEAKER = Object.freeze({ kind: 'user' })
+const SUBAGENTS_SPEAKER = Object.freeze({ kind: 'program', plugin: 'subagents' })
 
 /** 合法的"谁说的"：用户本人、某个会话、外部调用方、某个插件（程序）、渠道上的别人（接群会话里群里其他人，由渠道准入声明）。 */
 export function validSpeaker(speaker) {
@@ -41,10 +52,6 @@ export function originFields({ via, link } = {}) {
     return { ...via === undefined ? {} : { via: { exit: via.exit, label: via.label } }, ...link === undefined ? {} : { link } }
 }
 
-function sameDeclaration(a, b) {
-    return JSON.stringify(a) === JSON.stringify(b)
-}
-
 /** 消息的原文（各文本块连起来，来源标注按 `source.annotation` 去掉）。 */
 export function messageText(message) {
     return withoutAnnotation(message).filter(block => block?.type === 'text').map(block => block.text).join('\n')
@@ -52,60 +59,182 @@ export function messageText(message) {
 
 /**
  * @param deps.readEvents - 读一个会话的全部日志事件（会话不存在时为空数组）。
+ * @param deps.declarationOf - 读取一个 kind 的已有声明。
  */
-export function createProvenance({ readEvents }) {
-    const declarations = new Map()
-    /** 本进程里见过进收件箱的 `user` 消息编号；领走时清掉。 */
-    const seen = new Set()
+export function createProvenance({ readEvents, declarationOf = () => undefined, table, now = Date.now,
+    awakeMinutes = 30, listSessions, pendingUserInputs = () => [], report = () => {} } = {}) {
+    const listeners = new Set()
+    const recoverers = new Map()
+    const failures = new Map()
+    let initialized = false
+    let recoverySince = null
+    let best = table?.get('owner') ?? null
+    let historyBest = best
+    let historyOriginals = []
+    let latestRealAt = -1
+    const pendingEvents = []
 
-    /**
-     * 入口在调 `prompt` 之前声明这条消息是谁说的。同一个 `requestId` 重复声明，内容相同算一次，不同的抛错。
-     * @param requestId - 调 `prompt` 时自己给的请求号（日志里是 `source.rpcId`）。
-     * @param declaration - `{ speaker, via?, link? }`。
-     */
-    function declare(requestId, declaration) {
-        if (typeof requestId !== 'string' || requestId === '') throw new TypeError('declare 需要 requestId')
-        if (!validSpeaker(declaration?.speaker)) throw new TypeError('declare 需要合法的 speaker')
-        const value = Object.freeze({ speaker: { ...declaration.speaker }, ...originFields(declaration) })
-        const existing = declarations.get(requestId)
-        if (existing !== undefined && !sameDeclaration(existing, value)) {
-            throw new Error(`请求号 ${requestId} 已经声明过别的出处`)
+    function notifyPersisted() {
+        if (lastUserSpoke().status !== 'ready' || best === null) return
+        while (pendingEvents.length > 0 && pendingEvents[0].at <= best.at) {
+            const event = pendingEvents.shift()
+            for (const listener of listeners) {
+                try { Promise.resolve(listener(event)).catch(error => report('core/user-spoke-listener-failed', { text: errorText(error) })) }
+                catch (error) { report('core/user-spoke-listener-failed', { text: errorText(error) }) }
+            }
         }
-        declarations.set(requestId, value)
     }
 
-    /** 上游的 `agent/inbox/inserted`。 */
-    function noteInserted(message) {
-        if (message?.source?.kind === 'user') seen.add(String(message.id))
+    async function persist(value) {
+        try {
+            if (value !== null && (best === null || value.at > best.at)) {
+                await table?.put('owner', value)
+                best = value
+            }
+            failures.delete('write')
+        } catch (error) { failures.set('write', errorText(error)); throw error }
+    }
+    let chain = Promise.resolve()
+    const serial = work => {
+        const next = chain.catch(() => {}).then(work)
+        chain = next.catch(() => {})
+        return next
+    }
+    const validAt = at => Number.isSafeInteger(at) && at >= 0
+    const errorText = describeError
+
+    /** 入口在首次接受真实原件时调用；重放者只恢复，不再次声明。 */
+    function userSpoke({ at, entry, original } = {}) {
+        if (!validAt(at) || typeof entry !== 'string' || entry === '') throw new TypeError('userSpoke 需要合法的 at 和 entry')
+        // 恢复扫描可能先读到这条刚落表的原件；此处保留声明到达时看到的边界。
+        const observedAt = best?.at ?? -1
+        return serial(async () => {
+            const historicalAt = historyBest?.at ?? -1
+            const recoveredOriginal = at === historicalAt && original !== undefined
+                && historyOriginals.some(candidate => isDeepStrictEqual(candidate, original))
+            if (at <= latestRealAt || at < historicalAt || (at <= observedAt && !recoveredOriginal)) return false
+            latestRealAt = at
+            pendingEvents.push({ at, entry, original })
+            await persist({ at, entry })
+            notifyPersisted()
+            return true
+        })
     }
 
-    /** 这条 `user` 消息该记成谁说的，以及出处的其余字段。 */
+    function lastUserSpoke() {
+        if (!initialized || failures.size > 0) return { status: 'not_ready', reason: !initialized ? '启动恢复未完成' : [...failures.values()].join('；') }
+        return { status: 'ready', last: best === null ? null : { ...best }, coveredSince: recoverySince }
+    }
+
+    function userAwake(at = now()) {
+        const state = lastUserSpoke()
+        if (state.status !== 'ready') return state
+        return { ...state, awake: state.last !== null && at - state.last.at < awakeMinutes * 60_000 }
+    }
+
+    function onUserSpoke(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+    }
+
+    /** 入口登记自己的原件恢复函数；核心不认识入口名单。历史恢复只推最大值，不发通知。 */
+    function recoverSource(entry, recover) {
+        recoverers.set(entry, recover)
+        if (initialized) {
+            failures.set(entry, '来源恢复未完成')
+            void initialize().catch(() => {})
+        }
+        return () => { recoverers.delete(entry); failures.delete(entry) }
+    }
+
+    function initialize() {
+        return serial(async () => {
+            const since = recoverySince ??= Math.max(0, now() - 6 * 3600_000)
+            let recovered = historyBest
+            const take = value => {
+                if (!validAt(value?.at) || typeof value?.entry !== 'string' || value.entry === '') throw new TypeError('恢复的本人发言时刻或入口无效')
+                if (recovered === null || value.at > recovered.at) {
+                    recovered = { at: value.at, entry: value.entry }
+                    historyOriginals = []
+                }
+                if (value.at === recovered.at && value.original !== undefined
+                    && !historyOriginals.some(candidate => isDeepStrictEqual(candidate, value.original))) historyOriginals.push(value.original)
+            }
+            if (listSessions !== undefined) {
+                try {
+                    for (const record of await listSessions()) {
+                        const sessionId = String(record.header.id)
+                        for (const event of await readEvents(sessionId)) {
+                            if (event?.type !== 'user/message') continue
+                            const source = event.data?.source ?? {}
+                            // 旧部署闸认得出的历史来源；只在迁移时处理旧 rpcId 和旧子会话标记。
+                            if (source.kind !== 'user' || source.speaker?.kind !== 'user') continue
+                            if ((source.principal !== undefined || source.speakerOrigin === 'host') && resolve(event.data).speaker.kind !== 'user') continue
+                            // 有自己原件的入口自行恢复；准入日志时间不能变成一次新说话。
+                            if (source.via !== undefined || source.rpcId?.startsWith('team-panel:') || source.rpcId?.startsWith('dev-session:')) continue
+                            if (source.speakerOrigin !== 'host' && source.principal === undefined && record.header.origin === 'subagent') continue
+                            const at = source.arrivedAt ?? event.time
+                            if (at < since) continue
+                            take({ at, entry: source.via?.label ?? '桌面' })
+                        }
+                    }
+                    failures.delete('desktop')
+                } catch (error) { failures.set('desktop', errorText(error)) }
+            }
+            for (const [entry, recover] of recoverers) {
+                try { for (const value of await recover()) take(value); failures.delete(entry) }
+                catch (error) { failures.set(entry, errorText(error)) }
+            }
+            historyBest = recovered
+            const newest = pendingEvents.at(-1)
+            const value = newest !== undefined && (recovered === null || newest.at > recovered.at)
+                ? { at: newest.at, entry: newest.entry } : recovered
+            try { await persist(value) } catch { /* persist 已记录失败，保留真人事件待重试。 */ }
+            initialized = true
+            notifyPersisted()
+            return lastUserSpoke()
+        })
+    }
+
+    /** 根据消息来源解释作者。 */
     function resolve(message) {
-        const source = message.source
-        const declared = typeof source.rpcId === 'string' ? declarations.get(source.rpcId) : undefined
-        if (declared !== undefined) return declared
-        if (source.principal !== undefined) return { speaker: UNKNOWN_SPEAKER }
-        if (!seen.has(String(message.id))) return { speaker: UNKNOWN_SPEAKER }
-        return { speaker: USER_SPEAKER }
+        const source = message?.source ?? {}
+        if (source.kind === 'user') {
+            if (source.principal !== undefined) {
+                return { speaker: source.principal?.kind === 'owner' ? USER_SPEAKER : UNKNOWN_SPEAKER }
+            }
+            const speaker = source.speakerOrigin === 'host' && validSpeaker(source.speaker) ? source.speaker : UNKNOWN_SPEAKER
+            return { speaker }
+        }
+        if (source.kind === 'agent-message') {
+            const { senderSessionId } = source
+            const speaker = typeof senderSessionId === 'string' && senderSessionId !== ''
+                ? { kind: 'session', sessionId: senderSessionId }
+                : UNKNOWN_SPEAKER
+            return { speaker }
+        }
+        if (source.kind === 'subagent-settled') return { speaker: SUBAGENTS_SPEAKER }
+        if (validSpeaker(source.speaker)) return { speaker: source.speaker }
+        const speaker = declarationOf(source.kind)?.speaker
+        return { speaker: validSpeaker(speaker) ? speaker : UNKNOWN_SPEAKER }
     }
 
-    /**
-     * pre-step 里给这一步的消息写上出处：只处理还没写出处的 `user` 消息，只加字段。
-     * @returns 写好的消息（没有要改的就是原数组）。
-     */
+    /** 写入各条消息的作者。作者变了就移除旧标注，供分类器重新生成。 */
     function stamp(messages) {
         let changed = false
         const result = messages.map((message) => {
-            const source = message?.source
-            if (source?.kind !== 'user' || source.speaker !== undefined) return message
-            const { speaker, via, link } = resolve(message)
-            if (typeof source.rpcId === 'string') declarations.delete(source.rpcId)
-            seen.delete(String(message.id))
+            const source = message.source ?? {}
+            const { speaker } = resolve(message)
+            if (isDeepStrictEqual(source.speaker, speaker)) return message
+
+            const nextSource = { ...source, speaker }
+            let content = message.content
+            if (source.annotation !== undefined) {
+                content = withoutAnnotation(message)
+                delete nextSource.annotation
+            }
             changed = true
-            return freezeMessage({
-                ...message,
-                source: { ...source, speaker, ...via === undefined ? {} : { via }, ...link === undefined ? {} : { link } },
-            })
+            return freezeMessage({ ...message, source: nextSource, content })
         })
         return changed ? result : messages
     }
@@ -115,22 +244,24 @@ export function createProvenance({ readEvents }) {
      * @param options.after - 只看这个时刻（毫秒）以后进日志的。
      */
     async function latestFromUser(sessionId, { after } = {}) {
+        const isContext = data => data?.source?.intent === 'context' || declarationOf(data?.source?.kind)?.intent === 'context'
         const messages = (await readEvents(String(sessionId)))
-            .filter(event => event?.type === 'user/message' && (after === undefined || event.time > after))
+            .filter(event => event?.type === 'user/message' && !isContext(event.data) && (after === undefined || event.time > after))
         let own = null
-        let index = -1
+        let other
         for (let i = messages.length - 1; i >= 0; i -= 1) {
-            if (messages[i].data?.source?.speaker?.kind === 'user') {
-                own = { text: messageText(messages[i].data), time: messages[i].time }
-                index = i
+            const { data, time } = messages[i]
+            const { speaker } = resolve(data)
+            if (speaker.kind === 'user') {
+                own = { text: messageText(data), time }
                 break
             }
+            other = { data, time, speaker }
         }
-        const other = messages.slice(index + 1).find(event => event.data?.source?.speaker?.kind !== 'user')
         return {
             own,
             ...other === undefined ? {} : {
-                otherAfter: { text: messageText(other.data), time: other.time, speaker: other.data?.source?.speaker ?? UNKNOWN_SPEAKER },
+                otherAfter: { text: messageText(other.data), time: other.time, speaker: other.speaker },
             },
         }
     }
@@ -143,5 +274,5 @@ export function createProvenance({ readEvents }) {
         return withoutAnnotation(message)
     }
 
-    return Object.freeze({ declare, noteInserted, stamp, latestFromUser, original })
+    return Object.freeze({ resolve, stamp, latestFromUser, original, userSpoke, lastUserSpoke, userAwake, onUserSpoke, recoverSource, initialize, pendingUserInputs })
 }

@@ -9,14 +9,16 @@
  * 默认会话并保存实际返回的 id，没有 binding 时不创建 Session/Agent/配对。
  */
 
+import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { z } from 'zod'
-import { CHANNEL_RELAY_PREFIX, NUDGE_ID_PREFIX, RELAY_ID_PREFIX, englishAsides, relayedInput, extractReplyBatches, extractSessionTurns, incomingFingerprintOf, latestDesktopInput, splitReplyText } from './replies.js'
+import { CHANNEL_RELAY_PREFIX, NUDGE_ID_PREFIX, RELAY_ID_PREFIX, channelInputs, englishAsides, inputOrigin, relayedInput, extractReplyBatches, extractSessionTurns, replyObligations, incomingFingerprintOf, latestDesktopInput, splitReplyText, userLanguageOf } from './replies.js'
+import { computeRequestId } from './channel-ingress.js'
 import { composeImages } from './compose.js'
-import { IMAGE_MEDIA_TYPES, MAX_OUTBOUND_IMAGE_BYTES, plainFileLinks, readOutboundFile, readOutboundImage, readOutboundVoice, splitReplySegments } from './media.js'
+import { IMAGE_MEDIA_TYPES, MAX_OUTBOUND_IMAGE_BYTES, MAX_OUTBOUND_FILE_BYTES, MAX_OUTBOUND_VOICE_BYTES, plainFileLinks, readOutboundFile, readOutboundImage, readOutboundVoice, splitReplySegments } from './media.js'
 import { QUOTA_NOTICE_DEFAULTS, quotaKey, quotaNoticeText, scopesOfKey, usageKey, usageWarningText, warningLevel } from './quota-notices.js'
 
 /** 内置的平台：官方 QQ 机器人、微信。别的平台由插件经 `registerPlatform` 登记（README“接新平台”）。 */
@@ -36,6 +38,7 @@ export const CHANNEL_REPORTS = Object.freeze({
     undelivered: 'channels/undelivered',
     englishAside: 'channels/english-aside',
     replyBlocked: 'channels/reply-blocked',
+    replyMissing: 'channels/reply-missing',
     // 一个绑定连着几片被平台确定没发出、暂停一阵，以及恢复。
     accountPaused: 'channels/account-paused',
     accountResumed: 'channels/account-resumed',
@@ -43,6 +46,12 @@ export const CHANNEL_REPORTS = Object.freeze({
     repliesEnded: 'channels/replies-ended',
     // 平台转来的报警（`onAlert`）格式不对，没有转报。
     alertInvalid: 'channels/alert-invalid',
+    // 用户本人的话在一轮里排久了，渠道回的那句“收到了”没发出去。
+    busyNoticeFailed: 'channels/busy-notice-failed',
+    // 会话的忙碌标记挂了很久、向宿主核实又说没在跑：多半是 turn/end 丢了。
+    busyStale: 'channels/busy-stale',
+    // 往同一个对象发消息的批排着队，前面那批卡住了（或占着太久）：接管这个对象的队，先让下一批发；恢复时报 resolved。
+    sendOrderTimeout: 'channels/send-order-timeout',
 })
 
 /**
@@ -50,8 +59,15 @@ export const CHANNEL_REPORTS = Object.freeze({
  */
 export const downNoticeOf = (word, returns) => `（${word}断开了，我暂时在这里回你${returns ? `；${word}恢复后会自动回到${word}` : ''}。）`
 
-/** 会话一轮的开始超过这么久还没等到结束，就不再当作忙（事件丢失时不至于一直扣着消息）。 */
+/**
+ * 会话一轮的开始超过这么久还没等到结束，就向宿主核实一次是不是真在跑（`busyTurnOf`）。
+ * 这个阈值只用来触发核实，不是判决：长轮照样算忙，只有宿主说没在跑时才清掉标记。
+ */
 const BUSY_STALE_MS = 60 * 60_000
+/** 会话忙的时候，连发的几条从第一条算起最多等这么久就准入（照样进队，和转来的话按到达先后排）。 */
+const BUSY_MERGE_CAP_MS = 90_000
+/** 本人来信从原发到渠道收件至少隔这么久，准入时才带上这两个时刻。 */
+const LATE_RECEIPT_MS = 60_000
 
 /** 凭据域固定为 galatea-channels（JS 字符串即公开 brand 值）。 */
 const CREDENTIAL_SCOPE = 'galatea-channels'
@@ -67,15 +83,96 @@ const DELIVERY_ID_DOMAIN = 'channel-delivery/1'
 /** 分块、QQ 被动回复上限、相邻发送最小间隔。 */
 const REPLY_CHUNK_LIMIT = 1000
 
-/** 助手判断对方话没说完时的整条回复；渠道不发送它。 */
+/**
+ * 等待、不发两种标记的写法：只用在给模型的说明里（`index.js`）。一轮是不是等待、不发由核心定（`replyOf` 的类别），
+ * 渠道不再拿正文和它们比。
+ */
 export const WAIT_MARKERS = Object.freeze(['[等待]', '【等待】'])
-/** 助手决定这一轮不发到手机时的整条回复：渠道照等待标记一样吞掉，不发、不等、不提醒。 */
 export const NO_SEND_MARKERS = Object.freeze(['[不发]', '【不发】'])
+
+/** 同一快照的核心结果转成渠道正文；空轮说明优先于 silent，文件由批次另行携带。 */
+function replyTextOf(batch) {
+    if (batch.noText === true) return batch.text
+    if (batch.replyKind === 'withheld') return batch.notice
+    if (batch.replyKind !== 'reply') return ''
+    return `${batch.text}${batch.truncated === true ? '\n\n（回复到了长度上限，后面被截断了。）' : ''}`
+}
+
+/** 没有正文也没有文件的 silent，以及尚未结束、取不到结果、等对方的轮，不进入投递。 */
+function replySendable(batch) {
+    return batch.noText === true || batch.replyKind === 'reply' || batch.replyKind === 'withheld'
+        || (batch.replyKind === 'silent' && batch.files.length > 0)
+}
+
+/** 同渠道全发出时沿用原来的一句；其他情况逐片说明。 */
+function pushedPieceLines(result, label) {
+    if (result.pieces.every(piece => piece.outcome === 'sent' && piece.platform === result.platform)) return ''
+    const outcomes = { failed: '确定没发出去', unknown: '结果不明', held: '留待补发', unsent: '没有发' }
+    return result.pieces.map(({ kind, platform, outcome, label: via }, index) => {
+        const detail = outcome !== 'sent'
+            ? outcomes[outcome]
+            : platform === result.platform ? `已发到${label}` : `${label}发不了，改发到${via}`
+        return `第 ${index + 1} 片${KIND_WORDS[kind] ?? '文字'}：${detail}。`
+    }).join('\n')
+}
+
+/** 中途发送的工具结果，附上没发成的片会不会自己重发。 */
+export function pushedText(result, label) {
+    const left = result.repliesLeft === null ? '' : `这条消息还剩 ${result.repliesLeft} 次回复。`
+    const unsent = result.unsent > 0 ? `${result.unsent} 片放不下，没有发。` : ''
+    const held = result.held > 0 ? `${result.held} 片留着，等对方下一条消息之后自动补发，不用重发。` : ''
+    const failed = result.failed > 0 ? `${result.failed} 片确定没发出去（在发出之前就出错了，对方没收到）；渠道不会自己重发，要发就再调用一次。` : ''
+    const unknown = result.unknown > 0 ? `${result.unknown} 片结果不明：交给平台以后没有确认到，可能到了也可能没到；渠道不会自动重发，重发前先问对方收到没有。` : ''
+    // 这个渠道发不了的内容改了发法：照实说明。
+    const routed = (result.routed ?? []).map(note => `${note}。`).join('')
+    const pieces = pushedPieceLines(result, label)
+    const summary = pieces === '' ? `已发到${label}：${result.sent} 片。` : `${pieces}\n`
+    return `${summary}${failed}${unknown}${held}${unsent}${left}${routed}`
+}
+/**
+ * 中途发送排在同一个对象的别的批后面、`pushWaitMs` 内还没轮到：这是给模型看的话。
+ * 关键是看得出还没发出、不要当作已送达、也不要重发；之后真发出去（或没发成）经渠道提示告诉会话。
+ */
+export const QUEUED_PUSH_TEXT = '还没发出：排在上一条回复后面，轮到了会自动发，发出结果稍后告诉你。不要当作已送达，也不要重发。'
+/** 同上，交给语音合成服务的说法（它只要一句话）：说清会自己发，不用再走别的去向。 */
+export const QUEUED_VOICE_DETAIL = '排在上一条回复后面，稍后发出'
+/**
+ * 中途发送轮到了、交给平台了，从调用起 `pushReturnMs` 内还没发完：给模型看的话。有的平台发一个文件要半分钟以上，调用方（Claude Code
+ * 等）自己的时限可能更短；先交回这句，免得调用方报一个像失败的超时、引出重发。编号和经历库里这次中途发送的条目一致。
+ */
+export const sendingPushText = id => `已交给渠道，还在发：手机那边还没确认发完。发出或没发成会经渠道提示告诉你（这次发送的编号 ${id}）。不要当作已送达，也不要重发。`
+/** 同上，交给语音合成服务的说法。 */
+export const SENDING_VOICE_DETAIL = '已交给渠道，还在发'
+/**
+ * 回过“还没发出”（排队没轮到）或“还在发”（到点没发完）的那次中途发送，后来发出了：附给会话下一轮的一句。
+ * `text` 是那次发送的文字，可能为空；`said` 是当时交回的说法。
+ */
+export function queuedPushDoneText(text, result, label, said = '还没发出') {
+    const head = Array.from(String(text ?? '').replace(/\s+/g, ' ').trim()).slice(0, 24).join('')
+    const prefix = `（渠道提示，不是对方说的：之前回过“${said}”的那次中途发送${head === '' ? '' : `「${head}…」`}，`
+    const pieces = pushedPieceLines(result, label)
+    return pieces === ''
+        ? `${prefix}${said === '还没发出' ? '排到以后' : ''}已经发出 ${result.sent} 片，不用重发。）`
+        : `${prefix}结果如下。）\n${pieces}`
+}
 /**
  * 中枢的话没走排在回复先后（`replyOrder`）第一位的渠道、而这个会话接着它时，写在那条消息开头的说明（`rerouteNote` 开着时）。
  * 参数都是写给对方看的渠道名。
  */
 export const rerouteNoteOf = (preferred, via) => `（${preferred}现在发不出，这条改从${via}发。）`
+/**
+ * 休息时段攒着、到点时已经过时没发的那一轮，下一轮交给会话的提醒。模型看不到轮号，所以写攒下的时刻和开头的话，
+ * 让它认得出丢的是哪一段。
+ * @param held - `{ at, text }`：攒下的时刻（毫秒）和攒着的那段文字；`timeZone` 是核心的时区。
+ */
+export function staleHeldText({ at, text }, timeZone) {
+    const clock = new Date(at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', timeZone })
+    const head = String(text ?? '').replace(/\s+/g, ' ').trim()
+    const quoted = head === '' ? '' : `，开头是“${head.slice(0, 40)}${head.length > 40 ? '…' : ''}”`
+    return `（渠道提示，不是对方说的：你 ${clock} 写的一段回复${quoted}，在休息时段里攒着，到点时已经过时（之后对方说过话，或者已经有话发给了对方），没有发出去。里面还有要紧的，就在这一轮重新说。）`
+}
+/** 用户本人的话在会话的一轮里排久了，渠道直接回给用户的固定说明。 */
+export const BUSY_NOTICE = '（渠道提示：消息收到了，这边还在忙上一件事，做完就回你。）'
 /** 一片被平台确定没发出、改经别的渠道发出时，写在改道那条开头的说明；同一批只说一次。参数是渠道名。 */
 export const rejectedNoteOf = (from, via) => `（${from}没发出去，这条改从${via}发。）`
 /** 改道的是图片、文件、语音时，在它前面另发一片的说明（正文是本机路径，没法在开头加字）。 */
@@ -109,6 +206,34 @@ export function pushEntryOf(rows, label) {
         party: label ?? '渠道',
         ...row.system !== undefined ? { role: 'system', kind: '渠道提醒' } : { role: 'assistant', kind: '中途发给用户' },
         text: `${by}${body}${sent ? '' : '\n\n（没有发出去）'}`,
+    }
+}
+
+/**
+ * 经历库里一条“到点发出”（来源 `channel-pushes`）：休息时段攒着的回复到点发到了哪、发出没有。回复本身经历库里已经有，
+ * 这一条只记投递。编号是 `held:<会话>:<轮>:<endSeq>`。
+ * @param row - 这一轮在 main_turns 里的记录（`turn`、`endSeq`、`text`、`at`）；`parts` 是这一批的片（改道发出的已按发出算）。
+ * @param options.label - 渠道名；`deferred` 是留到对方下一条消息之后的片数；`timeZone` 是核心的时区。
+ */
+export function heldSentEntryOf(row, parts, { label, deferred = 0, timeZone }) {
+    const at = Math.max(row.at, ...parts.map(part => part.sentAt ?? 0))
+    const clock = new Date(at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', timeZone })
+    const head = String(row.text ?? '').replace(/\s+/g, ' ').trim()
+    const quoted = head === '' ? '' : `，开头是“${head.slice(0, 40)}${head.length > 40 ? '…' : ''}”`
+    const sent = parts.filter(part => part.state === 'sent').length
+    const failed = parts.filter(part => part.state === 'failed').length
+    const unknown = parts.length - sent - failed
+    const counts = [sent > 0 ? `送达 ${sent} 片` : '', failed > 0 ? `失败 ${failed} 片` : '', unknown > 0 ? `结果不明 ${unknown} 片` : ''].filter(Boolean)
+    const result = sent === parts.length ? `发出了 ${sent} 片` : `${parts.length} 片里${counts.join('、')}`
+    return {
+        id: `held:${row.sessionId}:${row.turn}:${row.endSeq}`,
+        thread: row.sessionId,
+        at,
+        tie: 0,
+        party: label,
+        role: 'system',
+        kind: '到点发出',
+        text: `休息时段攒着的一段回复${quoted}，${clock} 到点发到${label}：${result}${deferred > 0 ? `，另有 ${deferred} 片留到对方下一条消息之后` : ''}。`,
     }
 }
 
@@ -195,7 +320,33 @@ const STALL_NOTICES = Object.freeze({
     RATE_LIMIT: '（模型服务暂时限流，我在等着重试。恢复后会自动接着回这条，不用重发。）',
     SERVER: '（模型服务暂时出错，我在等着重试。恢复后会自动接着回这条，不用重发。）',
 })
+const FAILED_TURN_NOTICE = '（刚才这条没回上：出错了，重试也没成。你再发一句，我就接着回这条。）'
 const SEND_GAP_MS = 2000
+/**
+ * 往同一个对象（一个私聊或一个群）发消息按批排队：一批开始发以后，这个对象只放这一批的片，别的批按到达先后排在后面。
+ * 前面那批没有进展超过 `ORDER_STALL_MS`（片发完以后一直没动，或一片进去以后平台一直没回来），或者占着超过
+ * `ORDER_MAX_HOLD_MS`，后面的批就接管这个对象的队，报 `channels/send-order-timeout`。
+ */
+const ORDER_STALL_MS = 90_000
+const ORDER_MAX_HOLD_MS = 600_000
+/** 排队时多久看一次前面那批还卡不卡着：取离两个时限更近的那个，夹在这个范围里（不长时间睡着，也不空转）。 */
+const ORDER_CHECK_MIN_MS = 10
+const ORDER_CHECK_MAX_MS = 250
+/** 一次中途发送在队里最多等这么久：没轮到就先给模型回 `queued`，发送留在后台接着排。 */
+const PUSH_WAIT_MS = 20_000
+/** 一次中途发送从调用起最多等这么久就交回结果：还没发完就回 `sending`，发送在后台接着发（有的平台发一个文件要半分钟以上）。 */
+const PUSH_RETURN_MS = 120_000
+/**
+ * 发送前最后一次来源核对没能同步确认“快照之后没再追加”（例如下一轮紧接着开了头、正在跑），或者读的工夫尾部动了、
+ * 取不到一致的快照：再取一份核之前依次等这么久。等完仍赶上尾部在动的，按最近那份核对通过的快照发。
+ */
+const SOURCE_RECHECK_WAITS_MS = Object.freeze([50, 200, 500])
+/**
+ * 准备回复、中枢的轮这两处一份一致的快照都没取到（`readSettledCut` 交回 null）时，过这么久再叫醒这个会话一次；
+ * 连着这么多次都取不到就记一条日志、不再定时，等下一次自然叫醒。这样回复最晚晚几秒，不取决于下一轮什么时候结束。
+ */
+const CUT_RETRY_WAKE_MS = 2000
+const CUT_RETRY_WAKE_LIMIT = 5
 /**
  * 配对结果的保存（建绑定、开始收件）最多等这么久：卡住时结束这次尝试并报 PAIR_SAVE_TIMEOUT，
  * 设置页不会一直停在“连接中”。晚到的保存看到尝试已结束，会停用它写下的绑定。
@@ -418,6 +569,11 @@ const incomingSchema = z.object({
     nativeMessageId: nonEmpty.nullable(),
     nativeSeq: z.number().int().nonnegative().nullable(),
     createdAt: createdAtSchema,
+    // 原件的固定发言时刻；旧行缺省时沿用首次收件 createdAt。
+    userSpokeAt: createdAtSchema.optional(),
+    // 准入时会话在跑，所以用 steer；该条可能留到下一轮，按真正处理它的那一轮记账。
+    steered: z.literal(true).optional(),
+    steerNoted: z.literal(true).optional(),
 }).strict()
 
 const receiptSchema = z.object({
@@ -454,9 +610,10 @@ const outgoingSchema = z.object({
     // mainTurn：中枢里没有渠道输入的一轮的回复，借对方最近一条消息的锚点发出；同一轮只记在一个渠道名下。
     mainTurn: z.boolean().optional(),
     // system：渠道自己发的固定说明（task 任务进度，group 绑定确认与“会话不在了”，quota 额度用完与用量提醒，
-    // stall 模型请求在等重试，account 一个平台断开太久的告警（名字沿用旧的），reroute 改道的图片、文件、语音前面插的那片说明），
+    // stall 模型请求在等重试，或者重试用完、这一轮失败了，account 一个平台断开太久的告警（名字沿用旧的），reroute 改道的图片、文件、语音前面插的那片说明，
+    // busy 用户本人的话在会话的一轮里排久了、渠道先回的那句“收到了”），
     // 不是绑定会话写的话：不算回答了对方的消息，不进未送达说明，经历库记为渠道提醒。
-    system: z.enum(['task', 'group', 'quota', 'stall', 'account', 'reroute']).optional(),
+    system: z.enum(['task', 'group', 'quota', 'stall', 'account', 'reroute', 'busy']).optional(),
     // failedAt：这一片记为失败或结果不明的时间；reportedAt：已经告诉助手的时间（附给会话的提示在一轮正常结束、
     // 模型确实跑过以后才算告诉了；以前是写进对方下一条输入，或立即开一轮告诉）。
     // nextInputOnly：以前立即开一轮告诉助手、那一轮的回复也没送到时记的（防循环）；不再开轮，旧记录照读。
@@ -486,6 +643,8 @@ const outgoingSchema = z.object({
     state: z.enum(['prepared', 'sending', 'sent', 'failed', 'unknown']),
     receipt: receiptSchema.nullable(),
     errorCode: nonEmpty.nullable(),
+    // sentAt：平台收下这一片的时刻（毫秒）：真正交给平台、平台回了接收回执时记，别的状态没有它。
+    sentAt: createdAtSchema.optional(),
 }).strict()
 
 /**
@@ -518,6 +677,15 @@ export const channelDefaultSchema = z.object({
  *   都是这一条决定下的投递，续发与补发一直按当初的锚点核对，不会换锚点再发一遍。
  */
 export const mainTurnSchema = z.discriminatedUnion('kind', [
+    // 轮末零投递已经报告：按会话、轮、结束序号、绑定持久去重，不代表投递或重发决定。
+    z.object({
+        kind: z.literal('reply-missing'),
+        sessionId: nonEmpty,
+        turn: createdAtSchema,
+        endSeq: createdAtSchema,
+        bindingId: nonEmpty,
+        at: createdAtSchema,
+    }).strict(),
     z.object({
         kind: z.literal('from'),
         sessionId: nonEmpty,
@@ -566,12 +734,12 @@ export const channelTableSchemas = Object.freeze({
 function normalizeHost(ctx) {
     if (!isRecord(ctx)) fail('INVALID_CONTEXT', 'ctx 必须是 Host 依赖对象')
     const { sessionController, sessionQuery, sessions, credentials, core } = ctx
-    if (!isRecord(core) || typeof core.provenance?.original !== 'function' || typeof core.deliver !== 'function'
-        || typeof core.turnRoute !== 'function' || typeof core.outcomeOf !== 'function' || typeof core.sessions?.hub !== 'function'
+    if (!isRecord(core) || typeof core.provenance?.original !== 'function' || typeof core.provenance.resolve !== 'function' || typeof core.deliver !== 'function'
+        || typeof core.turnRoute !== 'function' || typeof core.replyOf !== 'function' || typeof core.replyDecisionOf !== 'function' || typeof core.sessions?.hub !== 'function'
         || typeof core.attach !== 'function' || typeof core.detach !== 'function' || typeof core.pending !== 'function'
         || typeof core.quietHours?.inQuiet !== 'function' || typeof core.quota?.detail !== 'function'
         || typeof core.executors?.gatedFailure !== 'function') {
-        fail('INVALID_CONTEXT', 'ctx.core 缺 provenance.original、deliver、turnRoute、outcomeOf、sessions.hub 或 attach/detach/pending：渠道要接框架核心')
+        fail('INVALID_CONTEXT', 'ctx.core 缺 provenance.original、provenance.resolve、deliver、turnRoute、replyOf、replyDecisionOf、sessions.hub 或 attach/detach/pending：渠道要接框架核心')
     }
     // 默认会话由渠道自己 create 并保存，绝不管理 Agent handle。
     if (!isRecord(sessionController) || typeof sessionController.create !== 'function') {
@@ -634,6 +802,13 @@ function normalizeOptions(options) {
     // 合并等待：最后一条消息到达后安静多久才准入。只有图片的消息等更久，好让随后的文字一起送达。
     const mergeTextMs = options.mergeTextMs ?? 0
     const mergeImageMs = options.mergeImageMs ?? 0
+    // 用户配过的等待压过平台自己声明的：`mergeUserSet` 表示上面两个是用户配的（不是默认值），
+    // `mergeOverrideMs` 是用户按平台配的（平台名 → 毫秒，文字和图片一样），最优先。
+    const mergeUserSet = options.mergeUserSet === true
+    const mergeOverrideMs = options.mergeOverrideMs ?? {}
+    if (!isRecord(mergeOverrideMs) || Object.values(mergeOverrideMs).some(value => !Number.isSafeInteger(value) || value < 0)) {
+        fail('INVALID_OPTIONS', 'mergeOverrideMs 必须是 { 平台名: 非负整数毫秒 }')
+    }
     // 一组从第一条起最多攒多久：不给时不设上限。
     const mergeCapMs = options.mergeCapMs ?? null
     // 助手回复等待标记后最多再等多久；0 表示不启用等待，标记按普通文字发送。
@@ -645,8 +820,19 @@ function normalizeOptions(options) {
     const pairCommitTimeoutMs = options.pairCommitTimeoutMs ?? PAIR_COMMIT_TIMEOUT_MS
     // 一个平台断开多久后经别的渠道告诉对方；0 表示不告警。
     const downAlarmMs = options.downAlarmMs ?? 0
+    // 用户本人的话在会话一轮里排了这么久还没交进去，渠道先回用户一句“收到了”；0 表示不发。
+    const busyNoticeMs = options.busyNoticeMs ?? 0
+    if (!Number.isSafeInteger(busyNoticeMs) || busyNoticeMs < 0) fail('INVALID_OPTIONS', 'busyNoticeMs 必须是非负整数毫秒')
     // 中枢发到手机时渠道的先后（平台名）；空时按对方最近在哪说话。rerouteNote：没走第一位时开头注明。
     const replyOrder = options.replyOrder ?? []
+    // 记一条日志（不进异常报告）；未提供时不记。
+    const log = options.log ?? null
+    if (log !== null && typeof log !== 'function') fail('INVALID_OPTIONS', 'log 必须是函数')
+    // 取不到一致的快照后多久再叫醒一次（测试缩短用）。
+    const cutRetryWakeMs = options.cutRetryWakeMs ?? CUT_RETRY_WAKE_MS
+    // 插进正在跑的一轮的用户的话、那一轮整条不发又没中途回他：交给调用方记一笔账（按周数，不报异常）；未提供时不记。
+    const recordSteered = options.recordSteered ?? null
+    if (recordSteered !== null && typeof recordSteered !== 'function') fail('INVALID_OPTIONS', 'recordSteered 必须是函数')
     if (!Array.isArray(replyOrder) || !replyOrder.every(isNonEmptyString)) fail('INVALID_OPTIONS', 'replyOrder 必须是平台名数组')
     const rerouteNote = options.rerouteNote === true
     // 群第一次说话、还没接会话时按群找要接的会话（见 setGroupResolver）；也可以在运行中由别的插件设。
@@ -672,12 +858,18 @@ function normalizeOptions(options) {
     // 暂停：同一个绑定连着几片被平台确定没发出就暂停它多久；0 片表示不暂停。
     const pauseRejects = options.pauseRejects ?? 2
     const pauseMs = options.pauseMs ?? 15 * 60_000
-    for (const value of [mergeTextMs, mergeImageMs, mergeCapMs ?? 0, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, pairCommitTimeoutMs, undeliveredGraceMs, pauseMs]) {
-        if (!Number.isSafeInteger(value) || value < 0) fail('INVALID_OPTIONS', 'mergeTextMs / mergeImageMs / mergeCapMs / waitTimeoutMs / qqRelayWindowMs / downAlarmMs / undeliveredGraceMs / pauseMs 必须是非负整数毫秒')
+    // 往同一个对象发消息按批排队：前面那批停滞多久、占着多久以后，后面的批接管这个对象的队。
+    const orderStallMs = options.orderStallMs ?? ORDER_STALL_MS
+    const orderMaxHoldMs = options.orderMaxHoldMs ?? ORDER_MAX_HOLD_MS
+    // 一次中途发送（assistant_channel_send）在队里最多等多久，没轮到就先回 queued，发送在后台接着排。
+    const pushWaitMs = options.pushWaitMs ?? PUSH_WAIT_MS
+    const pushReturnMs = options.pushReturnMs ?? PUSH_RETURN_MS
+    for (const value of [mergeTextMs, mergeImageMs, mergeCapMs ?? 0, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, pairCommitTimeoutMs, undeliveredGraceMs, pauseMs, orderStallMs, orderMaxHoldMs, pushWaitMs, pushReturnMs]) {
+        if (!Number.isSafeInteger(value) || value < 0) fail('INVALID_OPTIONS', 'mergeTextMs / mergeImageMs / mergeCapMs / waitTimeoutMs / qqRelayWindowMs / downAlarmMs / undeliveredGraceMs / pauseMs / orderStallMs / orderMaxHoldMs / pushWaitMs / pushReturnMs 必须是非负整数毫秒')
     }
     if (!Number.isSafeInteger(downChecks) || downChecks < 1) fail('INVALID_OPTIONS', 'downChecks 必须是正整数')
     if (!Number.isSafeInteger(pauseRejects) || pauseRejects < 0) fail('INVALID_OPTIONS', 'pauseRejects 必须是非负整数')
-    return { platforms: normalizedPlatforms, createIngress, domain, now, sleep, random, mergeTextMs, mergeImageMs, mergeCapMs, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, replyOrder, rerouteNote, pairCommitTimeoutMs, compositeDir, resolveGroup, isArchived, quotaNotices, mainTurnReplies, report, downChecks, undeliveredGraceMs, pushed, pauseRejects, pauseMs }
+    return { platforms: normalizedPlatforms, createIngress, domain, now, sleep, random, mergeTextMs, mergeImageMs, mergeUserSet, mergeOverrideMs, mergeCapMs, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, busyNoticeMs, replyOrder, rerouteNote, pairCommitTimeoutMs, compositeDir, resolveGroup, isArchived, quotaNotices, mainTurnReplies, report, downChecks, undeliveredGraceMs, pushed, pauseRejects, pauseMs, orderStallMs, orderMaxHoldMs, pushWaitMs, pushReturnMs, log, cutRetryWakeMs, recordSteered }
 }
 
 function openTables(domain) {
@@ -778,8 +970,21 @@ export async function createChannelRuntime(ctx, options) {
     let mergeTimer
     /** 正在一轮里的会话 → 这一轮开始的时间；由宿主按 turn/start、turn/end 报告。 */
     const busySessions = new Map()
-    /** 会话忙时扣着新消息：忙超时的那一刻再唤醒一次，免得 turn/end 丢了以后消息一直扣着。 */
+    /**
+     * 用户本人的话在会话一轮里被准入、还没查过有没有交进会话的：准入键 → `{ sessionId, binding, anchorKey, at, busySince, messageId }`。
+     * `messageId` 是这次准入交回的原生消息号：到点时按它看这条有没有被某一轮领走。
+     * 只在内存里：进程重启时那一轮反正已经结束。
+     */
+    const waitsInTurn = new Map()
+    /** 排久了的等待到点唤醒核对的计时器。 */
     let busyTimer
+    /** 会话 → 连着几次取不到一致的快照、定时叫醒的定时器（readSettledCut 交回 null 时，见 `cutUnavailable`）。 */
+    const cutRetries = new Map()
+    /** 各活会话最近一次取的快照及开始取时的位置，随会话实例释放。 */
+    const cutReads = new WeakMap()
+    /** 各会话最近一次中途发送（`push`）发成功的时刻：这之后不用再回一句“收到了”。 */
+    const lastPushedAt = new Map()
+
     /** 等待标记到期后唤醒核对的计时器。 */
     let waitTimer
     let closePromise = null
@@ -803,9 +1008,13 @@ export async function createChannelRuntime(ctx, options) {
     const ingressSessions = new Map()
     /** 在途异步动作（listen/receive/wake/send/pair 提交），close 排空。 */
     const inflight = new Set()
-    /** 每 peer 串行发送链与上次发送完成时间。 */
-    const peerChains = new Map()
+    /** 每 peer 上次发送完成时间。 */
     const peerLastSendAt = new Map()
+    /**
+     * 每 peer 的发送排队（`peerOrderOf`）：当前占着的批、排着的批。按批排队，不按片：一批开始发以后，这个对象
+     * 只放这一批的片，别的批排在后面。
+     */
+    const peerOrders = new Map()
     /** 各绑定的后台投递：bindingId → { again, promise }。 */
     const deliveryJobs = new Map()
     /**
@@ -1002,10 +1211,9 @@ export async function createChannelRuntime(ctx, options) {
     }
 
     function readOutgoing(deliveryId) {
-        const raw = readRecord(tables.outgoing, deliveryId)
+        const raw = tables.outgoing.get(deliveryId)
         if (raw === undefined) return null
-        const parsed = outgoingSchema.safeParse(raw)
-        return parsed.success ? parsed.data : null
+        return outgoingSchema.parse(raw)
     }
 
     function readIncomingRows() {
@@ -1019,12 +1227,10 @@ export async function createChannelRuntime(ctx, options) {
 
     function readDeliveries(bindingId, turn, endSeq) {
         const rows = []
-        for (const [deliveryId, value] of readEntries(tables.outgoing)) {
-            const parsed = outgoingSchema.safeParse(value)
-            if (!parsed.success) continue
-            if (parsed.data.bindingId !== bindingId) continue
-            if (parsed.data.turn !== turn || parsed.data.endSeq !== endSeq) continue
-            rows.push({ deliveryId, record: parsed.data })
+        for (const [deliveryId, value] of tables.outgoing.entries()) {
+            // 每行已在载入、写入时校验，只解析对上的行。
+            if (value?.bindingId !== bindingId || value?.turn !== turn || value?.endSeq !== endSeq) continue
+            rows.push({ deliveryId, record: outgoingSchema.parse(value) })
         }
         return rows
     }
@@ -1460,6 +1666,7 @@ export async function createChannelRuntime(ctx, options) {
         }
         return {
             messageId: raw.messageId,
+            time: raw.time,
             text: raw.text,
             images: images.map(image => ({ mediaType: image.mediaType, data: image.data })),
             ...isRecord(raw.quote) ? { quote: raw.quote } : {},
@@ -1593,6 +1800,8 @@ export async function createChannelRuntime(ctx, options) {
                 platformMessageId: message.messageId,
                 anchor,
             })
+            const receivedAt = config.now()
+            const userSpokeAt = Number.isSafeInteger(message.time) && message.time >= 0 && message.time <= receivedAt ? message.time : receivedAt
             await putIncoming(key, {
                 bindingId: current.bindingId,
                 platformMessageId: message.messageId,
@@ -1609,8 +1818,16 @@ export async function createChannelRuntime(ctx, options) {
                 requestId: null,
                 nativeMessageId: null,
                 nativeSeq: null,
-                createdAt: config.now(),
+                createdAt: receivedAt,
+                userSpokeAt,
             })
+            try {
+                await host.core.provenance.userSpoke({ at: userSpokeAt, entry: current.platform,
+                    original: { sessionId: current.sessionId, incomingKey: key } })
+            } catch (error) {
+                // 原件已经收下，不因独立的活动事实写入失败而拒收或卡住准入。
+                host.core.report?.('channels/user-spoke-write-failed', { sessionId: current.sessionId, text: describeError(error) })
+            }
             // 平台在这之后才推进续收位置（微信）或回确认（例如经手机转发的平台）；这里只请求一次合并对账。
             requestWakeSafely()
             return { status: RECEIVE.PERSISTED }
@@ -1703,6 +1920,7 @@ export async function createChannelRuntime(ctx, options) {
                 sessionTitle: isNonEmptyString(found.sessionTitle) ? found.sessionTitle.trim() : found.sessionId,
             }
             await putRecord(tables.bindings, bindingSchema, key, group)
+            await restartMainTurns(group)
             return { group }
         })
     }
@@ -1724,7 +1942,7 @@ export async function createChannelRuntime(ctx, options) {
                 reply: { onBehalfOfUser: true },
             })
         } catch (error) {
-            return { status: 'unavailable', reason: error?.message ?? String(error) }
+            return { status: 'unavailable', reason: describeError(error) }
         }
     }
 
@@ -1833,7 +2051,7 @@ export async function createChannelRuntime(ctx, options) {
             via: originOf(group, false, labelOf(group.platform)).via,
         })
         // 结果不明（可能已经在会话里）时先不记转走：下次再交，核心按键认出交过，返回 duplicate。
-        if (result.status !== 'delivered' && result.status !== 'duplicate') return
+        if (result.status !== 'delivered' && result.status !== 'duplicate' && result.status !== 'held') return
         for (const key of keys) {
             await serialize(key, async () => {
                 const latest = readIncoming(key)
@@ -1878,9 +2096,9 @@ export async function createChannelRuntime(ctx, options) {
      * 平台确定没发出时不改道（只改会话写的话）：群说明的范围只有这个群，无处可改；私聊的说明（额度、等重试、平台掉线）
      * 确定没发出就不算说过，由各自的调用方下次照常重新选路再说（那时暂停的绑定已被跳过），这里再改道会和那次重说各发一遍；
      * 它们也不进给会话的未送达说明，不会引出会话补发。连续没发出照样计入暂停（sendPrepared 里数）。
-     * @returns {Promise<'sent'|'failed'>}
+     * @returns {Promise<'sent'|'failed'|'skipped'|'unavailable'>}
      */
-    async function sendSystem(binding, text, { key, system, anchor }) {
+    async function sendSystem(binding, text, { key, system, anchor, firstSend }) {
         const state = stateOf(binding.platform)
         // 给定锚点时借对方那条消息发（私聊的额度说明）；否则群用自己的固定系统锚点。
         const anchorKey = anchor ?? anchorCredentialKey(binding.bindingId, `${SYSTEM_ANCHOR_ID}:${binding.conversationId}`)
@@ -1895,43 +2113,51 @@ export async function createChannelRuntime(ctx, options) {
         }
         const parts = replyParts(binding.platform, text)
         const endSeq = config.now()
-        for (let index = 0; index < parts.length; index += 1) {
-            if (closing) return 'failed'
-            const deliveryId = systemDeliveryIdOf(binding.bindingId, key, index)
-            const stored = readOutgoing(deliveryId)
-            // 记下了还没开始发（prepared，例如在打字节奏里停机）：用同一行接着发。开始发过的（sending 重启后是 unknown）
-            // 与已发出的不再发，最多一次。同一说明键在本进程里由调用方串行，不会两处同时接着发。
-            if (stored !== null && stored.state === 'prepared') {
-                if (await sendPrepared(state, binding, null, deliveryId, stored) !== 'sent') return 'failed'
-                continue
+        // 一条说明是一批：它的几片一路发完，中间不放别的批插进来。
+        let status = 'sent'
+        let started = false
+        await inPeerBatch(binding, `system:${binding.bindingId}:${key}`, '渠道说明', async (order) => {
+            for (let index = 0; index < parts.length; index += 1) {
+                if (closing) {
+                    status = 'failed'
+                    return
+                }
+                const deliveryId = systemDeliveryIdOf(binding.bindingId, key, index)
+                const stored = readOutgoing(deliveryId)
+                // 记下但未开始（prepared）的片可恢复；已发或不明的片不重发。
+                if (stored !== null && stored.state !== 'failed' && stored.state !== 'prepared') {
+                    started = true
+                    continue
+                }
+                const prepared = stored?.state === 'prepared' ? stored : {
+                    bindingId: binding.bindingId,
+                    sessionId: binding.sessionId,
+                    turn: 0,
+                    endSeq,
+                    sourceSeqs: [0],
+                    inputRequestIds: [`${SYSTEM_ANCHOR_ID}:${key}`],
+                    anchorKey,
+                    partIndex: index,
+                    partCount: parts.length,
+                    ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
+                    text: parts[index].text,
+                    state: 'prepared',
+                    receipt: null,
+                    errorCode: null,
+                    push: true,
+                    system,
+                }
+                if (stored?.state !== 'prepared') await putOutgoing(deliveryId, prepared)
+                const outcome = await sendPrepared(state, binding, null, deliveryId, prepared, { order, firstSend: started ? undefined : firstSend })
+                if (outcome !== 'sent') {
+                    status = outcome === 'cancelled' || outcome === 'postponed' ? 'skipped' : outcome === 'unavailable' ? outcome : 'failed'
+                    return
+                }
+                started = true
             }
-            if (stored !== null && stored.state !== 'failed') continue
-            const prepared = {
-                bindingId: binding.bindingId,
-                sessionId: binding.sessionId,
-                turn: 0,
-                endSeq,
-                sourceSeqs: [0],
-                inputRequestIds: [`${SYSTEM_ANCHOR_ID}:${key}`],
-                anchorKey,
-                partIndex: index,
-                partCount: parts.length,
-                ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
-                text: parts[index].text,
-                state: 'prepared',
-                receipt: null,
-                errorCode: null,
-                push: true,
-                system,
-            }
-            await putOutgoing(deliveryId, prepared)
-            if (await sendPrepared(state, binding, null, deliveryId, prepared) !== 'sent') {
-                reportPushed(binding, binding.sessionId, endSeq)
-                return 'failed'
-            }
-        }
+        })
         reportPushed(binding, binding.sessionId, endSeq)
-        return parts.length > 0 ? 'sent' : 'failed'
+        return parts.length === 0 ? 'failed' : status
     }
 
     /** 一次中途发送（或一条系统说明）发完了：把这一组片拼成经历库条目交出去；交不出不影响发送。 */
@@ -1981,8 +2207,9 @@ export async function createChannelRuntime(ctx, options) {
      * 同一说明键已经开始发过的系统片（任务进度去重：换了群也不再发第二次）。失败的与只记下还没开始发的（prepared）不算：
      * 前者可以再发，后者由 sendSystem 用同一行接着发。
      */
-    function systemNoticeExists(key) {
-        for (const [, raw] of readEntries(tables.outgoing)) {
+    function systemNoticeExists(key, exceptDeliveryId) {
+        for (const [id, raw] of readEntries(tables.outgoing)) {
+            if (id === exceptDeliveryId) continue
             const parsed = outgoingSchema.safeParse(raw)
             if (!parsed.success || parsed.data.system === undefined) continue
             if (parsed.data.inputRequestIds[0] !== `${SYSTEM_ANCHOR_ID}:${key}`) continue
@@ -2262,6 +2489,7 @@ export async function createChannelRuntime(ctx, options) {
                 await closeIngress(mine.bindingId)
                 await supersedeWaits(mine.bindingId, previous.sessionId)
                 const updated = readBindingAt(key)
+                if (updated !== null) await restartMainTurns(updated)
                 if (updated !== null) after.push(() => sendSystem(updated, GROUP_NOTICES.rebound(title), { key: `bind-${updated.bindingId}-${config.now()}`, system: 'group' }))
                 return { status: 'rebound', groupId, name: entry.name, sessionId, session: title, previous, replaced }
             }
@@ -2281,6 +2509,7 @@ export async function createChannelRuntime(ctx, options) {
             }
             if (mine !== null) await closeIngress(mine.bindingId)
             await putRecord(tables.bindings, bindingSchema, key, created)
+            await restartMainTurns(created)
             after.push(() => sendSystem(created, GROUP_NOTICES.bound(title), { key: `bind-${created.bindingId}`, system: 'group' }))
             return { status: 'bound', groupId, name: entry.name, sessionId, session: title, replaced }
         })
@@ -2450,6 +2679,8 @@ export async function createChannelRuntime(ctx, options) {
             if (ownInScope && !noHub) {
                 await admitQueued(state, binding)
                 if (closing) return
+                // 刚准入的原件可能是旧批唯一的锚点；新回复选择投递前先立屏障。
+                if ([...releaseTriggers.keys()].some(key => readMainTurn(key)?.sessionId === binding.sessionId)) startHeldRelease(binding.sessionId)
                 await deliverReplies(state, binding)
                 if (closing) return
             }
@@ -2474,9 +2705,11 @@ export async function createChannelRuntime(ctx, options) {
                 if (other.platform !== platform && other.downSince !== null && !other.alarmed) await alarmIfDown(other)
             }
         }
+        // 用户本人的话排在一轮里、到点还没交进去：渠道先回用户一句“收到了”；这一轮已经结束的删掉不发。
+        if (closing) return
+        await checkBusyNotices()
         // 中枢、接群会话里没有渠道输入的轮（按回复去向）：各平台的准入与回复对过之后再看，有渠道输入的轮已经按原逻辑成批。
         // `mainTurnReplies` 只管中枢的轮发不发到手机；接群会话的轮按去向发，不看它。
-        if (closing) return
         for (const { sessionId, as } of exitSessions()) {
             if (as === 'hub' && !config.mainTurnReplies) continue
             if (scope === null || scope.has(sessionId)) deliverMainTurns(sessionId, as)
@@ -2519,6 +2752,16 @@ export async function createChannelRuntime(ctx, options) {
         const relayed = row.requestId !== null
             ? row.requestId.startsWith(CHANNEL_RELAY_PREFIX)
             : members.some(member => relayedInput(member.platformMessageId))
+        // 准入之前先看会话在不在跑：真实上游常常在 `ingress.admit` 还没返回时就把这一轮开起来（`turn/start` 先到），
+        // 准入之后再看，会话空闲时说的第一句也会被当成“排在后面”。
+        const busyBefore = await busyTurnOf(binding.sessionId)
+        // 用户本人的话赶上会话在跑一轮：插进这一轮（上游 steer），由执行方在这一轮里交给模型，只交一次、日志里只记一次。
+        // 渠道代为放进来的话不是用户本人说的，照旧排成新的一轮；结果不明后重试的那条可能早被某一轮领走了，也排队（上游按请求号去重）。
+        const steer = !relayed && busyBefore !== undefined && row.requestId === null
+        const origin = originOf(binding, relayed, labelOf(binding.platform))
+        if (!relayed && row.userSpokeAt !== undefined && row.createdAt - row.userSpokeAt >= LATE_RECEIPT_MS) {
+            Object.assign(origin, { spokeAt: row.userSpokeAt, receivedAt: row.createdAt })
+        }
         let result
         try {
             result = await ingress.admit({
@@ -2531,11 +2774,14 @@ export async function createChannelRuntime(ctx, options) {
                 text,
                 ...images.length > 0 ? { images } : {},
                 relayed,
-                origin: originOf(binding, relayed, labelOf(binding.platform)),
+                ...steer ? { steer: true } : {},
+                origin,
             })
         } catch (error) {
             if (closing) return 'skipped'
             const code = stableErrorCode(error, 'INGRESS_FAILED')
+            // 排空不是渠道故障，不在界面上显示成错误；原件留在渠道里，排空结束或重启后再准入。
+            if (code === 'DRAINING') return 'failed'
             if (code === 'INPUT_CONFLICT') {
                 await markConflict(key)
                 for (const memberKey of row.mergeKeys ?? []) await markConflict(memberKey)
@@ -2581,6 +2827,7 @@ export async function createChannelRuntime(ctx, options) {
                 ...latest.images === undefined ? {} : { images: null },
                 ...native,
                 ...merged,
+                ...steer ? { steered: true } : {},
             })
             for (const memberKey of row.mergeKeys ?? []) {
                 const member = readIncoming(memberKey)
@@ -2605,6 +2852,20 @@ export async function createChannelRuntime(ctx, options) {
                     await putOutgoing(deliveryId, { ...stored, reportedAt: config.now() })
                 }
             }
+            // 会话在准入前就在这一轮里、准入后还是同一轮：用户本人的话插进了这一轮，记下这次等待，排久了还没被
+            // 领走（比如这一轮一直没到下一步）渠道自己回用户一句“收到了”。渠道代为放进来的话不是用户本人的话，不记；
+            // 结果不明后重试的那条可能早被某一轮领走了，也不记。
+            if (!relayed && busyBefore !== undefined
+                && busySessions.get(binding.sessionId) === busyBefore
+                && row.requestId === null) {
+                noteUserWaiting({
+                    binding,
+                    key,
+                    anchorKey: members[members.length - 1].anchorKey,
+                    messageId: result.messageId,
+                    busySince: busyBefore,
+                })
+            }
             return 'accepted'
         }
         if (result.status === 'unknown') {
@@ -2623,17 +2884,22 @@ export async function createChannelRuntime(ctx, options) {
     /**
      * 按到达先后排好的一组新到原件还要等多久才准入（毫秒，≤ 0 表示现在就准入）：最后一条之后安静 `mergeTextMs`
      * （只有图片时 `mergeImageMs`），来一条顺延一次；但从第一条算起不超过 `mergeCapMs`，免得一直有新的来就一直不交。
-     * 平台可以声明自己的 `mergeTextMs`、`mergeImageMs`（比如读消息本身就慢的平台要等得久一点），没声明的用这里的。
+     * 等多久按这个顺序取：用户按平台配的 → 用户配的全局值 → 平台自己声明的 `mergeTextMs`、`mergeImageMs`（比如读消息
+     * 本身就慢的平台要等得久一点）→ 默认值。用户配过的总是优先，平台声明只在用户没配时起作用。
      */
-    function mergeWait(rows) {
+    function mergeWait(rows, capMs = config.mergeCapMs) {
         const newest = rows[rows.length - 1]
         const imageOnly = newest.text !== null && newest.text.trim() === '' && (newest.images?.length ?? 0) > 0
+        const fallback = imageOnly ? config.mergeImageMs : config.mergeTextMs
         const declared = config.platforms[newest.platform]
         const own = imageOnly ? declared?.mergeImageMs : declared?.mergeTextMs
-        const window = Number.isSafeInteger(own) && own >= 0 ? own : imageOnly ? config.mergeImageMs : config.mergeTextMs
+        const override = config.mergeOverrideMs[newest.platform]
+        const window = Number.isSafeInteger(override) ? override
+            : config.mergeUserSet ? fallback
+                : Number.isSafeInteger(own) && own >= 0 ? own : fallback
         const quiet = window - (config.now() - newest.createdAt)
-        if (config.mergeCapMs === null) return quiet
-        return Math.min(quiet, config.mergeCapMs - (config.now() - rows[0].createdAt))
+        if (capMs === null) return quiet
+        return Math.min(quiet, capMs - (config.now() - rows[0].createdAt))
     }
 
     /** 安静期结束后唤醒一次准入。 */
@@ -2679,18 +2945,41 @@ export async function createChannelRuntime(ctx, options) {
         return since !== undefined && config.now() - since < BUSY_STALE_MS
     }
 
-    /** 在这个会话的忙超时到点时唤醒一次；已有更早的计时就不动。 */
-    function scheduleBusyExpiry(sessionId) {
-        if (closing) return
-        const due = busySessions.get(sessionId) + BUSY_STALE_MS
-        if (busyTimer !== undefined && busyTimer.due <= due) return
-        clearTimeout(busyTimer?.timer)
-        const timer = setTimeout(() => {
-            busyTimer = undefined
-            requestWakeSafely()
-        }, Math.max(due - config.now(), 0))
-        timer.unref?.()
-        busyTimer = { timer, due }
+    /**
+     * 这个会话这一轮开始的时刻；没在一轮里时是 undefined。和 `sessionBusy` 不同，标记挂了超过 `BUSY_STALE_MS`
+     * 不当判决：向宿主核实（`sessionController.list`）这个会话是不是真在跑。真在跑就照样算忙（长轮照样管），
+     * 宿主说没在跑才清掉标记、报一条 `channels/busy-stale`。核实不了（宿主没有 list、调失败、列表里没有这个会话）时
+     * 按还在忙处理，不报。
+     */
+    async function busyTurnOf(sessionId) {
+        const since = busySessions.get(sessionId)
+        if (since === undefined) return undefined
+        const hung = config.now() - since
+        if (hung < BUSY_STALE_MS) return since
+        // 宿主没有会话列表：没法核实，按还在忙处理。
+        if (typeof host.sessionController.list !== 'function') return since
+        let listed
+        try {
+            listed = await host.sessionController.list({}, AbortSignal.timeout(10_000))
+        } catch {
+            return since
+        }
+        const items = isRecord(listed) && Array.isArray(listed.items) ? listed.items : null
+        const item = items === null ? undefined : items.find(entry => isRecord(entry) && entry.sessionId === sessionId)
+        // 列表里找不到这个会话：一样核实不了。
+        if (item === undefined) return since
+        if (item.running === true) return since
+        // 关闭中不再清标记、也不再报。等宿主回话的工夫开了新的一轮（标记已经换了），新标记不能删。
+        if (closing || busySessions.get(sessionId) !== since) return busySessions.get(sessionId)
+        busySessions.delete(sessionId)
+        const minutes = Math.round(hung / 60_000)
+        const subject = hubSessions().has(sessionId) ? '中枢这个会话' : `会话 ${sessionId}`
+        reportSafely(CHANNEL_REPORTS.busyStale, {
+            sessionId,
+            text: `${subject}的忙碌标记挂了 ${minutes} 分钟，宿主说它没在跑：多半是 turn/end 丢了，标记已经清掉。`,
+            data: { subject: sessionId },
+        })
+        return undefined
     }
 
     /**
@@ -2704,8 +2993,131 @@ export async function createChannelRuntime(ctx, options) {
         else busySessions.delete(sessionId)
     }
 
+    /**
+     * 用户本人的话在会话一轮里被准入（插进了这一轮）：记下这次等待，排过 `busyNoticeMs` 还没交进去时唤醒一次核对。
+     * @param binding - 这条消息的绑定。
+     * @param key - 这次准入的 incoming 键。
+     * @param anchorKey - 回复锚定的那条消息（合并的取最后一条）。
+     * @param messageId - 这次准入交回的原生消息号：到点时按它看这条有没有被某一轮领走。
+     * @param busySince - 准入时这一轮开始的时刻（`busyTurnOf` 在准入前算出的），也用来认“同一轮”。
+     */
+    function noteUserWaiting({ binding, key, anchorKey, messageId, busySince }) {
+        const at = config.now()
+        if (config.busyNoticeMs <= 0) return
+        waitsInTurn.set(key, {
+            sessionId: binding.sessionId,
+            binding,
+            anchorKey,
+            at,
+            busySince,
+            messageId,
+        })
+        // 排最早的那条：后又来的消息不能把先前那条的到点时间推后。
+        let soonest = config.busyNoticeMs
+        for (const wait of waitsInTurn.values()) soonest = Math.min(soonest, wait.at + config.busyNoticeMs - at)
+        scheduleBusyWake(Math.max(soonest, 0))
+    }
+
+
+    /**
+     * 逐条看还在一轮里排着的用户消息：还没到 `busyNoticeMs` 的按剩下的时间排一次唤醒；到点的先删掉，
+     * 再交给后台去读会话、判断发不发（一个渠道卡住不拖住对账）。
+     */
+    async function checkBusyNotices() {
+        if (closing || config.busyNoticeMs <= 0 || waitsInTurn.size === 0) return
+        let soonest = Infinity
+        for (const [key, wait] of [...waitsInTurn]) {
+            if (closing) return
+            const remaining = wait.at + config.busyNoticeMs - config.now()
+            if (remaining > 0) {
+                soonest = Math.min(soonest, remaining)
+                continue
+            }
+            waitsInTurn.delete(key)
+            // 到点：这条有没有被会话领走、要不要回一句，读会话和发送都在后台做。
+            // 同一轮里连发的几条共用一个说明键，按它串行，免得两条同时判断、发两遍。
+            const noticeKey = busyNoticeKeyOf(wait)
+            track(serialize(`busy-notice:${noticeKey}`, () => sendBusyNotice(wait, noticeKey)))
+                .catch(error => reportBusyNoticeFailed(wait, error?.code ?? describeError(error)))
+        }
+        if (soonest !== Infinity) scheduleBusyWake(soonest)
+    }
+
+    /** 会话日志里的事件（只读一次，读完就释放）；读不了或不是这个会话时为 null。 */
+    async function sessionEvents(sessionId) {
+        let observation
+        try {
+            observation = await host.sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal: lifecycle.signal })
+        } catch {
+            return null
+        }
+        try {
+            if (!isRecord(observation) || !isRecord(observation.header) || observation.header.id !== sessionId) return null
+            return Array.isArray(observation.events) ? observation.events : null
+        } finally {
+            disposeObservation(observation)
+        }
+    }
+
+    /** 一轮里排着的这条消息的说明键：同一轮里用户连发几条，只回一句“收到了”。 */
+    function busyNoticeKeyOf(wait) {
+        return `busy-${wait.binding.bindingId}-${wait.busySince}`
+    }
+
+    /**
+     * 到点后判断一条排着的消息要不要回“收到了”：读一次会话，读不了就不猜（不发）；这条已经被某一轮领走
+     * （会话里有它的 `user/message`）就不发；中途已经回过话、同一说明已经发过、同一锚点已经说过“在等网络恢复”、
+     * 回复次数不够的也不发；其余经渠道回一句，没发出去报一条。
+     */
+    async function sendBusyNotice(wait, noticeKey) {
+        // 只看这条有没有被领走：只读事件，不要 readCut 那种和 surface 对齐的一致性（正在写的会话常对不齐）。
+        const events = await sessionEvents(wait.sessionId)
+        if (closing) return
+        // 读不了这个会话：不知道领没领走，不猜、不发，报一条，免得用户又是干等、谁也不知道。
+        if (events === null) {
+            reportBusyNoticeFailed(wait, '读不了会话，不知道这条领走没有，没发')
+            return
+        }
+        if (events.some(event => event?.type === 'user/message' && event?.data?.id === wait.messageId)) return
+        // 准入之后已经中途发过话：不用再说“收到了”。
+        if ((lastPushedAt.get(wait.sessionId) ?? -Infinity) >= wait.at) return
+        if (systemNoticeExists(noticeKey)) return
+        // 同一锚点已经说过“在等网络恢复，不用重发”：再说“收到了”两句话互相矛盾。
+        if (systemNoticeExists(`stall-${wait.anchorKey}`)) return
+        // 给之后真正的回复留一次。
+        if ((repliesLeftOn(wait.binding.platform, wait.anchorKey) ?? 2) < 2) return
+        const status = await sendSystem(wait.binding, BUSY_NOTICE, { key: noticeKey, system: 'busy', anchor: wait.anchorKey })
+        if (status === 'sent') return
+        reportBusyNoticeFailed(wait, status)
+    }
+
+    /** “收到了”没发出去、或者到点后核对时出错：报一条（`channels/busy-notice-failed`，subject 是绑定）。关闭中不报。 */
+    function reportBusyNoticeFailed(wait, reason) {
+        if (closing) return
+        const minutes = Math.round(config.busyNoticeMs / 60_000)
+        const where = hubSessions().has(wait.sessionId) ? '中枢' : `会话 ${wait.sessionId}`
+        reportSafely(CHANNEL_REPORTS.busyNoticeFailed, {
+            sessionId: wait.sessionId,
+            text: `用户的话在会话的一轮里排了 ${minutes} 分钟还没交进去，先回一句“收到了”没发出去 · ${where}（${bindingWord(wait.binding)}）：${reason}`,
+            data: { subject: wait.binding.bindingId },
+        })
+    }
+
+    /** 排久了的等待到点时唤醒一次核对。 */
+    function scheduleBusyWake(milliseconds) {
+        if (closing) return
+        clearTimeout(busyTimer)
+        busyTimer = setTimeout(() => {
+            busyTimer = undefined
+            requestWakeSafely()
+        }, milliseconds)
+        busyTimer.unref?.()
+    }
+
     /** queued/unknown 的原件按同一平台消息身份重新核对，绝不生成新身份。 */
     async function admitQueued(state, binding) {
+        // 排空中先不准入：原件保持 queued，和“没有中枢时先留在渠道里”是同一个状态，排空结束或重启后再按先后准入。
+        if (host.core.drain.active === true) return
         const pending = readIncomingRows()
             .filter(row => row.bindingId === binding.bindingId)
             .filter(row => row.state === 'queued' || row.state === 'unknown')
@@ -2717,11 +3129,11 @@ export async function createChannelRuntime(ctx, options) {
         // 新到、尚未分组的原件等安静一段时间再一起准入；已分组或待核对的照常继续。
         const fresh = pending.filter(row => row.state === 'queued' && row.mergeKeys === undefined)
         let ready = pending.filter(row => !fresh.includes(row))
-        // 会话正在一轮里：新到的先留在渠道，这一轮结束（turn/end 唤醒）后与期间陆续到的合成一条再交，
-        // 不再一条排一轮。已分组或待核对的照常继续。
-        if (fresh.length > 0 && sessionBusy(binding.sessionId)) scheduleBusyExpiry(binding.sessionId)
-        if (fresh.length > 0 && !sessionBusy(binding.sessionId)) {
-            const wait = mergeWait(fresh)
+        // 会话正在一轮里也照常准入，进上游同一条队，和别的会话转来的话按到达的先后排：以前忙时一直扣到这一轮结束，
+        // 中枢被转来的话接连占着时，用户的话会被压到它闲下来（压过半小时以上）。忙的时候连发的几条照样合成一条，
+        // 来一条顺延一次，但从第一条算起最多等 BUSY_MERGE_CAP_MS。已分组或待核对的照常继续。
+        if (fresh.length > 0) {
+            const wait = mergeWait(fresh, sessionBusy(binding.sessionId) ? Math.min(config.mergeCapMs ?? BUSY_MERGE_CAP_MS, BUSY_MERGE_CAP_MS) : config.mergeCapMs)
             if (wait > 0) {
                 scheduleMergeWake(wait)
             } else if (fresh.length === 1) {
@@ -2784,6 +3196,80 @@ export async function createChannelRuntime(ctx, options) {
         } catch {
             // 只读租约的释放失败不改变对账结论。
         }
+    }
+
+    /**
+     * 取一份一致的 cut：会话正在往尾部追加（下一轮紧接着开了头、正在跑）时，读的工夫尾部动了，`readCut` 交回 null；
+     * 这时等一下（`SOURCE_RECHECK_WAITS_MS`）再取，一直取不到才交回 null。准备回复、发送前核对、接群挪起点都经它取，
+     * 不然准备回复那一步一次没取到就要等到下一次叫醒（通常是下一轮结束），回复晚好几分钟。
+     * 一致的 cut 还要用它自己的 events 读完整张核心回复表才交出；表读取失败也交 null，不暴露半张表。
+     */
+    async function readSettledCut(binding) {
+        for (let attempt = 0; ; attempt += 1) {
+            const cut = await sharedCut(binding)
+            if (cut !== null) {
+                // 先完成整张表再交出 cut；所有同步提取（包括发送前复核）只查这份表，不另读日志。
+                const replies = new Map()
+                try {
+                    for (const event of cut.events) {
+                        const turn = event?.data?.turn
+                        if (event?.type !== 'turn/end' || !Number.isSafeInteger(turn) || turn < 0 || replies.has(turn)) continue
+                        replies.set(turn, await host.core.replyOf(cut.sessionId, turn, cut.events))
+                    }
+                } catch (error) {
+                    host.core.report?.('channels/reply-unreadable', { sessionId: cut.sessionId, text: `会话 ${cut.sessionId} 的回复表读取失败，这份快照未使用（${describeError(error)}）` })
+                    return null
+                }
+                return { ...cut, replyOf: turn => replies.get(turn) ?? { kind: 'open' } }
+            }
+            if (closing || attempt >= SOURCE_RECHECK_WAITS_MS.length) return null
+            await delayWithSignal(SOURCE_RECHECK_WAITS_MS[attempt], lifecycle.signal)
+        }
+    }
+
+    /**
+     * 准备回复、中枢的轮没取到一致的快照：过 `cutRetryWakeMs` 再叫醒这个会话一次（已经挂着就不重挂）；
+     * 连着 `CUT_RETRY_WAKE_LIMIT` 次都取不到，记一条日志、不再定时，等下一次自然叫醒。
+     */
+    function cutUnavailable(sessionId) {
+        if (closing) return
+        const entry = cutRetries.get(sessionId) ?? { count: 0, timer: undefined }
+        if (entry.timer !== undefined) return
+        entry.count += 1
+        if (entry.count > CUT_RETRY_WAKE_LIMIT) {
+            cutRetries.delete(sessionId)
+            config.log?.(`会话 ${sessionId} 连着 ${CUT_RETRY_WAKE_LIMIT} 次取不到一致的记录快照，回复先不准备，等下一次叫醒`)
+            return
+        }
+        entry.timer = setTimeout(() => {
+            entry.timer = undefined
+            if (!closing) wake(sessionId).catch(() => {})
+        }, config.cutRetryWakeMs)
+        entry.timer.unref?.()
+        cutRetries.set(sessionId, entry)
+    }
+
+    /** 取到了：清掉这个会话的计数（挂着的定时器到点照常叫醒一次，无害）。 */
+    function cutAvailable(sessionId) {
+        const entry = cutRetries.get(sessionId)
+        if (entry !== undefined && entry.timer === undefined) cutRetries.delete(sessionId)
+        else if (entry !== undefined) entry.count = 0
+    }
+
+    /** 活会话的表层由不可变事件折叠，同一实例、header 和下一序号可以共用读取；冷源每次重取。 */
+    async function sharedCut(binding) {
+        const instance = host.sessions.get(binding.sessionId)
+        if (!isRecord(instance)) return readCut(binding)
+        const { header, seq } = instance
+        const last = cutReads.get(instance)
+        // 同位置的调用方等同一次结果；取不到时一起进入原有的等待重取流程。
+        if (last !== undefined && last.header === header && last.seq === seq) return last.cut
+        const entry = { header, seq, cut: readCut(binding) }
+        cutReads.set(instance, entry)
+        const cut = await entry.cut
+        // 只保留恰好对应开始位置的活快照。
+        if (cutReads.get(instance) === entry && (cut === null || cut.source !== 'live' || cut.cursor + 1 !== seq)) cutReads.delete(instance)
+        return cut
     }
 
     /**
@@ -2850,15 +3336,279 @@ export async function createChannelRuntime(ctx, options) {
 
     /* ---------------------------- 发送 ---------------------------- */
 
-    function enqueuePeer(key, task) {
-        const previous = peerChains.get(key) ?? Promise.resolve()
-        const started = previous.then(task, task)
-        const tail = started.then(() => undefined, () => undefined)
-        peerChains.set(key, tail)
-        tail.then(() => {
-            if (peerChains.get(key) === tail) peerChains.delete(key)
+    /* ---------------------- 按批排队（一个对象一批） ---------------------- */
+
+    /** 一批要发往的那个对象（平台 + 会话对象）此刻占着的批、排着的批（先来先排）、这里报过超时没有。 */
+    function peerOrderOf(batch) {
+        let order = peerOrders.get(batch.peerKey)
+        if (order === undefined) {
+            order = {
+                peerKey: batch.peerKey,
+                // 报给 Watchdog 的归并键：peerKey 里有 \u0000，不拿它当键。
+                subject: `${batch.binding.platform}:${batch.binding.conversationId}`,
+                where: bindingWord(batch.binding),
+                holder: null,
+                queue: [],
+                waiters: new Set(),
+                reported: false,
+            }
+            peerOrders.set(batch.peerKey, order)
+        }
+        return order
+    }
+
+    /**
+     * 一批要往这个对象发的东西：只是记下这一批的身份，还没占队。第一片真正要发（进 sendPrepared）时才占队；
+     * 攒着的回复、留待片在真正发之前不会挡住别的批。
+     */
+    function createPeerBatch(binding, key, label) {
+        const batch = {
+            binding,
+            peerKey: `${binding.platform}\u0000${binding.conversationId}`,
+            key,
+            label,
+            // solo：出口兜底建的批（这一片没人声明批边界），发完这一片就放。
+            solo: false,
+            startedAt: null,
+            lastProgressAt: null,
+            onTurn: null,
+            turn: null,
+            // 第一次排进这个对象的队（没能直接占上）：中途发送据此判断是不是真在排队。
+            onEnqueued: null,
+            enqueued: null,
+        }
+        batch.turn = new Promise(resolve => { batch.onTurn = resolve })
+        batch.enqueued = new Promise(resolve => { batch.onEnqueued = resolve })
+        return batch
+    }
+
+    /** 让等着的批再看一眼（放队、有人接管、关闭时都叫一次）。 */
+    function wakePeerWaiters(order) {
+        for (const wake of [...order.waiters]) wake('again')
+    }
+
+    /**
+     * 轮到下一批发：队首那批占下这个对象。没人排着就空着。
+     * 被接管的批不在这里恢复：它之后再发片时重新进队，排在新占队的批后面。
+     */
+    function promoteNextPeerBatch(order) {
+        if (order.holder === null) {
+            const next = order.queue.shift()
+            if (next !== undefined) seatPeerBatch(order, next)
+        }
+        wakePeerWaiters(order)
+    }
+
+    /** 这一批占下这个对象：记下占用时刻与最后一次进展，告诉等着它轮到的人（中途发送据此不再回 queued）。 */
+    function seatPeerBatch(order, batch) {
+        order.holder = batch
+        batch.startedAt = config.now()
+        batch.lastProgressAt = batch.startedAt
+        if (batch.onTurn !== null) {
+            const fire = batch.onTurn
+            batch.onTurn = null
+            fire()
+        }
+    }
+
+    /** 这一批的最后一次进展挪到此刻：一片开始发、等完发送节奏、一片发完都算。 */
+    function notePeerProgress(batch) {
+        batch.lastProgressAt = config.now()
+    }
+
+    /**
+     * 放掉这一批占的队：正常发完、提前 return、抛错、关闭时都放；放第二次什么也不做。
+     * 正常放队时，这个对象之前报过超时就报一次 resolved。
+     */
+    function releasePeerBatch(batch, { takenOver = false } = {}) {
+        // 一片也没进过队的批（例如要发的片早已发过）：这个对象可能还没有排队记录，不为它建。
+        const order = peerOrders.get(batch.peerKey)
+        if (order === undefined) return
+        const queued = order.queue.indexOf(batch)
+        if (queued >= 0) order.queue.splice(queued, 1)
+        if (order.holder !== batch) {
+            if (order.holder === null) promoteNextPeerBatch(order)
+            return
+        }
+        order.holder = null
+        promoteNextPeerBatch(order)
+        if (!takenOver) reportSendOrderRecovered(order)
+    }
+
+    /** 这个对象之前报过发送排队超时：现在正常放队了，报一次 resolved。 */
+    function reportSendOrderRecovered(order) {
+        if (!order.reported) return
+        order.reported = false
+        reportSafely(CHANNEL_REPORTS.sendOrderTimeout, {
+            text: `${order.where}的发送恢复按批排队`,
+            data: { subject: order.subject, resolved: true },
         })
-        return started
+    }
+
+    /** 前面那批要不要让位：总占着太久（hold），或者很久没有进展（stall）。 */
+    function peerHolderOverdue(order) {
+        const holder = order.holder
+        if (holder === null) return null
+        const now = config.now()
+        if (holder.startedAt !== null && now - holder.startedAt >= config.orderMaxHoldMs) return 'hold'
+        if (holder.lastProgressAt !== null && now - holder.lastProgressAt >= config.orderStallMs) return 'stall'
+        return null
+    }
+
+    /** 离前面那批的某个时限还有多久（毫秒）：夹在 ORDER_CHECK_MIN_MS 与 ORDER_CHECK_MAX_MS 之间，不空转也不久睡。 */
+    function peerOrderCheckDelay(order) {
+        const holder = order.holder
+        if (holder === null) return ORDER_CHECK_MIN_MS
+        const now = config.now()
+        const left = []
+        if (holder.lastProgressAt !== null) left.push(holder.lastProgressAt + config.orderStallMs - now)
+        if (holder.startedAt !== null) left.push(holder.startedAt + config.orderMaxHoldMs - now)
+        if (left.length === 0) return ORDER_CHECK_MIN_MS
+        return Math.min(Math.max(Math.min(...left), ORDER_CHECK_MIN_MS), ORDER_CHECK_MAX_MS)
+    }
+
+    /**
+     * 排着的批看一眼前面那批：放队了、轮到自己了就再试一次；排在最前面的那批发现前面停滞或占着太久，就接管这个对象的队。
+     * 定时再看，是因为“停滞”只能随时钟往后走才看得出来。
+     */
+    function waitPeerTurn(batch, order) {
+        return new Promise(resolve => {
+            let timer = null
+            const finish = reason => {
+                if (timer !== null) clearTimeout(timer)
+                timer = null
+                order.waiters.delete(finish)
+                resolve(reason)
+            }
+            const check = () => {
+                timer = null
+                if (closing) {
+                    finish('closed')
+                    return
+                }
+                if (order.holder === batch || order.holder === null) {
+                    finish('again')
+                    return
+                }
+                // 只有排在最前面的那批去接管：越过前面排着的批就乱了先后。
+                if (order.queue[0] === batch) {
+                    const overdue = peerHolderOverdue(order)
+                    if (overdue !== null) {
+                        takeOverPeerOrder(order, overdue)
+                        finish('again')
+                        return
+                    }
+                }
+                timer = setTimeout(check, peerOrderCheckDelay(order))
+                timer.unref?.()
+            }
+            order.waiters.add(finish)
+            check()
+        })
+    }
+
+    /**
+     * 接管这个对象的队：被接管的批放掉，报 `channels/send-order-timeout`（写明对象、哪一批、几点开始、最后一次进展、
+     * 后面还排着几批），下一批接着占。被接管那批之后再发片，排在新占队的批后面。
+     */
+    function takeOverPeerOrder(order, reason) {
+        const holder = order.holder
+        if (holder === null) return
+        const queued = order.queue.length
+        releasePeerBatch(holder, { takenOver: true })
+        const clock = at => new Date(at).toLocaleString('zh-CN', { hour12: false, timeZone: host.core.timezone })
+        const since = holder.startedAt === null ? '不知道什么时候' : `${clock(holder.startedAt)} 起`
+        const progress = holder.lastProgressAt === null ? '还没发过片' : `最后一次进展是 ${clock(holder.lastProgressAt)}`
+        const why = reason === 'hold'
+            ? `占着这个对象太久了（从 ${since}），一直有进展也没有发完`
+            : `卡住了（从 ${since}，${progress}）`
+        order.reported = true
+        reportSafely(CHANNEL_REPORTS.sendOrderTimeout, {
+            text: `${order.where}的发送没有按批排下去：${holder.label}${why}，后面还排着 ${queued} 批，先让下一批发`,
+            data: { subject: order.subject },
+        })
+    }
+
+    /**
+     * 这一批的第一片要发了：轮到它就占下这个对象（记下占用时刻与最后一次进展），没轮到就在队里等。
+     * @returns `turned`；渠道正在关闭时 `closed`。
+     */
+    async function takePeerTurn(batch) {
+        const order = peerOrderOf(batch)
+        for (;;) {
+            if (closing) return 'closed'
+            if (order.holder === batch) return 'turned'
+            if (order.holder === null) {
+                if (order.queue.length === 0) {
+                    seatPeerBatch(order, batch)
+                    return 'turned'
+                }
+                // 空着却有人排着（放队时本该交给队首）：先交给队首，不在这里空转。
+                promoteNextPeerBatch(order)
+                continue
+            }
+            if (!order.queue.includes(batch)) {
+                order.queue.push(batch)
+                batch.onEnqueued()
+            }
+            const next = await waitPeerTurn(batch, order)
+            if (next === 'closed') return 'closed'
+        }
+    }
+
+    /**
+     * 声明一批要往这个对象发的片的边界：片在 task 里经 sendPiece / sendPrepared 发（带上 order），
+     * task 结束（正常、提前 return、抛错、关闭）时在 finally 里放队。第一片真正要发时才占队，task 一开始不占。
+     */
+    function inPeerBatch(binding, batchKey, label, task) {
+        const batch = createPeerBatch(binding, batchKey, label)
+        return (async () => {
+            try {
+                return await task(batch)
+            } finally {
+                releasePeerBatch(batch)
+            }
+        })()
+    }
+
+    /** 出口兜底：没有声明批边界的片自己算一批，占队、发完就放。 */
+    function soloPeerBatch(binding, deliveryId) {
+        const batch = createPeerBatch(binding, `piece:${deliveryId}`, '没有声明批的一片发送')
+        batch.solo = true
+        return batch
+    }
+
+    /**
+     * 这一片发完了，出口这边要不要放队：没声明边界的单片发完就放；这一片没发出去（平台拒收、暂停让路、渠道拦下、结果不明）也放，
+     * 这批接下来要改道、留待或停批，别的批不用等它，它之后再发片重新排队。
+     * 声明了边界的批发出最后一片不在这里放：片号看不出一批到哪里结束（改道的说明和那一片各算一片的“最后一片”，
+     * 留待片补发混着几轮的片），由 `inPeerBatch` 收尾时放。
+     */
+    function releasePeerBatchAfterPiece(batch, outcome) {
+        if (batch.solo === true || outcome !== 'sent') releasePeerBatch(batch)
+    }
+
+    /** 还没轮到的那一次中途发送：前面还排着几批。 */
+    function peerBatchesAhead(batch) {
+        const order = peerOrderOf(batch)
+        if (order.holder === batch) return 0
+        const index = order.queue.indexOf(batch)
+        return (index < 0 ? order.queue.length : index) + (order.holder === null ? 0 : 1)
+    }
+
+    /** 关闭时把排着的批都放掉：等着的批看到 closing 就回去记 RUNTIME_CLOSED，关闭不会挂住。 */
+    function abortPeerOrders() {
+        for (const order of peerOrders.values()) {
+            for (const batch of [order.holder, ...order.queue]) {
+                if (batch === null || batch === undefined) continue
+                if (batch.onTurn !== null) {
+                    const fire = batch.onTurn
+                    batch.onTurn = null
+                    fire()
+                }
+            }
+            wakePeerWaiters(order)
+        }
     }
 
     function classifySendError(error) {
@@ -2914,18 +3664,21 @@ export async function createChannelRuntime(ctx, options) {
     }
 
     /**
-     * 发一片：进 peer 队列后重核凭据、锚点、授权与来源，再调平台。
+     * 发一片：轮到这个对象的批、进了 peer 队列后重核凭据、锚点、授权与来源，再调平台。
      * @param mayYield - 调用方能改道（`sendPiece`）：轮到这一片、本来要调平台时，这个绑定在暂停中、又有别的渠道能接，就不试它，
      *   记 failed `SEND_PAUSED` 返回 `paused`，由调用方改道。在队列里现算：排队期间前面的片可能刚把它停掉。
+     * @param order - 这一片属于哪一批（`inPeerBatch` 交回来的批）。没给时出口把这一片当成一批：占队、发完就放，
+     *   这样以后新加的路径忘了声明批边界也不会插进别人的批中间。
      * @returns `sent`；`rejected` 是调了平台、平台确定没发出（只对它改道、计数）；`failed` 是渠道自己在发之前拦下的
      *   （markNotSent）；`unknown` 是可能已经发出；`paused` 见上。
      */
-    async function sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield = false } = {}) {
+    async function sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield = false, order = null, firstSend = batch?.firstSend } = {}) {
         const platform = config.platforms[binding.platform]
         const yields = () => mayYield && pausedNow(binding) && pickCarrier(binding, prepared.kind ?? 'text') !== null
         if (platform === undefined) return markNotSent(deliveryId, prepared, 'PLATFORM_UNAVAILABLE')
         const peerKey = `${binding.platform}\u0000${binding.conversationId}`
-        return enqueuePeer(peerKey, async () => {
+        const own = order ?? soloPeerBatch(binding, deliveryId)
+        const piece = async () => {
             // 进入 peer 队列后重新取凭据与锚点（不缓存旧授权）。
             const credential = await readAccountCredential(binding)
             if (credential === null) return markNotSent(deliveryId, prepared, 'CREDENTIAL_MISSING')
@@ -2933,40 +3686,59 @@ export async function createChannelRuntime(ctx, options) {
             const anchor = await readAnchor(binding, prepared.anchorKey)
             if (anchor === null) return markNotSent(deliveryId, prepared, 'ANCHOR_MISSING')
             if (!anchorSendable(binding, anchor)) return markNotSent(deliveryId, prepared, 'ANCHOR_INCOMPLETE')
-            const last = peerLastSendAt.get(peerKey)
-            const elapsed = last === undefined ? Infinity : config.now() - last
-            // 适配器要求的发送节奏（`paceMs`，例如像人打字一样隔一会儿再发下一片）：第一片不扣已过去的时间，只保证不短于常规间隔；
-            // 没有节奏的平台只保证常规间隔。等待必须在下面的最后核对之前：等完再核，等待期间撤下的回复不会发出，
-            // 进程在等待中退出时这一片也还没记成“发送中”，重启后照常发。
-            const paced = typeof platform.paceMs === 'function' ? platform.paceMs(prepared, config.random) : undefined
-            const pace = Number.isFinite(paced) && paced > 0 ? paced : null
-            const wait = pace === null
-                ? SEND_GAP_MS - elapsed
-                : prepared.partIndex === 0
-                    ? Math.max(pace, SEND_GAP_MS - elapsed)
-                    : pace - (last === undefined ? 0 : elapsed)
-            // 暂停中、要让给别的渠道的片不用等打字节奏：它不会经这个渠道发。
-            if (wait > 0 && !yields()) await delayWithSignal(wait, lifecycle.signal)
-            if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
+            // 等的工夫这一批可能被后面的批接管（占着太久或停滞）：那样这一片不插进新占队那批的中间，重新排到队尾，
+            // 轮到了再等一次间隔。
+            for (;;) {
+                const last = peerLastSendAt.get(peerKey)
+                const elapsed = last === undefined ? Infinity : config.now() - last
+                // 适配器要求的发送节奏（`paceMs`，例如像人打字一样隔一会儿再发下一片）：第一片不扣已过去的时间，只保证不短于常规间隔；
+                // 没有节奏的平台只保证常规间隔。等待必须在下面的最后核对之前：等完再核，等待期间撤下的回复不会发出，
+                // 进程在等待中退出时这一片也还没记成“发送中”，重启后照常发。
+                const paced = typeof platform.paceMs === 'function' ? platform.paceMs(prepared, config.random) : undefined
+                const pace = Number.isFinite(paced) && paced > 0 ? paced : null
+                const wait = pace === null
+                    ? SEND_GAP_MS - elapsed
+                    : prepared.partIndex === 0
+                        ? Math.max(pace, SEND_GAP_MS - elapsed)
+                        : pace - (last === undefined ? 0 : elapsed)
+                // 暂停中、要让给别的渠道的片不用等打字节奏：它不会经这个渠道发。
+                if (wait > 0 && !yields()) await delayWithSignal(wait, lifecycle.signal)
+                // 等打字节奏的时间算进展：等完、该交给平台了，把这一批的最后一次进展挪到此刻。
+                notePeerProgress(own)
+                if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
+                if (peerOrders.get(own.peerKey)?.holder === own) break
+                if (await takePeerTurn(own) !== 'turned') return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
+            }
             if (!isSendAuthorized(state, binding, prepared)) return markNotSent(deliveryId, prepared, 'BINDING_STALE')
             // 发送前持久 sending 意图；崩溃恢复会把它转 unknown。
             await putOutgoing(deliveryId, { ...prepared, state: 'sending' })
             // 一轮之外的片（batch 为 null：留待下次的片已在原批核对过，立即发出的片来自本会话的工具调用）
             // 不再对照回复批。
             if (batch !== null) {
-                // 最终 source cut：首片取到的结果不能带到最后窗口，每片都在这里重核。
-                const cut = await readCut(binding)
-                if (cut === null || !cutStillMatches(binding, cut, batch)) {
-                    return markNotSent(deliveryId, prepared, 'SOURCE_CHANGED')
+                // 核的是这一轮自己：用会话当前位置的完整快照核这一轮的文字、输入、锚点；快照里后面那些轮的事件
+                // 本来就不看，下一轮在不在跑、跑多忙都不影响结论。对不上（被改写、被撤下）当场判 SOURCE_CHANGED。
+                // 核过以后能同步确认快照之后没再追加，是最严的情况，直接发；确认不了（核完到这里又追加了，上游不许新代码
+                // 同步读事件，分不清追加的是后面的轮还是对这一轮的改写）就再取一份核，有上限；都赶上尾部在动，按最近那份
+                // 核对通过的快照发。快照经 readSettledCut 取，一直取不到一致的才判 SOURCE_CHANGED。
+                for (let attempt = 0; ; attempt += 1) {
+                    // 每片都重核，同一位置可共用快照，会话追加后重新取。
+                    const cut = await readSettledCut(binding)
+                    if (cut === null || !cutStillMatches(binding, cut, batch)) return markNotSent(deliveryId, prepared, 'SOURCE_CHANGED')
+                    // 最终 owner 观察同时核对 prepared 冷 cut 的 revision/cursor：冷源在 owner 窗口被改写
+                    // 也不会发出；live cut 的精确尾序由下面同步复核。
+                    const final = await verifyOwnerForSend(binding, cut)
+                    if (final !== 'ok' && final !== 'source-changed') return markNotSent(deliveryId, prepared, 'OWNER_UNVERIFIED')
+                    const intact = final === 'ok'
+                    // 这里起没有新的 await 改变源边界：只同步复查 source 尾序、closing、enabled exact
+                    // binding/session、exact ready listener，随后直接用 prepared 的 payload 调用平台。
+                    if (intact && liveSourceExact(cut)) break
+                    if (attempt >= SOURCE_RECHECK_WAITS_MS.length) {
+                        if (intact) break
+                        return markNotSent(deliveryId, prepared, 'SOURCE_CHANGED')
+                    }
+                    await delayWithSignal(SOURCE_RECHECK_WAITS_MS[attempt], lifecycle.signal)
+                    if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
                 }
-                // 最终 owner 观察同时核对 prepared 冷 cut 的 revision/cursor：冷源在 owner 窗口被改写
-                // 也不会发出；live cut 的精确尾序由下面同步复核。
-                const final = await verifyOwnerForSend(binding, cut)
-                if (final === 'source-changed') return markNotSent(deliveryId, prepared, 'SOURCE_CHANGED')
-                if (final !== 'ok') return markNotSent(deliveryId, prepared, 'OWNER_UNVERIFIED')
-                // 这里起没有新的 await 改变源边界：只同步复查 source 尾序、closing、enabled exact
-                // binding/session、exact ready listener，随后直接用 prepared 的 payload 调用平台。
-                if (!liveSourceExact(cut)) return markNotSent(deliveryId, prepared, 'SOURCE_CHANGED')
             }
             if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
             if (!isSendAuthorized(state, binding, prepared)) return markNotSent(deliveryId, prepared, 'BINDING_STALE')
@@ -2976,31 +3748,46 @@ export async function createChannelRuntime(ctx, options) {
                 return 'paused'
             }
             const controller = new AbortController()
-            // 图片片：读出并核对本机图片；读不出来时改发一行说明，不让内容静默消失。
+            // 选路后文件仍可能被删掉或改大：读不出就记确定没发出，不改变这一片的内容。
             let payload = { text: prepared.text }
             if (prepared.kind === 'image') {
                 try {
-                    const image = await readOutboundImage(prepared.text)
+                    const image = await readOutboundImage(prepared.text, outboundLimit(binding, 'image'))
                     payload = { text: prepared.text, image: { path: prepared.text, ...image } }
                 } catch (error) {
-                    payload = { text: `[图片无法发送（${stableErrorCode(error, 'IMAGE_UNREADABLE')}）：${prepared.text}]` }
+                    return markNotSent(deliveryId, prepared, stableErrorCode(error, 'IMAGE_UNREADABLE'))
                 }
             } else if (prepared.kind === 'file') {
                 try {
-                    const file = await readOutboundFile(prepared.text)
+                    const file = await readOutboundFile(prepared.text, outboundLimit(binding, 'file'))
                     payload = { text: prepared.text, file: { path: prepared.text, ...file } }
                 } catch (error) {
-                    payload = { text: `[文件无法发送（${stableErrorCode(error, 'FILE_UNREADABLE')}）：${prepared.text}]` }
+                    return markNotSent(deliveryId, prepared, stableErrorCode(error, 'FILE_UNREADABLE'))
                 }
             } else if (prepared.kind === 'voice') {
                 // 语音片：能力里有语音的平台发语音消息（官方机器人由适配器转 SILK）；没有的（微信等）按音频文件发。
                 try {
-                    const voice = await readOutboundVoice(prepared.text)
+                    const voice = await readOutboundVoice(prepared.text, outboundLimit(binding, 'voice'))
                     payload = canSendKind(binding, 'voice')
                         ? { text: prepared.text, voice: { path: prepared.text, ...voice } }
                         : { text: prepared.text, file: { path: prepared.text, ...voice } }
                 } catch (error) {
-                    payload = { text: `[语音无法发送（${stableErrorCode(error, 'VOICE_UNREADABLE')}）：${prepared.text}]` }
+                    return markNotSent(deliveryId, prepared, stableErrorCode(error, 'VOICE_UNREADABLE'))
+                }
+            }
+            // 唯一的首片闸：选路、写意图、读锚点、读媒体、排队和打字等待都已结束。
+            if (firstSend !== undefined) {
+                const denied = await firstSend({ binding, deliveryId, prepared })
+                if (denied === 'postpone') {
+                    await putOutgoing(deliveryId, prepared)
+                    return 'postponed'
+                }
+                if (denied !== null) {
+                    await markNotSent(deliveryId, prepared, denied)
+                    return denied === 'NOTICE_UNAVAILABLE' ? 'unavailable' : 'cancelled'
+                }
+                if (closing || peerOrders.get(own.peerKey)?.holder !== own || !isSendAuthorized(state, binding, prepared)) {
+                    return markNotSent(deliveryId, prepared, 'BINDING_STALE')
                 }
             }
             let result
@@ -3030,10 +3817,10 @@ export async function createChannelRuntime(ctx, options) {
                     const sent = usedReplies(prepared.anchorKey)
                     reportSafely(CHANNEL_REPORTS.repliesEnded, {
                         ...isNonEmptyString(binding.sessionId) ? { sessionId: binding.sessionId } : {},
-                        text: `${bindingWord(binding)}拒收了（${error?.message ?? outcome.code}）：这条消息已送达 ${sent} 片${sent === 0 ? '，一片都没发出去，可能不是次数的问题' : ''}`,
+                        text: `${bindingWord(binding)}拒收了（${error?.message != null ? describeError(error) : outcome.code}）：这条消息已送达 ${sent} 片${sent === 0 ? '，一片都没发出去，可能不是次数的问题' : ''}`,
                         data: { subject: prepared.anchorKey, delivered: sent },
                     })
-                } else noteSendResult(binding, false, error?.message)
+                } else noteSendResult(binding, false, describeError(error))
                 return 'rejected'
             } finally {
                 peerLastSendAt.set(peerKey, config.now())
@@ -3062,12 +3849,26 @@ export async function createChannelRuntime(ctx, options) {
                 clientId: isNonEmptyString(result.clientId) ? result.clientId : null,
                 ...isNonEmptyString(result.refIdx) ? { refIdx: result.refIdx } : {},
             }
-            // 晚返回的真实回执尽力保存；状态 sent 只代表平台已接受。
-            await putOutgoing(deliveryId, { ...prepared, state: 'sent', receipt, errorCode: null })
+            // 晚返回的真实回执尽力保存；状态 sent 只代表平台已接受。sentAt 记平台收下这一片的时刻。
+            await putOutgoing(deliveryId, { ...prepared, state: 'sent', receipt, errorCode: null, sentAt: config.now() })
             noteSendResult(binding, true)
             if (prepared.kind === undefined && prepared.system === undefined) noteEnglishAsides(binding, deliveryId, prepared)
             return 'sent'
-        })
+        }
+        // 第一片真正要发时才占队；没轮到就在队里等，别的批发完才轮到这一批。占队的批之间同一个对象上一次只发一片，
+        // 不需要再按片串行；也不能按片串行：前面那批卡在平台里时，接管它的批不能排在它后面等。
+        const turn = await takePeerTurn(own)
+        if (turn !== 'turned') return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
+        notePeerProgress(own)
+        let outcome
+        try {
+            outcome = await piece()
+        } finally {
+            notePeerProgress(own)
+            // 出口这边的放队：单片发完、或这一片没发出去（抛错时 outcome 没有值，也放）；调用方的 finally 再放一次什么也不做。
+            releasePeerBatchAfterPiece(own, outcome)
+        }
+        return outcome
     }
 
     /* ------------------- 平台确定没发出：改道与暂停 ------------------- */
@@ -3078,11 +3879,12 @@ export async function createChannelRuntime(ctx, options) {
      * 直接改道，不试它。渠道自己在发之前拦下的（来源变了、绑定失效、锚点没了……）意思是这片不该发或现在不能发，结果不明的可能已经
      * 发出，都不改道。
      * @returns 这一片送没送到：`sent`（直接发出或改道发出）；没送到时是 sendPrepared 或改道那一条的结果。
+     * @param order - 这一片属于哪一批（`inPeerBatch` 交回来的批）；不给时出口把这一片当成一批。
      */
-    async function sendPiece(state, binding, batch, deliveryId, prepared) {
-        const outcome = await sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield: true })
+    async function sendPiece(state, binding, batch, deliveryId, prepared, order = null, firstSend = batch?.firstSend) {
+        const outcome = await sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield: true, order, firstSend })
         if (outcome !== 'rejected' && outcome !== 'paused') return outcome
-        return await rerouteRejected(binding, deliveryId) ?? await holdRejected(binding, deliveryId) ?? 'failed'
+        return await rerouteRejected(binding, deliveryId, firstSend) ?? await holdRejected(binding, deliveryId) ?? 'failed'
     }
 
     /**
@@ -3143,7 +3945,7 @@ export async function createChannelRuntime(ctx, options) {
      * 渠道自己的固定说明不经这里（见 sendSystem）。
      * @returns 改道那一条的结果；这一片不该改道、或没有能接的渠道时为 null。
      */
-    async function rerouteRejected(binding, deliveryId) {
+    async function rerouteRejected(binding, deliveryId, firstSend) {
         if (closing) return null
         const row = readOutgoing(deliveryId)
         if (row === null || row.state !== 'failed' || row.reroutedTo !== undefined || row.detour === true || row.system !== undefined) return null
@@ -3153,8 +3955,10 @@ export async function createChannelRuntime(ctx, options) {
         // 图片、文件、语音前面要插说明时，承载的渠道得能连发两次（官方 QQ 借的锚点只剩一次时，说明会占掉那一片的额度）。
         // 没有这样的渠道就退回能发一次的、不插说明：内容比说明要紧，不为一句说明让它送不到。
         const kind = row.kind ?? 'text'
-        const roomy = row.kind !== undefined && !noted ? pickCarrier(binding, kind, 2) : null
-        const carrier = roomy ?? pickCarrier(binding, kind)
+        const info = row.kind === undefined ? { size: 0 } : await mediaInfo(row.text)
+        if (info.reason !== undefined) return null
+        const roomy = row.kind !== undefined && !noted ? pickCarrier(binding, kind, 2, info.size) : null
+        const carrier = roomy ?? pickCarrier(binding, kind, 1, info.size)
         if (carrier === null) return null
         const via = carrier.binding.platform
         const rerouteId = deliveryIdOf(row, REROUTE_PART_BASE + row.partIndex)
@@ -3190,9 +3994,17 @@ export async function createChannelRuntime(ctx, options) {
             if (note !== null) await putOutgoing(noteId, note)
             await putOutgoing(rerouteId, detour)
             await putOutgoing(deliveryId, { ...row, reroutedTo: rerouteId })
-            // 说明没发出也照发那一片：内容比说明要紧。
-            if (note !== null) await sendPrepared(stateOf(via), carrier.binding, null, noteId, note)
-            const outcome = await sendPrepared(stateOf(via), carrier.binding, null, rerouteId, detour)
+            // 一次改道（前面的说明和改道那一片）是一批：两片之间不放别的批插进来。
+            let outcome
+            await inPeerBatch(carrier.binding, `reroute:${rerouteId}`, '改道', async (order) => {
+                // 说明没发出也照发那一片：内容比说明要紧。
+                if (note !== null) {
+                    const result = await sendPrepared(stateOf(via), carrier.binding, null, noteId, note, { order, firstSend })
+                    if (result === 'cancelled' || result === 'postponed') { outcome = result; return }
+                    if (result === 'sent' || result === 'unknown') firstSend = undefined
+                }
+                outcome = await sendPrepared(stateOf(via), carrier.binding, null, rerouteId, detour, { order, firstSend })
+            })
             if (outcome === 'sent' && row.push !== true) {
                 const sent = readOutgoing(rerouteId)
                 if (sent !== null) await putOutgoing(rerouteId, { ...sent, routeNote: reroutedNoteOf(row, binding.platform, via) })
@@ -3373,20 +4185,18 @@ export async function createChannelRuntime(ctx, options) {
             // 攒着的时候就定下了、之后落了边界的一轮：当前记录里已经没有它，发的是存下的那份。
             if (readMainTurn(mainTurnKey(binding.sessionId, batch.turn, batch.endSeq))?.detached === true) return true
             // 中枢没有渠道输入的一轮：同一轮仍在、仍没有渠道输入，文字与交付文件不变。
-            const turn = extractSessionTurns(cut.events, cut.surfaceEvents, readIncomingRows())
+            const turn = extractSessionTurns(cut.events, cut.surfaceEvents, readIncomingRows(), { replyOf: cut.replyOf, resolve: host.core.provenance.resolve })
                 .find(item => item.turn === batch.turn && item.endSeq === batch.endSeq)
-            return turn !== undefined && turn.text === batch.turnText
+            return turn !== undefined && replySendable(turn) && replyTextOf(turn) === batch.turnText
                 && sameNumberList(turn.sourceSeqs, batch.sourceSeqs) && sameStringList(turn.files, batch.files)
         }
         const rows = readIncomingRows().filter(row => row.bindingId === binding.bindingId)
-        const fresh = extractReplyBatches(cut.events, cut.surfaceEvents, rows, { original: host.core.provenance.original })
+        const fresh = extractReplyBatches(cut.events, cut.surfaceEvents, rows, { original: host.core.provenance.original, replyOf: cut.replyOf })
         const match = fresh.find(item => item.bindingId === binding.bindingId
             && item.turn === batch.turn
             && item.endSeq === batch.endSeq)
-        if (match === undefined) return false
-        // 升级前开始投递、按旧规则（整轮全部文字）续发的一批，对照同一轮的旧规则文字。
-        const same = source => source !== undefined && source.text === batch.text && sameNumberList(source.sourceSeqs, batch.sourceSeqs)
-        if (!same(match) && !same(match.legacy)) return false
+        if (match === undefined || !replySendable(match)) return false
+        if (replyTextOf(match) !== batch.text || !sameNumberList(match.sourceSeqs, batch.sourceSeqs)) return false
         if (!sameStringList(match.files ?? [], batch.files ?? [])) return false
         if (!sameStringList(match.inputRequestIds, batch.inputRequestIds)) return false
         return match.anchorKey === batch.anchorKey
@@ -3598,8 +4408,9 @@ export async function createChannelRuntime(ctx, options) {
             let view = row
             if (row.reroutedTo !== undefined) {
                 if (reroutesInFlight.has(deliveryId)) continue
-                const state = rows.get(row.reroutedTo)?.state
-                if (state === 'sent') continue
+                const target = rows.get(row.reroutedTo)
+                const state = target?.state
+                if (state === 'sent' || (state === 'prepared' && target.deferred === true)) continue
                 if (state === 'unknown' || state === 'sending') view = { ...row, state: 'unknown' }
             }
             if (predicate(view)) found.push({ deliveryId, row: view })
@@ -3617,8 +4428,59 @@ export async function createChannelRuntime(ctx, options) {
         return platforms
     }
 
+    /** 停批后逐片说明：留待片接在普通片后编号；结果不明的触发片仍在原来的“不明”段落中。 */
+    function stoppedBatchLine({ row, entries }, platforms) {
+        const batch = readDeliveries(row.bindingId, row.turn, row.endSeq).map(item => item.record)
+        const ordinaryCount = batch.find(part => part.deferred !== true && part.partIndex < DEFERRED_PART_BASE)?.partCount ?? 0
+        const numberOf = part => part.deferred === true
+            ? ordinaryCount + part.partIndex - DEFERRED_PART_BASE + 1
+            : part.partIndex + 1
+        const cause = batch.filter(part => part.errorCode !== 'BATCH_STOPPED')
+            .sort((left, right) => numberOf(left) - numberOf(right))
+            .map(part => {
+                let result = part
+                const seen = new Set()
+                while (result.reroutedTo !== undefined && !seen.has(result.reroutedTo)) {
+                    seen.add(result.reroutedTo)
+                    const next = readOutgoing(result.reroutedTo)
+                    if (next === null) break
+                    result = next
+                }
+                return { part, result }
+            }).find(({ result }) => result.state === 'failed' || result.state === 'unknown' || result.state === 'sending')
+        const first = cause?.part ?? entries[0]
+        const uncertain = cause?.result.state === 'unknown' || cause?.result.state === 'sending'
+        const reason = uncertain
+            ? `第 ${numberOf(first)} 片结果不明，后面的片因此没发`
+            : `从第 ${numberOf(first)} 片起没有送到：第 ${numberOf(first)} 片 ${cause?.result.errorCode ?? first.errorCode}，后面的片因此没发`
+        const ordered = [...entries].sort((left, right) => numberOf(left) - numberOf(right))
+        // 结果不明的触发片另列在“可能已经送到”里，也算进每批最多十片。
+        const shown = ordered.slice(0, uncertain ? 9 : 10)
+        const describe = part => {
+            const kind = { image: '图片', file: '文件', voice: '语音' }[part.kind]
+            return kind === undefined
+                ? `「${Array.from(part.text.trim()).slice(0, 24).join('')}…」`
+                : `${kind}「${String(part.text).split(/[\\/]/).at(-1)}」`
+        }
+        return [
+            `- 第 ${row.turn} 轮回复（${labelOf(platforms.get(row.bindingId))}）${reason}。`,
+            ...shown.map(part => `  - 第 ${numberOf(part)} 片：${describe(part)}`),
+            ...ordered.length > shown.length ? [`  - 另有 ${ordered.length - shown.length} 片`] : [],
+        ].join('\n')
+    }
+
     /** 一片未送达回复的说法：哪一轮、哪个渠道、开头几个字（不给全文）。 */
-    function undeliveredLine({ row, unknown, codes, head }, platforms) {
+    function undeliveredLine({ row, unknown, codes, head, entries }, platforms) {
+        if (!unknown && codes.has('BATCH_STOPPED')) {
+            if (row.detour !== true) return stoppedBatchLine({ row, entries }, platforms)
+            return entries.map(part => {
+                const kind = { image: '图片', file: '文件', voice: '语音' }[part.kind]
+                const content = kind === undefined
+                    ? `「${Array.from(part.text.trim()).slice(0, 24).join('')}…」`
+                    : `${kind}「${String(part.text).split(/[\\/]/).at(-1)}」`
+                return `- 改经这个渠道发的片（${labelOf(platforms.get(part.bindingId))}）：${content}，所属的那批回复停了，这一片没发。`
+            }).join('\n')
+        }
         const where = labelOf(platforms.get(row.bindingId))
         const what = row.push === true ? '中途发送' : row.detour === true ? '改经这个渠道发的片' : `第 ${row.turn} 轮回复`
         const excerpt = head === null ? '图片或文件' : `「${Array.from(head.trim()).slice(0, 24).join('')}…」`
@@ -3632,8 +4494,9 @@ export async function createChannelRuntime(ctx, options) {
             // 确定没发出的和结果不明的分开说：结果不明的可能已经送到，照“没送到”去重发会让对方收到两遍。
             const unknown = row.state === 'unknown'
             const key = `${row.bindingId}\u0000${row.turn}\u0000${row.endSeq}\u0000${unknown}`
-            const group = groups.get(key) ?? { row, unknown, ids: [], codes: new Set(), head: null }
+            const group = groups.get(key) ?? { row, unknown, ids: [], codes: new Set(), head: null, entries: [] }
             group.ids.push(deliveryId)
+            group.entries.push(row)
             group.codes.add(row.errorCode ?? row.state)
             if (group.head === null && row.kind === undefined) group.head = row.text
             groups.set(key, group)
@@ -3690,7 +4553,20 @@ export async function createChannelRuntime(ctx, options) {
         const ordered = undeliveredGroups(entries)
         if (ordered.length === 0) return null
         const shown = ordered.slice(0, UNDELIVERED_NOTICE_LIMIT)
-        const line = group => undeliveredLine(group, platforms)
+        const counted = new Set()
+        const line = group => {
+            const row = group.entries.find(part => part.push !== true && part.detour !== true
+                && part.deferred !== true && part.partIndex < DEFERRED_PART_BASE)
+            const description = undeliveredLine(group, platforms)
+            if (row === undefined) return description
+            const key = `${row.bindingId}\u0000${row.turn}\u0000${row.endSeq}`
+            if (counted.has(key)) return description
+            counted.add(key)
+            const positions = new Set(readDeliveries(row.bindingId, row.turn, row.endSeq)
+                .map(({ record }) => record.partIndex).filter(position => position < row.partCount))
+            const missing = row.partCount - positions.size
+            return missing > 0 ? `${description}。这一轮后面还有 ${missing} 片没发出去。` : description
+        }
         const failed = shown.filter(group => !group.unknown)
         const unsure = shown.filter(group => group.unknown)
         const sections = []
@@ -3732,10 +4608,34 @@ export async function createChannelRuntime(ctx, options) {
         return !Array.isArray(sends) || sends.includes(kind)
     }
 
-    /** 能不能承载这种内容：发不了语音而能发文件时，语音按音频文件发。 */
-    function canCarry(binding, kind = 'text') {
-        return canSendKind(binding, kind) || (kind === 'voice' && canSendKind(binding, 'file'))
+    /** 有效上限只取声明与读取上限中较小的；语音按文件发时取文件声明，不按平台名判断。 */
+    function outboundLimit(binding, kind) {
+        const readerLimit = { image: MAX_OUTBOUND_IMAGE_BYTES, file: MAX_OUTBOUND_FILE_BYTES, voice: MAX_OUTBOUND_VOICE_BYTES }[kind] ?? Infinity
+        const sentKind = kind === 'voice' && !canSendKind(binding, 'voice') ? 'file' : kind
+        const declared = config.platforms[binding.platform]?.maxBytes?.[sentKind]
+        return Number.isFinite(declared) && declared >= 0 ? Math.min(declared, readerLimit) : readerLimit
     }
+
+    /** 能不能承载这种内容和大小：发不了语音而能发文件时，语音按音频文件发。 */
+    function canCarry(binding, kind = 'text', size = 0) {
+        return (canSendKind(binding, kind) || (kind === 'voice' && canSendKind(binding, 'file')))
+            && size <= outboundLimit(binding, kind)
+    }
+
+    /** 选路只核本机文件的存在、种类和大小；发送前仍由 media 读取并核对格式。 */
+    async function mediaInfo(path) {
+        try {
+            const info = await stat(path)
+            if (!info.isFile()) return { reason: '不是文件' }
+            if (info.size === 0) return { reason: '是空文件' }
+            return { size: info.size }
+        } catch (error) {
+            return { reason: ['ENOENT', 'ENOTDIR'].includes(error?.code) ? '文件不存在' : `文件无法读取（${stableErrorCode(error, 'FILE_UNREADABLE')}）` }
+        }
+    }
+
+    /** MB 按二进制字节换算，最多一位小数，整数不留小数位。 */
+    const sizeInMB = size => `${Number((size / (1024 * 1024)).toFixed(1))} MB`
 
     /**
      * 平台说现在能不能主动发给这个对话；`need` 是至少要能发几次。平台没有这项能力时按不能。
@@ -3779,7 +4679,7 @@ export async function createChannelRuntime(ctx, options) {
      * 再退回对方最近说话的那个渠道；绝不改投对方看不到的渠道。
      * @param need - 至少要能发几次：中途发送要给这一轮的最终回复留一次，所以是 2。
      */
-    function pickReplyAnchor(bindings, { need = 1, prefer, kind = 'text' } = {}) {
+    function pickReplyAnchor(bindings, { need = 1, prefer, kind = 'text', readyOnly = false } = {}) {
         const candidates = anchoredCandidates(bindings)
         if (candidates.length === 0) return null
         const ready = candidates.filter(candidate => deliverableNow(candidate.binding, need) && canCarry(candidate.binding, kind))
@@ -3787,9 +4687,8 @@ export async function createChannelRuntime(ctx, options) {
             const hit = ready.find(candidate => candidate.binding.platform === platform)
             if (hit !== undefined) return hit
         }
-        return ready[0]
-            ?? candidates.find(candidate => config.platforms[candidate.binding.platform]?.holdsUntilNextMessage === true)
-            ?? candidates[0]
+        return ready[0] ?? (readyOnly ? null
+            : candidates.find(candidate => config.platforms[candidate.binding.platform]?.holdsUntilNextMessage === true) ?? candidates[0])
     }
 
     /**
@@ -3826,56 +4725,71 @@ export async function createChannelRuntime(ctx, options) {
      * @returns `{ parts, detours: [{ index, deliveryId, part, carrier, note }] }`
      */
     async function routeParts(binding, parts, { what, detourIdOf }) {
+        // 本渠道的片按原位置分组：一份文件降级成文字时可能拆成多片。
         const own = []
         const detours = []
         const label = labelOf(binding.platform)
         for (const [index, part] of parts.entries()) {
             const kind = part.kind ?? 'text'
-            if (canCarry(binding, kind)) {
-                own.push(part)
+            if (kind === 'text' && canCarry(binding, kind)) {
+                own[index] = [part]
                 continue
             }
             const deliveryId = detourIdOf(index)
             const stored = readOutgoing(deliveryId)
-            const name = part.kind === 'file' ? `「${fileLabel(part.text)}」` : KIND_WORDS[kind] ?? kind
+            const name = kind === 'file' ? `「${fileLabel(part.text)}」` : KIND_WORDS[kind] ?? kind
             if (stored !== null) {
                 detours.push({ index, deliveryId, part, carrier: null, note: stored.routeNote })
                 continue
             }
-            const carrier = pickCarrier(binding, kind)
-            if (carrier !== null) {
-                const via = labelOf(carrier.binding.platform)
-                detours.push({ index, deliveryId, part, carrier, note: `${what}的${name}：${label}发不了${KIND_WORDS[kind] ?? kind}，改经${via}发出` })
+            const info = kind === 'text' ? { size: 0 } : await mediaInfo(part.text)
+            if (info.reason === undefined && canCarry(binding, kind, info.size)) {
+                own[index] = [part]
                 continue
             }
-            const text = kind === 'file' ? await readTextFile(part.text) : null
+            const limit = outboundLimit(binding, kind)
+            const oversized = info.size > limit
+            const why = info.reason ?? (oversized
+                ? `${sizeInMB(info.size)}，超过 ${label}的 ${sizeInMB(limit)}`
+                : `${label}发不了${KIND_WORDS[kind] ?? kind}`)
+            const named = oversized || info.reason !== undefined ? `「${fileLabel(part.text)}」` : name
+            const carrier = info.reason === undefined ? pickCarrier(binding, kind, 1, info.size) : null
+            if (carrier !== null) {
+                const via = labelOf(carrier.binding.platform)
+                detours.push({ index, deliveryId, part, carrier, note: `${what}的${named}：${why}，改经${via}发出` })
+                continue
+            }
+            const text = info.reason === undefined && kind === 'file' ? await readTextFile(part.text) : null
             if (text !== null) {
                 const chunks = replyParts(binding.platform, `${fileLabel(part.text)}：\n\n${text}`)
                     .map(chunk => (chunk.kind === undefined ? chunk : { text: chunk.text }))
-                own.push(...chunks.map((chunk, at) => (at === 0
+                own[index] = chunks.map((chunk, at) => (at === 0
                     ? { ...chunk, routeNote: `${what}的${name}：没有现在能发文件的渠道，按文字分 ${chunks.length} 片发出` }
-                    : chunk)))
+                    : chunk))
                 continue
             }
-            own.push({
+            own[index] = [{
                 text: `（${KIND_WORDS[kind] ?? kind}在电脑上：${part.text}）`,
-                routeNote: `${what}的${name}：没有现在能发${KIND_WORDS[kind] ?? kind}的渠道，只发了它在电脑上的位置`,
-            })
+                routeNote: `${what}的${named}：${oversized || info.reason !== undefined ? why : `没有现在能发${KIND_WORDS[kind] ?? kind}的渠道`}，只发了它在电脑上的位置`,
+            }]
         }
         return { parts: own, detours }
     }
 
     /** 同一范围里别的、现在能发（至少 `need` 次）、又能发这种内容的渠道；没有时为 `null`。 */
-    function pickCarrier(binding, kind, need = 1) {
+    function pickCarrier(binding, kind, need = 1, size = 0) {
         const others = scopeOf(binding).filter(item => item.bindingId !== binding.bindingId)
-        return anchoredCandidates(others).find(candidate => deliverableNow(candidate.binding, need) && canCarry(candidate.binding, kind)) ?? null
+        return anchoredCandidates(others).find(candidate => deliverableNow(candidate.binding, need) && canCarry(candidate.binding, kind, size)) ?? null
     }
 
     /**
      * 发出改道的片：记在承载它的渠道名下，锚定对方在那里最近的一条消息。
+     * 每片落到哪个对象要看承载它的渠道，所以不拼批：出口把每一片当成一批（占队、发完就放），
+     * 也不会插进同一对象上别的批中间。
      * @param fields - 记进每一片的字段：中途发送改道的片还是那次发送的一部分，带 `push`、`by` 和那次的 `endSeq`。
      */
-    async function sendDetours(sessionId, detours, fields = {}) {
+    async function sendDetours(sessionId, detours, fields = {}, firstSend) {
+        if (firstSend !== undefined && detours.some(({ deliveryId }) => ['sent', 'unknown'].includes(readOutgoing(deliveryId)?.state))) firstSend = undefined
         for (const { index, deliveryId, part, carrier, note } of detours) {
             if (closing) return
             let stored = readOutgoing(deliveryId)
@@ -3904,7 +4818,9 @@ export async function createChannelRuntime(ctx, options) {
                 }
                 await putOutgoing(deliveryId, stored)
             }
-            await sendPrepared(stateOf(target.platform), target, null, deliveryId, stored)
+            const outcome = await sendPrepared(stateOf(target.platform), target, null, deliveryId, stored, { firstSend })
+            if (outcome === 'sent' || outcome === 'unknown') firstSend = undefined
+            if (outcome === 'cancelled' || outcome === 'postponed') return
         }
     }
 
@@ -4074,48 +4990,86 @@ export async function createChannelRuntime(ctx, options) {
         return [...byBinding.values()]
     }
 
-    async function deliverBatch(state, binding, newest) {
-        let batch = newest
+    /**
+     * 最终回复停批：后面的普通片、留待片和改道片都确定没发出；关闭中也和触发片一起记下终态。
+     * 这些片都不带 routeNote：它说的是“改了发法发出”，片没发出，留着会和“没送到”的提示打架。
+     */
+    async function markBatchStopped(base, parts, start, detours) {
+        for (let index = start; index < parts.length; index += 1) {
+            const deliveryId = deliveryIdOf(base, index)
+            if (readOutgoing(deliveryId) !== null) continue
+            const part = parts[index]
+            await putOutgoing(deliveryId, {
+                ...base,
+                partIndex: index,
+                partCount: parts.length,
+                ...part.kind === undefined ? {} : { kind: part.kind },
+                text: part.text,
+                state: 'failed',
+                receipt: null,
+                errorCode: 'BATCH_STOPPED',
+            })
+        }
+        for (const { deliveryId, record } of readDeliveries(base.bindingId, base.turn, base.endSeq)) {
+            if (record.deferred !== true || record.state !== 'prepared') continue
+            const { routeNote: _note, ...rest } = record
+            await putOutgoing(deliveryId, { ...rest, state: 'failed', errorCode: 'BATCH_STOPPED', receipt: null })
+        }
+        for (const { index, deliveryId, part, carrier } of detours) {
+            const stored = readOutgoing(deliveryId)
+            if (stored !== null) {
+                if (stored.state !== 'prepared') continue
+                const { routeNote: _note, ...record } = stored
+                await putOutgoing(deliveryId, { ...record, state: 'failed', errorCode: 'BATCH_STOPPED', receipt: null })
+                continue
+            }
+            const target = carrier?.binding
+            if (target === null || target === undefined) continue
+            // 沿用 sendDetours 的投递身份与来源，但没发出去，不能附“改经某渠道发出”的说明。
+            await putOutgoing(deliveryId, {
+                bindingId: target.bindingId,
+                sessionId: base.sessionId,
+                turn: 0,
+                endSeq: config.now(),
+                sourceSeqs: [carrier.latest.nativeSeq],
+                inputRequestIds: [carrier.latest.requestId],
+                anchorKey: carrier.anchorKey,
+                partIndex: DETOUR_PART_BASE + index,
+                partCount: 1,
+                ...part.kind === undefined ? {} : { kind: part.kind },
+                text: part.text,
+                state: 'failed',
+                receipt: null,
+                errorCode: 'BATCH_STOPPED',
+                detour: true,
+            })
+        }
+    }
+
+    async function deliverBatch(state, binding, batch) {
+        // 屏障在任何选片、占发送次序之前等；旧批失败或结果不明也会结算并放行新批。
+        if (batch.mainTurn !== true) await heldReleases.get(binding.sessionId)
         const existing = readDeliveries(binding.bindingId, batch.turn, batch.endSeq)
             .filter(item => item.record.deferred !== true)
         // 已经全部发出的一批不再核对：分片规则后来变了也不会把旧回复标成来源变化。
         if (existing.length > 0 && existing.length === existing[0].record.partCount
             && existing.every(item => deliveredRow(item.record))) return
         const detourIdOf = index => deliveryIdOf({ bindingId: binding.bindingId, sessionId: binding.sessionId, turn: batch.turn, endSeq: batch.endSeq }, DETOUR_PART_BASE + index)
-        const plan = async (source = batch) => {
-            // 这个渠道发不了的内容按能力改道或改成文字。
-            const routed = await routeParts(binding, await stitchImages(replyParts(binding.platform, source.text, source.files)),
-                { what: `第 ${source.turn} 轮回复`, detourIdOf })
-            const whole = routed.parts
-            // 已经开始投递的一批沿用当时的片数：只在首次投递时按剩余额度切分，不给早已发完的旧批补出留待片。
-            // 转交的回复借用对方最近一条消息的额度，那条消息过了被动回复窗口时整批留到对方下一条消息之后。
-            const fitted = config.platforms[binding.platform]?.replyLimit !== undefined
-                ? fitReply(binding.platform, whole, existing.length > 0
-                    ? existing[0].record.partCount
-                    : repliesLeftOn(binding.platform, batch.anchorKey, { skip: batch, own: batch.mainTurn !== true && answersOwnInput(batch) }))
-                : { parts: whole, deferred: [] }
-            return { ...fitted, detours: routed.detours }
-        }
-        let fitted = await plan()
-        // 升级前已经开始投递的一批按当时的规则续发（整轮全部文字），不因规则变化被判成来源变化。
-        // 片数与片的种类也要对上：只比前几片的文字，会把片数已变的新切法当成对得上，停在来源变化上不再续发。
-        const fits = candidate => existing.every(item => item.record.partCount === candidate.parts.length
-            && item.record.text === candidate.parts[item.record.partIndex]?.text
-            && item.record.kind === candidate.parts[item.record.partIndex]?.kind)
-        if (existing.length > 0 && !fits(fitted)) {
-            const older = batch.legacy === undefined ? null : { ...batch, text: batch.legacy.text, sourceSeqs: batch.legacy.sourceSeqs }
-            for (const source of older === null ? [] : [older]) {
-                const candidate = await plan(source)
-                if (!fits(candidate)) continue
-                fitted = candidate
-                batch = source
-                break
-            }
-        }
+        // 这个渠道发不了的内容按能力改道或改成文字。
+        const routed = await routeParts(binding, await stitchImages(replyParts(binding.platform, batch.text, batch.files)),
+            { what: `第 ${batch.turn} 轮回复`, detourIdOf })
+        const whole = routed.parts.flat()
+        // 已经开始投递的一批沿用当时的片数：只在首次投递时按剩余额度切分，不给早已发完的旧批补出留待片。
+        // 转交的回复借用对方最近一条消息的额度，那条消息过了被动回复窗口时整批留到对方下一条消息之后。
+        const fitted = config.platforms[binding.platform]?.replyLimit !== undefined
+            ? fitReply(binding.platform, whole, existing.length > 0
+                ? existing[0].record.partCount
+                : repliesLeftOn(binding.platform, batch.anchorKey, { skip: batch, own: batch.mainTurn !== true && answersOwnInput(batch) }))
+            : { parts: whole, deferred: [] }
         const parts = fitted.parts
         const chunks = parts.map(part => part.text)
         if (chunks.length === 0 && fitted.deferred.length === 0) {
-            await sendDetours(binding.sessionId, fitted.detours)
+            await sendDetours(binding.sessionId, routed.detours, {}, batch.firstSend)
             return
         }
         // failed/unknown/sending 都是终态：不补发、不新增片段；prepared 从未发送，可恢复。平台确定没发出、已经改道发出的片
@@ -4131,26 +5085,7 @@ export async function createChannelRuntime(ctx, options) {
             anchorKey: batch.anchorKey,
             ...batch.mainTurn === true ? { mainTurn: true } : {},
         }
-        // 首次投递时先记下留待下次的片：发送中途崩溃也不丢。
-        const deferredAt = config.now()
-        for (let index = 0; existing.length === 0 && index < fitted.deferred.length; index += 1) {
-            const deliveryId = deliveryIdOf(base, DEFERRED_PART_BASE + index)
-            if (readOutgoing(deliveryId) !== null) continue
-            const part = fitted.deferred[index]
-            await putOutgoing(deliveryId, {
-                ...base,
-                partIndex: DEFERRED_PART_BASE + index,
-                partCount: fitted.deferred.length,
-                ...part.kind === undefined ? {} : { kind: part.kind },
-                ...part.routeNote === undefined ? {} : { routeNote: part.routeNote },
-                text: part.text,
-                state: 'prepared',
-                receipt: null,
-                errorCode: null,
-                deferred: true,
-                deferredAt,
-            })
-        }
+
         if (existing.length > 0) {
             // 已建立的同 turn/endSeq 投递身份与元数据不可改写：不一致时显式 SOURCE_CHANGED。
             const consistent = existing.every(item => item.record.sessionId === binding.sessionId
@@ -4174,43 +5109,82 @@ export async function createChannelRuntime(ctx, options) {
                 return
             }
         }
-        for (let index = 0; index < chunks.length; index += 1) {
-            if (closing) return
-            const deliveryId = deliveryIdOf(base, index)
-            const stored = readOutgoing(deliveryId)
-            if (stored !== null && stored.state !== 'prepared') continue
-            const prepared = {
-                ...base,
-                partIndex: index,
-                partCount: chunks.length,
-                ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
-                ...parts[index].routeNote === undefined ? {} : { routeNote: parts[index].routeNote },
-                text: chunks[index],
-                state: 'prepared',
-                receipt: null,
-                errorCode: null,
+        // 这一轮回复的全部普通片是一批：发完最后一片（或中途没发出去）才把这个对象的队让给下一批。
+        const orderLabel = batch.mainTurn === true ? `第 ${batch.turn} 轮回复（没有渠道输入的一轮）` : `第 ${batch.turn} 轮回复`
+        const completed = await inPeerBatch(binding, `reply:${binding.bindingId}:${batch.turn}:${batch.endSeq}`, orderLabel, async (order) => {
+            const deferredAt = config.now()
+            for (let index = 0; existing.length === 0 && index < fitted.deferred.length; index += 1) {
+                const deliveryId = deliveryIdOf(base, DEFERRED_PART_BASE + index)
+                if (readOutgoing(deliveryId) !== null) continue
+                const part = fitted.deferred[index]
+                await putOutgoing(deliveryId, {
+                    ...base,
+                    partIndex: DEFERRED_PART_BASE + index,
+                    partCount: fitted.deferred.length,
+                    ...part.kind === undefined ? {} : { kind: part.kind },
+                    ...part.routeNote === undefined ? {} : { routeNote: part.routeNote },
+                    text: part.text,
+                    state: 'prepared',
+                    receipt: null,
+                    errorCode: null,
+                    deferred: true,
+                    deferredAt,
+                })
             }
-            if (stored === null) {
-                await putOutgoing(deliveryId, prepared)
-            } else if (!sameDeliveryPayload(stored, prepared)) {
-                // 同 deliveryId 的正文/分片/来源不可变：改写等于换一次投递，直接停批。
-                state.errorCode = 'SOURCE_CHANGED'
-                await putOutgoing(deliveryId, { ...stored, state: 'failed', errorCode: 'SOURCE_CHANGED' })
-                return
-            }
-            // 首片之后 source 被撤下/压缩、或 owner 变动，由 sendPrepared 的最后一步发现并停批。
-            // 平台确定没发出的片改道发出后接着发下一片；没送到就停批。
-            const outcome = await sendPiece(state, binding, batch, deliveryId, prepared)
-            if (outcome === 'held') {
-                // 这条消息回不了了：后面的片不再碰平台，一起留到对方下一条消息之后。
-                for (let rest = index + 1; rest < chunks.length; rest += 1) {
-                    if (readOutgoing(deliveryIdOf(base, rest)) === null) await holdPart(binding, base, rest, { kind: parts[rest].kind, text: chunks[rest] })
+            for (let index = 0; index < chunks.length; index += 1) {
+                if (closing) return false
+                const deliveryId = deliveryIdOf(base, index)
+                const stored = readOutgoing(deliveryId)
+                if (stored !== null && stored.state !== 'prepared') continue
+                const prepared = {
+                    ...base,
+                    partIndex: index,
+                    partCount: chunks.length,
+                    ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
+                    ...parts[index].routeNote === undefined ? {} : { routeNote: parts[index].routeNote },
+                    text: chunks[index],
+                    state: 'prepared',
+                    receipt: null,
+                    errorCode: null,
                 }
-                return
+                if (stored === null) {
+                    await putOutgoing(deliveryId, prepared)
+                } else if (!sameDeliveryPayload(stored, prepared)) {
+                    // 同 deliveryId 的正文/分片/来源不可变：改写等于换一次投递，直接停批。
+                    state.errorCode = 'SOURCE_CHANGED'
+                    await putOutgoing(deliveryId, { ...stored, state: 'failed', errorCode: 'SOURCE_CHANGED' })
+                    await markBatchStopped(base, parts, index + 1, routed.detours)
+                    return false
+                }
+                // 首片之后 source 被撤下/压缩、或 owner 变动，由 sendPrepared 的最后一步发现并停批。
+                // 平台确定没发出的片改道发出后接着发下一片；没送到就停批。
+                const outcome = await sendPiece(state, binding, batch, deliveryId, prepared, order)
+                if (outcome === 'held') {
+                    // 这条消息回不了了：后面的片不再碰平台，一起留到对方下一条消息之后。
+                    for (let rest = index + 1; rest < chunks.length; rest += 1) {
+                        const tailId = deliveryIdOf(base, rest)
+                        if (readOutgoing(tailId) !== null) continue
+                        const { kind, text } = parts[rest]
+                        const heldId = await holdPart(binding, base, rest, { kind, text })
+                        await putOutgoing(tailId, {
+                            ...base, partIndex: rest, partCount: chunks.length, kind, text, receipt: null,
+                            state: 'failed', errorCode: 'BATCH_STOPPED', reroutedTo: heldId,
+                        })
+                    }
+                    // 放开本渠道的队后，照常发能力改道的片。
+                    return true
+                }
+                if (outcome === 'postponed' || outcome === 'cancelled') return false
+                if (outcome !== 'sent') {
+                    // 这一片未送达就终止整批：关闭中交回的 failed/unknown 也要记下余片确定没发出。
+                    await markBatchStopped(base, parts, index + 1, routed.detours)
+                    return false
+                }
             }
-            if (outcome !== 'sent') return
-        }
-        await sendDetours(binding.sessionId, fitted.detours)
+            return true
+        })
+        if (!completed) return
+        await sendDetours(binding.sessionId, routed.detours, {}, batch.firstSend)
     }
 
     /**
@@ -4272,18 +5246,33 @@ export async function createChannelRuntime(ctx, options) {
     const reportedNoRoute = new Set()
 
     /**
-     * 没有渠道输入的一轮怎么发：按核心记下的回复去向（`core.turnRoute`）和这一轮的结果（`core.outcomeOf`）。
+     * 没有渠道输入的一轮怎么发：按核心记下的回复去向（`core.turnRoute`）和同一快照预读的回复表。
      * - 结果是等待、或不发且没有要交的文件：不发。不发的轮还有文件时只发文件。
      * - 中枢（`hub`）：去向是 `{to:'none'}` 的不发；其余发到手机。代用户的（`onBehalfOfUser`）或用户在桌面上说的立即发，
      *   别的休息时段里留到时段结束。
      * - 接群会话（`group`）：代用户的立即发到群里；`{to:'exit'}` 的发到群里、休息时段里留到时段结束；
-     *   别的会话、程序开的一轮不外发，也不回传给说话的那个会话。
+     *   回原处（`origin`）的按开启这一轮的那条输入是谁说的：用户本人（桌面上说的）立即发；程序或没写说话人的
+     *   （派活完成、持续工作、后台命令完成、额度恢复……）发，休息时段里留到时段结束；别的会话、外部调用方开的是在和那一方说话，不外发，
+     *   也不回传给它（开头已经写明）。这样新加的程序来源不用各自声明也进群；不需要用户看到的轮由核心定为 silent。
      * - 没有去向记录的轮（核心装上以前的）：不发，报一次。
      * @returns `{ send: false }` 或 `{ send: true, now: boolean, text }`。
      */
-    async function planTurn(sessionId, as, item) {
-        const outcome = await host.core.outcomeOf(sessionId, item.turn)
-        if (outcome === null || outcome.kind === 'wait' || (outcome.kind === 'silent' && item.files.length === 0)) return { send: false }
+    // 同一次开口的旧回复投递构成屏障；两条后台路径不能只靠 wake 的调用先后排序。
+    const heldReleases = new Map()
+    const releaseTriggers = new Map() // main_turns 键 → 首个触发原件，非持久
+
+    function startHeldRelease(sessionId) {
+        if (heldReleases.has(sessionId)) return
+        const promise = Promise.resolve(deliverMainTurns(sessionId, 'hub')).catch(error => {
+            host.core.report?.('channels/held-release-failed', { sessionId, text: describeError(error) })
+        }).finally(() => {
+            if (heldReleases.get(sessionId) === promise) heldReleases.delete(sessionId)
+        })
+        heldReleases.set(sessionId, promise)
+    }
+
+    async function planTurn(sessionId, as, item, { awake = false } = {}) {
+        if (!replySendable(item)) return { send: false }
         const routed = await host.core.turnRoute(sessionId, item.turn)
         if (routed === null) {
             const subject = `${sessionId}-${item.endSeq}`
@@ -4294,18 +5283,37 @@ export async function createChannelRuntime(ctx, options) {
             return { send: false }
         }
         const route = routed.route ?? {}
-        const text = outcome.kind === 'reply' ? `${item.text}${outcome.truncated === true ? '\n\n（回复到了长度上限，后面被截断了。）' : ''}` : ''
+        const text = replyTextOf(item)
         if (as === 'hub') {
             if (route.to === 'none') return { send: false }
-            return { send: true, now: route.onBehalfOfUser === true || item.byUser, text }
+            return { send: true, now: route.onBehalfOfUser === true || item.byUser || awake, text }
         }
         if (route.onBehalfOfUser === true) return { send: true, now: true, text }
         if (route.to === 'exit') return { send: true, now: false, text }
-        return { send: false }
+        if (route.to !== 'origin') return { send: false }
+        const opener = item.speakers?.[String(routed.trigger)] ?? null
+        // 别的会话、外部调用方开的轮：开头已经写明回复不进群。只有用户在桌面上真插了话，这一轮的回复才是给他的，才发。
+        if (opener === 'session' || opener === 'external') return item.desktop === true ? { send: true, now: true, text } : { send: false }
+        // 用户本人开的、插了话、或接着回用户没回完的话（byUser）的轮，和中枢一样立即发。
+        if (item.byUser) return { send: true, now: true, text }
+        return { send: true, now: opener === 'user', text }
     }
 
     /** 中枢起点与每一轮决定的存储键（只用字母、数字与连字符）。 */
     const mainFromKey = sessionId => `main-from-${sha256(sessionId).slice(0, 40)}`
+
+    /**
+     * 群绑定接上一个会话（新建、改接、解绑后再绑）时，把它的起点挪到现在：没接着群的那段时间结束的轮是绑定之前的历史，
+     * 接群会话的程序轮现在默认发群，不重设的话会把那段时间的旧话一次补发进群。读不了会话时报一次，起点不动。
+     */
+    async function restartMainTurns(binding) {
+        const cut = await readSettledCut(binding)
+        if (cut === null) {
+            host.core.report?.('channels/main-from-unchanged', { sessionId: binding.sessionId, text: `群接到会话 ${binding.sessionId} 时读不了它的记录，起点没挪：接群以前结束的轮可能补发进群` })
+            return
+        }
+        await putMainTurn(mainFromKey(binding.sessionId), { kind: 'from', sessionId: binding.sessionId, seq: cut.cursor, at: config.now() })
+    }
     const mainTurnKey = (sessionId, turn, endSeq) => `main-turn-${sha256(JSON.stringify([sessionId, turn, endSeq])).slice(0, 40)}`
 
     function readMainTurn(key) {
@@ -4326,7 +5334,7 @@ export async function createChannelRuntime(ctx, options) {
         const running = deliveryJobs.get(jobKey)
         if (running !== undefined) {
             running.again = true
-            return
+            return running.promise
         }
         const job = { again: false, promise: null }
         deliveryJobs.set(jobKey, job)
@@ -4342,13 +5350,14 @@ export async function createChannelRuntime(ctx, options) {
                 if (deliveryJobs.get(jobKey) === job) deliveryJobs.delete(jobKey)
             }
         })())
+        return job.promise
     }
 
     /**
      * 中枢每一轮的最终回复默认发到用户手机：有渠道输入的轮照原逻辑回到原来的渠道，这里只补
      * 没有渠道输入的轮（桌面上说的、外部调用方或别的会话转来的、后台一轮、额度恢复后的唤醒……）。发送状态全部持久（`main_turns` 表）：
      * - 起点：第一次启用时读到的会话最后序号，之后不动；之前结束的轮是启用前的历史，一概不发（夜里第一次部署也不会把当夜早先的轮补发）。
-     * - 整条只写了不发标记或等待标记的记 `skipped`，不发。
+     * - 核心定为 silent 且没有文件，或定为 wait / unavailable 的轮记 `skipped`；open 还没结束，不发。
      * - 休息时段里不是用户触发的轮（`byUser`）记 `held` 攒着，时段结束后发；到点唤醒一次。停机跨过时段结束也不丢：重启后不在时段里就发。
      *   到点时已经过时的不发：这一轮之后用户说过话，或者之后已经有话发到用户手上（`heldIsStale`）。
      * - 选渠道：按配置的先后（`replyOrder`），再按对方最近说话的渠道；没走第一位时按 `rerouteNote` 在那条消息开头注明。选定后先记 `sending`（渠道、锚点），
@@ -4358,8 +5367,12 @@ export async function createChannelRuntime(ctx, options) {
         if (closing || (as === 'hub' && !config.mainTurnReplies)) return
         const scope = as === 'hub' ? mainScope(sessionId) : sessionBindings(sessionId).filter(isGroupBinding)
         if (scope.length === 0) return
-        const cut = await readCut(scope[0])
-        if (cut === null) return
+        const cut = await readSettledCut(scope[0])
+        if (cut === null) {
+            cutUnavailable(sessionId)
+            return
+        }
+        cutAvailable(sessionId)
         let from = readMainTurn(mainFromKey(sessionId))
         if (from === null) {
             from = { kind: 'from', sessionId, seq: cut.cursor, at: config.now() }
@@ -4367,8 +5380,10 @@ export async function createChannelRuntime(ctx, options) {
         }
         const now = config.now()
         const quiet = host.core.quietHours.inQuiet(now)
+        // 休息时段里用户本人 30 分钟内说过话就算醒着：中枢的轮不管谁开的都当场发。
+        const awake = quiet && as === 'hub' && host.core.provenance.userAwake(now).awake === true
         let held = false
-        const items = extractSessionTurns(cut.events, cut.surfaceEvents, readIncomingRows())
+        const items = extractSessionTurns(cut.events, cut.surfaceEvents, readIncomingRows(), { replyOf: cut.replyOf, resolve: host.core.provenance.resolve })
         // 攒着的轮不靠当前记录枚举：之后落了边界，它就枚举不到了，但已经定了要发。
         const listed = new Set(items.map(item => mainTurnKey(sessionId, item.turn, item.endSeq)))
         for (const [key] of readEntries(tables.mainTurns)) {
@@ -4380,25 +5395,27 @@ export async function createChannelRuntime(ctx, options) {
         items.sort((left, right) => left.endSeq - right.endSeq)
         for (const item of items) {
             if (closing) return
-            if (item.endSeq <= from.seq) continue
+            // 起点只挡启用前的历史；已经定了要发、存在表里的（攒着的、被挡下改发的）不挡：第一次建起点时它可能就在起点前。
+            if (item.detached !== true && item.endSeq <= from.seq) continue
+            if (item.replyKind === 'open') continue
             const key = mainTurnKey(sessionId, item.turn, item.endSeq)
             let decided = readMainTurn(key)
             if (decided?.state === 'skipped') continue
             if (decided?.state !== 'sending') {
                 const base = { kind: 'turn', sessionId, turn: item.turn, endSeq: item.endSeq }
                 // 留到时段结束的轮已经定了要发：时段里接着留，时段过了直接发，不再问一遍去向。
-                if (decided?.state === 'held' && quiet) {
+                if (decided?.state === 'held' && quiet && !awake) {
                     held = true
                     continue
                 }
-                if (decided?.state === 'held' && heldIsStale(cut.events, sessionId, item)) {
-                    await putMainTurn(key, { ...base, state: 'skipped', at: now })
+                if (as !== 'hub' && decided?.state === 'held' && heldIsStale(cut.events, sessionId, item, decided.at, false)) {
+                    await skipStaleHeld(key, sessionId, item, decided.at, decided.text ?? item.text)
                     continue
                 }
                 if (decided?.state !== 'held') {
                     let plan
                     try {
-                        plan = await planTurn(sessionId, as, item)
+                        plan = await planTurn(sessionId, as, item, { awake })
                     } catch {
                         // 读不出这一轮的结果或去向（会话日志暂时读不了）：这次先不定，下次对账再看。
                         continue
@@ -4424,7 +5441,9 @@ export async function createChannelRuntime(ctx, options) {
                     inputRequestIds: [picked.latest.requestId],
                     text: decided.text,
                     ...item.detached === true ? { detached: true, sourceSeqs: item.sourceSeqs, files: item.files } : {},
-                    at: now,
+                    // 攒过的留着 heldUntil：发完给经历库记一条“到点发出”（`recordHeldSent`）。
+                    ...decided?.state === 'held' && decided.heldUntil !== undefined ? { heldUntil: decided.heldUntil } : {},
+                    at: decided?.state === 'held' ? decided.at : now,
                 }
                 await putMainTurn(key, decided)
             }
@@ -4437,27 +5456,115 @@ export async function createChannelRuntime(ctx, options) {
             const body = decided.text ?? item.text
             await deliverBatch(state, binding, {
                 mainTurn: true,
+                firstSend: as !== 'hub' || decided.heldUntil === undefined ? undefined : heldFirstSend(binding, decided, body),
                 turn: item.turn,
                 endSeq: item.endSeq,
                 sourceSeqs: item.sourceSeqs,
                 inputRequestIds: [...decided.inputRequestIds],
                 anchorKey: decided.anchorKey,
                 text: note === null ? body : body === '' ? note : `${note}\n\n${body}`,
-                turnText: item.text,
+                turnText: item.detached === true ? item.text : replyTextOf(item),
                 files: item.files,
             })
+            if (decided.heldUntil !== undefined) {
+                recordHeldSent(binding, decided)
+                const rows = readDeliveries(binding.bindingId, item.turn, item.endSeq)
+                if (rows.some(({ record }) => record.deferred !== true && record.state !== 'prepared' && record.state !== 'sending')) releaseTriggers.delete(key)
+            }
         }
         if (held) scheduleQuietWake()
     }
 
-    /** 攒着的这一轮到点时还该不该发：之后用户本人说过话，或者之后的轮已经有话发到用户手上（`assistant_channel_send`、代用户的回复），就过时了。 */
-    function heldIsStale(events, sessionId, item) {
-        if (events.some(event => event?.type === 'user/message' && event.seq > item.endSeq && event.data?.source?.speaker?.kind === 'user')) return true
-        for (const [, value] of readEntries(tables.outgoing)) {
+    function heldFirstSend(binding, row, text) {
+        const { sessionId, turn, endSeq, at } = row
+        const key = mainTurnKey(sessionId, turn, endSeq)
+        return async ({ deliveryId }) => {
+            if (readMainTurn(key)?.state === 'skipped') return 'HELD_STALE'
+            const started = ({ deliveryId: id, record }) => id !== deliveryId
+                && (deliveredRow(record) || record.state === 'unknown')
+            if (readDeliveries(binding.bindingId, turn, endSeq).some(started)) return null
+            let events
+            try { events = await host.core.readEvents(sessionId) } catch { return 'postpone' }
+            if (readMainTurn(key)?.state === 'skipped') return 'HELD_STALE'
+            if (heldIsStale(events, sessionId, row, at, true)) {
+                await skipStaleHeld(key, sessionId, row, at, text)
+                return 'HELD_STALE'
+            }
+            const now = config.now()
+            if (host.core.quietHours.inQuiet(now) && host.core.provenance.userAwake(now).awake !== true) {
+                scheduleQuietWake()
+                return 'postpone'
+            }
+            return null
+        }
+    }
+
+    async function skipStaleHeld(key, sessionId, item, heldAt, text) {
+        await putMainTurn(key, { kind: 'turn', sessionId, turn: item.turn, endSeq: item.endSeq, state: 'skipped', at: config.now() })
+        releaseTriggers.delete(key)
+        try {
+            await host.core.attach(sessionId, `stale-held-${item.turn}-${item.endSeq}`, staleHeldText({ at: heldAt, text }, host.core.timezone))
+        } catch (error) {
+            host.core.report?.('channels/stale-held-unattached', { sessionId, text: `第 ${item.turn} 轮过时没发的提醒没附上（${describeError(error)}）` })
+        }
+    }
+
+    /**
+     * 攒着的这一轮到点时还该不该发：之后用户本人说过话，或者之后已经有话发到用户手上，就过时了。“有话发到用户手上”算这个会话
+     * 之后的轮的回复（代用户的那些），和它自己晚于攒下时刻（`heldAt`）的中途发送；外部调用方、别的会话、插件借渠道发的通知
+     * 和这一轮无关，不算。中途发送的轮号都是 0，按发送时刻（`endSeq`）比。
+     */
+    function heldIsStale(events, sessionId, item, heldAt, hub) {
+        const original = hub ? releaseTriggers.get(mainTurnKey(sessionId, item.turn, item.endSeq)) : undefined
+        const ownOriginal = original?.sessionId === sessionId ? original : null
+        const rows = hub ? readIncomingRows() : []
+        const triggerRow = ownOriginal?.incomingKey === undefined ? null : readIncoming(ownOriginal.incomingKey)
+        const triggerRequest = triggerRow === null ? null : triggerRow.requestId ?? computeRequestId(triggerRow, triggerRow.platformMessageId, false)
+        const matches = data => ownOriginal !== null && (String(data?.id) === ownOriginal.messageId
+            || (triggerRow !== null && (data?.id === triggerRow.nativeMessageId || data?.source?.rpcId === triggerRequest)))
+        if (events.some(event => event?.type === 'user/message' && event.seq > item.endSeq
+            && host.core.provenance.resolve(event.data).speaker.kind === 'user' && !matches(event.data))) return true
+        // 日志快照之外的输入也参与；只豁免一个原件键，合并准入的第二条不会跟着豁免。
+        if (rows.some(row => platformOriginal(row) && row.createdAt >= heldAt
+            && readBindingById(row.bindingId)?.sessionId === sessionId
+            && (row.nativeSeq === null || row.nativeSeq > item.endSeq)
+            && incomingKeyOf(row.bindingId, row.platformMessageId) !== ownOriginal?.incomingKey)) return true
+        if (hub && host.core.provenance.pendingUserInputs(sessionId).some(input => input.at >= heldAt && input.messageId !== ownOriginal?.messageId)) return true
+        for (const [, value] of tables.outgoing.entries()) {
             const parsed = outgoingSchema.safeParse(value)
-            if (parsed.success && parsed.data.sessionId === sessionId && parsed.data.state === 'sent' && parsed.data.system === undefined && parsed.data.turn > item.turn) return true
+            if (!parsed.success) continue
+            const row = parsed.data
+            if (row.sessionId !== sessionId || row.state !== 'sent' || row.system !== undefined) continue
+            if (row.turn > item.turn) return true
+            const own = row.by === undefined || (row.by.kind === 'session' && row.by.sessionId === sessionId)
+            if (row.push === true && own && row.endSeq > heldAt) return true
         }
         return false
+    }
+
+    /** 到点发出的攒着回复已经记进经历库的（按 main_turns 的键）；重启以后再记一次也只是覆盖同一条。 */
+    const heldRecorded = new Set()
+
+    /**
+     * 攒着的回复到点发出：这一批的片都有了结果（没有还没发的）就给经历库记一条“到点发出”，写时刻、去向、发出几片。
+     * 回复原文已保存在经历库；会话记录不能证明这条回复是否到点发出。不把回复原文交给模型。
+     */
+    function recordHeldSent(binding, row) {
+        const key = mainTurnKey(row.sessionId, row.turn, row.endSeq)
+        if (config.pushed === null || heldRecorded.has(key)) return
+        const rows = readDeliveries(binding.bindingId, row.turn, row.endSeq).map(item => item.record)
+        const parts = rows.filter(part => part.deferred !== true)
+        // 原片改道后仍记 failed；统计实际投递的那片，不能把改道后的不明结果算成确定失败。
+        const settled = parts.map(part => {
+            if (part.reroutedTo === undefined) return part
+            const final = readOutgoing(part.reroutedTo)
+            return { ...part, state: final?.state ?? 'unknown', sentAt: final?.sentAt ?? part.sentAt }
+        })
+        if (settled.length === 0 || settled.some(part => part.state === 'prepared' || part.state === 'sending')) return
+        heldRecorded.add(key)
+        const deferred = rows.filter(part => part.deferred === true && part.state === 'prepared').length
+        const entry = heldSentEntryOf(row, settled, { label: labelOf(binding.platform), deferred, timeZone: host.core.timezone })
+        track(Promise.resolve().then(() => config.pushed(entry))).catch(() => {})
     }
 
     /** 新的一轮选渠道：连接就绪的私聊渠道里按配置的先后（`replyOrder`，空时按对方最近在哪说话），借对方在那里最近一条真实消息的锚点。 */
@@ -4488,26 +5595,84 @@ export async function createChannelRuntime(ctx, options) {
 
     /** 已经记过的"回复被挡下"的轮：`<绑定>-<turn/end 的 seq>`，同一轮只记一次。 */
     const reportedBlocked = new Set()
+    /** 本进程已经提取并决定过去向的回复轮；压缩后旧事件不再因 surface 变化重复报被挡。 */
+    const settledTurns = new Set()
 
     /**
      * 一轮完成了、有渠道输入，回复却因归属核对不过没有发：以前悄悄不发，哪里都不记。
-     * 报一条 `channels/reply-blocked`；只报这次启动之后结束的轮，升级前早已结束的不补报。
-     * 已经发出去的轮不算：压缩以后旧轮在会话视图里换成了摘要，核对会不过，但回复早就送到了（Codex 复核）。
+     * 报一条 `channels/reply-blocked` 并把原文交给可用出口；只报这次启动之后结束的轮，升级前早已结束的不补报。
      */
-    function noteBlockedReplies(binding, sessionId, blocked) {
-        if (config.report === null) return
+    async function noteBlockedReplies(binding, sessionId, blocked, cut) {
         for (const turn of blocked) {
             const subject = `${binding.bindingId}-${turn.endSeq}`
-            if (reportedBlocked.has(subject) || !(turn.endTime >= startedAt)) continue
-            if (readDeliveries(binding.bindingId, turn.turn, turn.endSeq).length > 0) continue
+            if (reportedBlocked.has(subject) || settledTurns.has(subject) || !(turn.endTime >= startedAt)) continue
+            const reply = cut.replyOf(turn.turn)
+            if (reply.kind === 'open') continue
             reportedBlocked.add(subject)
+            // 核心定为不发或等待、也没交文件：没有东西丢，不报也不转。
+            if ((reply.kind === 'silent' || reply.kind === 'wait') && turn.files.length === 0) continue
             const where = isGroupBinding(binding)
                 ? `群「${binding.groupName ?? binding.conversationId.slice(GROUP_PREFIX.length)}」接的会话`
                 : hubSessions().has(sessionId) ? '中枢' : '会话'
             const why = BLOCKED_REASONS[turn.reason] ?? turn.reason
+            // 被挡诊断里的事件文字不是定稿；只转核心正文或扣留说明，绝不回退到草稿。
+            const body = reply.kind === 'reply' ? reply.text : reply.kind === 'withheld' ? reply.notice : ''
+            const summaryPoints = Array.from(body === '' ? turn.files.length > 0 ? '（只交了文件）' : '（取不到有效回复）' : body)
+            const summary = summaryPoints.slice(0, 40).join('')
+            let result
+            if (hubSessions().has(sessionId)) {
+                if (config.mainTurnReplies) {
+                    const picked = pickMainTarget(mainScope(sessionId))
+                    if (picked === null) {
+                        result = '没有连着的私聊渠道，回复留在桌面'
+                    } else {
+                        const target = `${labelOf(binding.platform)}${isGroupBinding(binding) ? `群「${binding.groupName ?? binding.conversationId.slice(GROUP_PREFIX.length)}」` : '私聊'}`
+                        const note = `（这条本来要回${target}，因为${why}没发过去，改发到这里。）`
+                        const at = config.now()
+                        await putMainTurn(mainTurnKey(sessionId, turn.turn, turn.endSeq), {
+                            kind: 'turn',
+                            state: 'sending',
+                            detached: true,
+                            sessionId,
+                            turn: turn.turn,
+                            endSeq: turn.endSeq,
+                            bindingId: picked.binding.bindingId,
+                            anchorKey: picked.anchorKey,
+                            inputRequestIds: [picked.latest.requestId],
+                            text: body === '' ? note : `${note}\n\n${body}`,
+                            sourceSeqs: [turn.endSeq],
+                            files: turn.files,
+                            at,
+                        })
+                        deliverMainTurns(sessionId, 'hub')
+                        result = `已交给${labelOf(picked.binding.platform)}私聊投递`
+                    }
+                } else {
+                    result = '中枢未开启 mainTurnReplies，回复留在桌面'
+                }
+            } else {
+                const hub = hubSessionId()
+                if (hub === null) {
+                    result = '没有中枢会话，无法转交全文'
+                } else {
+                    const origin = isGroupBinding(binding) ? sessionTitleOf(binding) : sessionId
+                    const destination = isGroupBinding(binding)
+                        ? `群「${binding.groupName ?? binding.conversationId.slice(GROUP_PREFIX.length)}」`
+                        : `${labelOf(binding.platform)}渠道`
+                    // 交付的文件也要转过去（路径），中枢才能决定怎么交给用户。
+                    const original = body !== '' ? `原文：\n\n${body}` : reply.kind === 'silent' ? '这一轮的文字由核心定为不发。' : reply.kind === 'wait' ? '这一轮由核心定为等待。' : '这一轮取不到有效回复。'
+                    const files = turn.files.length === 0 ? '' : `\n\n这一轮交付的文件：\n${turn.files.map(path => `- ${path}`).join('\n')}`
+                    const told = await noticeHub(hub, {
+                        key: `reply-blocked-${binding.bindingId}-${turn.endSeq}`,
+                        text: `【${labelOf(binding.platform)}${isGroupBinding(binding) ? '群' : ''}】（消息渠道的通知）会话「${origin}」第 ${turn.turn} 轮的回复本来要回${destination}，核对没过（${why}），没有发出去。${original}${files}\n\n要不要让它在群里重发、还是私聊告诉用户，由你定；不用处理就整条只写 [不发]。`,
+                    })
+                    // 同一个键核心只放一次：重复也算交到了。
+                    result = told?.status === 'delivered' || told?.status === 'duplicate' || told?.status === 'held' ? '已把全文转交中枢' : `转交中枢没成功（${told?.reason ?? told?.status ?? '没有结果'}），回复留在桌面`
+                }
+            }
             reportSafely(CHANNEL_REPORTS.replyBlocked, {
                 sessionId,
-                text: `一轮完成了，回复没有发出去 · ${where}：第 ${turn.turn} 轮（${labelOf(binding.platform)}）：${why}，这一轮的回复没有发到对方手机。`,
+                text: `一轮完成了，回复没有发出去 · ${where}：第 ${turn.turn} 轮（${labelOf(binding.platform)}）：${why}。回复开头：「${summary}」${summaryPoints.length > 40 ? '…' : ''}。${result}。`,
                 data: { subject },
             })
         }
@@ -4517,29 +5682,74 @@ export async function createChannelRuntime(ctx, options) {
         if (closing || !hasReadyListener(state, binding)) return
         const rows = readIncomingRows().filter(row => row.bindingId === binding.bindingId)
         if (!rows.some(row => row.state === 'accepted')) return
-        const cut = await readCut(binding)
-        if (cut === null) return
+        const cut = await readSettledCut(binding)
+        if (cut === null) {
+            cutUnavailable(binding.sessionId)
+            return
+        }
+        cutAvailable(binding.sessionId)
         const blocked = []
-        const batches = extractReplyBatches(cut.events, cut.surfaceEvents, rows, { original: host.core.provenance.original, blocked })
-        noteBlockedReplies(binding, binding.sessionId, blocked)
+        const batches = extractReplyBatches(cut.events, cut.surfaceEvents, rows, { original: host.core.provenance.original, blocked, replyOf: cut.replyOf })
+        await noteBlockedReplies(binding, binding.sessionId, blocked, cut)
         for (const batch of batches) {
+            settledTurns.add(`${batch.bindingId}-${batch.endSeq}`)
             if (closing) return
             if (batch.bindingId !== binding.bindingId) continue
             // 没写文字的说明只给这次启动之后结束的轮：升级前早已结束的空轮不补发。
             if (batch.noText === true && !(batch.endTime >= startedAt)) continue
-            // 整条只写了不发标记：这一轮不发到手机，也不等、不提醒。
-            if (NO_SEND_MARKERS.includes(batch.text.trim())) continue
-            if (config.waitTimeoutMs > 0 && WAIT_MARKERS.includes(batch.text.trim())) {
-                await recordWait(binding, batch, rows)
-                continue
+            // 空轮说明先于类别；其余只消费核心类别，不从正文认控制标记。
+            if (batch.noText !== true) {
+                if (batch.replyKind === 'silent') await noteSteeredUnanswered(binding, batch, cut)
+                if (batch.replyKind === 'wait' && config.waitTimeoutMs > 0) await recordWait(binding, batch, rows)
+                if (!replySendable(batch)) continue
             }
-            await deliverBatch(state, binding, batch)
+            await deliverBatch(state, binding, { ...batch, text: replyTextOf(batch) })
         }
         // 判断桌面输入要看全部绑定的准入记录：同一会话绑定的另一渠道（微信）的消息不算桌面。
-        await drainDeferred(state, binding, latestDesktopInput(cut.events, readIncomingRows()))
+        await drainDeferred(state, binding, latestDesktopInput(cut.events, readIncomingRows(), { resolve: host.core.provenance.resolve }))
         await checkWaits(binding)
         await syncNotices(binding.sessionId)
         await wakeForFailures(binding)
+    }
+
+    /**
+     * 准入时用 steer 的来信可能留到下一轮；以实际领取这条请求的回复批次为准。
+     * 那一轮核心定为 silent、也没有中途发给他（中途发送记着它的请求号）时：
+     * 交给 `recordSteered` 记一笔账（会话、哪一轮、原话开头），按周数，不报异常——他在会话忙时说一句“好的”，
+     * 会话写不发是正常的。每条只看一次，看过写 `steerNoted`。
+     */
+    async function noteSteeredUnanswered(binding, batch, cut) {
+        for (const requestId of batch.inputRequestIds) {
+            // 合并准入的一组共用一个请求号，只有首条记着 steered。
+            const found = readEntries(tables.incoming)
+                .filter(([, value]) => value?.requestId === requestId && value?.steered === true)
+                .map(([key, value]) => [key, incomingSchema.safeParse(value)])
+                .find(([, parsed]) => parsed.success && parsed.data.bindingId === binding.bindingId && parsed.data.requestId === requestId && parsed.data.steered === true)
+            if (found === undefined) continue
+            const [key] = found
+            await serialize(key, async () => {
+                // 锁里重读：不用旧快照盖掉别处的写入，并发的两次也只记一次。
+                const row = readIncoming(key)
+                if (row === null || row.steered !== true || row.steerNoted === true) return
+                // 中途回过他：这一轮里、他这条到了以后，这个绑定有过中途发送（一次中途发送只记最近一条的请求号，按时刻判）。
+                const answered = [...readEntries(tables.outgoing)].some(([, value]) => {
+                    if (value?.push !== true || value?.bindingId !== binding.bindingId) return false
+                    const parsed = outgoingSchema.safeParse(value)
+                    return parsed.success && parsed.data.push === true && parsed.data.bindingId === binding.bindingId
+                        && (parsed.data.inputRequestIds.includes(requestId) || parsed.data.endSeq >= row.createdAt)
+                })
+                if (!answered && config.recordSteered !== null) {
+                    const message = cut.events.find(event => event?.type === 'user/message' && event.data?.source?.rpcId === requestId)?.data
+                    const text = message === undefined ? '' : host.core.provenance.original(message).filter(block => block?.type === 'text').map(block => block.text).join('\n').trim()
+                    try {
+                        await config.recordSteered({ at: config.now(), sessionId: binding.sessionId, turn: batch.turn, excerpt: Array.from(text).slice(0, 40).join('') })
+                    } catch {
+                        // 记账失败不影响别的；这条照样标成看过，不反复记。
+                    }
+                }
+                await putIncoming(key, { ...row, steerNoted: true })
+            })
+        }
     }
 
     /**
@@ -4550,7 +5760,7 @@ export async function createChannelRuntime(ctx, options) {
     async function drainDeferred(state, binding, desktop = null) {
         if (config.platforms[binding.platform]?.replyLimit === undefined) return
         const waiting = []
-        for (const [deliveryId, raw] of readEntries(tables.outgoing)) {
+        for (const [deliveryId, raw] of tables.outgoing.entries()) {
             const parsed = outgoingSchema.safeParse(raw)
             if (!parsed.success) continue
             const row = parsed.data
@@ -4578,17 +5788,31 @@ export async function createChannelRuntime(ctx, options) {
             .filter(item => (item.row.deferredAt ?? 0) <= latest.createdAt)
             .sort((left, right) => (left.row.deferredAt - right.row.deferredAt)
                 || (left.row.endSeq - right.row.endSeq) || (left.row.partIndex - right.row.partIndex))
-        for (const { deliveryId, row } of due) {
-            if (free <= 0 || closing) return
-            const prepared = { ...row, anchorKey }
-            await putOutgoing(deliveryId, prepared)
-            free -= 1
-            if (await sendPiece(state, binding, null, deliveryId, prepared) !== 'sent') return
-        }
+        // 一次留待片补发是一批：只有真正开始发的时候才占队，之前只是排在这里，不挡别的批。
+        await inPeerBatch(binding, `deferred:${binding.bindingId}:${latest.createdAt}`, '留待片补发', async (order) => {
+            for (const { deliveryId, row } of due) {
+                if (free <= 0 || closing) return
+                if (readOutgoing(deliveryId)?.state !== 'prepared') continue
+                const main = row.mainTurn === true && !isGroupBinding(binding)
+                    ? readMainTurn(mainTurnKey(row.sessionId, row.turn, row.endSeq)) : null
+                if (main?.state === 'skipped') {
+                    await putOutgoing(deliveryId, { ...row, state: 'failed', errorCode: 'HELD_STALE', reportedAt: config.now() })
+                    continue
+                }
+                const prepared = { ...row, anchorKey }
+                await putOutgoing(deliveryId, prepared)
+                const check = main?.heldUntil === undefined ? undefined : heldFirstSend(binding, main, main.text ?? row.text)
+                const outcome = await sendPiece(state, binding, null, deliveryId, prepared, order, check)
+                if (outcome === 'cancelled') continue
+                if (outcome !== 'sent') return
+                if (check !== undefined) releaseTriggers.delete(mainTurnKey(row.sessionId, row.turn, row.endSeq))
+                free -= 1
+            }
+        })
     }
 
     /**
-     * 助手只回复了等待标记：不发送，记下一条 wait 投递与到期时间。若这一轮本身就是到期提醒，
+     * 核心结果为 wait：不发送，记下一条 wait 投递与到期时间；open 不走这里。若这一轮本身就是到期提醒，
      * 不再等待（避免循环），记为 final。
      */
     async function recordWait(binding, batch, rows) {
@@ -4611,7 +5835,8 @@ export async function createChannelRuntime(ctx, options) {
             partIndex: 0,
             partCount: 1,
             kind: 'wait',
-            text: batch.text.trim(),
+            // Reply.wait 没有正文；存储仍要求非空 text，这句只作内部等待记录，不向平台发送。
+            text: '等待对方继续说话',
             state: 'sent',
             receipt: null,
             errorCode: null,
@@ -4712,7 +5937,9 @@ export async function createChannelRuntime(ctx, options) {
      * 锚定对方最近一条真实消息；QQ 给这一轮的最终回复留一次额度，放不下的片不发，并在结果里说明。
      * `prefer: 'weixin'` 时微信还在上下文里就先走微信，否则照常选路。
      * @param {{ sessionId: string, text?: string, files?: string[], voice?: string, prefer?: 'weixin' }} request
-     * @returns {Promise<{ status: 'sent', platform: string, sent: number, failed: number, unsent: number,
+     * `failed` 是确定没发出去的片（平台在发出之前就出错了），`unknown` 是交给平台后没确认到、可能到了也可能没到的片；两种都不自动重发。
+     * @returns {Promise<{ status: 'sent', platform: string, sent: number, failed: number, unknown: number, held: number, unsent: number,
+     *   pieces: { kind: string, platform: string, outcome: string, label?: string }[],
      *   repliesLeft: number|null } | { status: 'unavailable', reason: string }>}
      */
     /**
@@ -4738,8 +5965,8 @@ export async function createChannelRuntime(ctx, options) {
             what: '这次发送',
             detourIdOf: index => deliveryIdOf({ bindingId: binding.bindingId, sessionId, turn: 0, endSeq: stamp }, DETOUR_PART_BASE + index),
         })
-        const parts = routed.parts.map(({ routeNote, ...part }) => part)
-        const routeNotes = [...routed.parts.map(part => part.routeNote), ...routed.detours.map(detour => detour.note)].filter(note => note !== undefined)
+        const parts = routed.parts.flat()
+        const routeNotes = []
         // 有次数限制的平台给这一轮的最终回复留一次。
         const left = repliesLeftOn(binding.platform, anchorKey)
         if (left !== null && left < 2) return { status: 'unavailable', reason: 'NO_REPLIES_LEFT', repliesLeft: left }
@@ -4754,54 +5981,143 @@ export async function createChannelRuntime(ctx, options) {
             inputRequestIds: [latest.requestId],
             anchorKey,
         }
-        let sent = 0
-        let held = 0
-        let failed = 0
-        for (let index = 0; index < allowed; index += 1) {
-            if (closing) break
-            const deliveryId = deliveryIdOf(base, index)
-            const prepared = {
-                ...base,
-                partIndex: index,
-                partCount: allowed,
-                ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
-                text: parts[index].text,
-                state: 'prepared',
-                receipt: null,
-                errorCode: null,
-                push: true,
-                ...by === undefined ? {} : { by },
+        // 一次中途发送是一批：排在同一个对象上别的批的后面。工具调用不能一直等：最多等 pushWaitMs，
+        // 没轮到就先回 queued，发送留在后台接着排（渠道关闭时 close 会等到它）。
+        const order = createPeerBatch(binding, `push:${binding.bindingId}:${stamp}`, '中途发送')
+        const sendAll = async () => {
+            const piece = (kind, row, fallback, outcome = row?.state) => {
+                const platform = (row === null ? undefined : readBindingById(row.bindingId)?.platform) ?? fallback
+                return {
+                    kind: kind ?? 'text',
+                    platform,
+                    outcome: outcome === 'sent' || outcome === 'failed' || outcome === 'held'
+                        ? outcome : row === null ? 'unsent' : 'unknown',
+                    ...outcome === 'sent' && platform !== binding.platform ? { label: labelOf(platform) } : {},
+                }
             }
-            await putOutgoing(deliveryId, prepared)
-            const outcome = await sendPiece(state, binding, null, deliveryId, prepared)
-            if (outcome === 'held') {
-                held += 1
-                continue
+            const pieces = parts.map(part => piece(part.kind, null, binding.platform))
+            for (let index = 0; index < allowed; index += 1) {
+                if (closing) break
+                const deliveryId = deliveryIdOf(base, index)
+                const prepared = {
+                    ...base,
+                    partIndex: index,
+                    partCount: allowed,
+                    ...parts[index].kind === undefined ? {} : { kind: parts[index].kind },
+                    text: parts[index].text,
+                    state: 'prepared',
+                    receipt: null,
+                    errorCode: null,
+                    push: true,
+                    ...by === undefined ? {} : { by },
+                }
+                await putOutgoing(deliveryId, prepared)
+                const outcome = await sendPiece(state, binding, null, deliveryId, prepared, order)
+                const row = readOutgoing(deliveryId)
+                const final = row?.reroutedTo === undefined ? row : readOutgoing(row.reroutedTo) ?? row
+                const item = piece(prepared.kind, final, binding.platform, outcome === 'held' ? 'held' : final?.state)
+                pieces[index] = item
+                if (item.outcome === 'sent' && row.reroutedTo !== undefined) {
+                    routeNotes.push(reroutedNoteOf(row, binding.platform, item.platform))
+                }
             }
-            if (outcome !== 'sent') {
-                failed += 1
-                continue
+            // 落在这个对象上的片发完了就放队：下面改道的片发到别的对象，不在这里占着（占着等别处，后面的批会误报卡住）。
+            releasePeerBatch(order)
+            reportPushed(binding, sessionId, stamp)
+            await sendDetours(sessionId, routed.detours.map(({ note, ...detour }) => detour), { endSeq: stamp, push: true, ...by === undefined ? {} : { by } })
+            let offset = 0
+            const bySource = routed.parts.map(group => {
+                const results = pieces.slice(offset, offset + group.length)
+                offset += group.length
+                const note = group[0]?.routeNote
+                if (note !== undefined) {
+                    // 文字文件拆片的说明挂在首片，发出了几片要按整组结果算。
+                    const sent = results.filter(piece => piece.outcome === 'sent').length
+                    if (sent > 0) routeNotes.push(sent === group.length ? note : note.replace(/发出$/, `，发出了 ${sent} 片`))
+                }
+                return results
+            })
+            for (const { index, deliveryId, part, carrier, note } of routed.detours) {
+                const item = piece(part.kind, readOutgoing(deliveryId), carrier?.binding.platform)
+                bySource[index] = [item]
+                if (item.outcome === 'sent' && note !== undefined) routeNotes.push(note)
             }
-            sent += 1
-            // 平台确定没发出、改道发出的片：结果里写明，助手当场就知道不用重发。
-            const row = readOutgoing(deliveryId)
-            const via = row?.reroutedTo === undefined ? undefined : readBindingById(readOutgoing(row.reroutedTo)?.bindingId)?.platform
-            if (via !== undefined) routeNotes.push(reroutedNoteOf(row, binding.platform, via))
+            const orderedPieces = bySource.flat()
+            const counts = { sent: 0, failed: 0, unknown: 0, held: 0, unsent: 0 }
+            for (const { outcome } of orderedPieces) counts[outcome] += 1
+            // 这一轮里已经中途发过话：排着的用户消息不用再说一句“收到了”。
+            if (counts.sent > 0) lastPushedAt.set(sessionId, stamp)
+            return {
+                status: 'sent',
+                platform: binding.platform,
+                ...counts,
+                pieces: orderedPieces,
+                repliesLeft: repliesLeftOn(binding.platform, anchorKey, { own: true }),
+                ...routeNotes.length > 0 ? { routed: routeNotes } : {},
+            }
         }
-        reportPushed(binding, sessionId, stamp)
-        await sendDetours(sessionId, routed.detours.map(({ note, ...detour }) => detour), { endSeq: stamp, push: true, ...by === undefined ? {} : { by } })
-        for (const { deliveryId } of routed.detours) {
-            if (readOutgoing(deliveryId)?.state === 'sent') sent += 1
-            else failed += 1
+        const sending = sendAll().finally(() => releasePeerBatch(order))
+        // 后台发送的失败由没送到的路径告诉会话，不变成没人收的 rejection。
+        sending.catch(() => {})
+        // 轮到了就照现在的逻辑发完、返回原来的结果。只有真排进了这个对象的队、又过了 pushWaitMs 还没轮到，才先回 queued，
+        // 发送在后台接着排；一片也不落在这个对象上（全改道）的、到点时已经不在排队的，照常等它发完（发出了的不能说成没发出）。
+        let waitTimer = null
+        let returnTimer = null
+        const waited = new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, config.pushWaitMs)
+            waitTimer.unref?.()
+        })
+        const due = new Promise((resolve) => {
+            returnTimer = setTimeout(() => resolve('due'), config.pushReturnMs)
+            returnTimer.unref?.()
+        })
+        // 发完了没确认、提前交回的：发完以后照排队那样告诉会话（`said` 是当时交回的说法）。
+        const followUp = said => track((async () => {
+            let result = null
+            try {
+                result = await sending
+            } catch {
+                // 发送本身出错：没发出去的片照未送达路径告诉会话。
+            }
+            await tellQueuedPushOutcome(sessionId, stamp, text, result, said)
+        })())
+        const settled = await Promise.race([
+            order.turn.then(() => 'turn'),
+            sending.then(result => ({ result }), error => ({ error })),
+            Promise.all([waited, order.enqueued]).then(() => 'timeout'),
+        ])
+        clearTimeout(waitTimer)
+        if (settled === 'timeout' && peerOrders.get(order.peerKey)?.queue.includes(order) === true) {
+            clearTimeout(returnTimer)
+            const waiting = peerBatchesAhead(order)
+            followUp('还没发出')
+            return { status: 'queued', platform: binding.platform, waiting }
         }
-        return {
-            status: 'sent',
-            platform: binding.platform,
-            sent,
-            failed,
-            unsent: parts.length - allowed + held,
-            repliesLeft: repliesLeftOn(binding.platform, anchorKey, { own: true }),
-            ...routeNotes.length > 0 ? { routed: routeNotes } : {},
+        // 轮到了：等它发完，但从调用起最多等 pushReturnMs，到点还没发完就先交回 sending。
+        const finished = isRecord(settled) ? settled : await Promise.race([sending.then(result => ({ result }), error => ({ error })), due])
+        clearTimeout(returnTimer)
+        if (finished === 'due') {
+            followUp('还在发')
+            return { status: 'sending', platform: binding.platform, pushId: `push:${sessionId}:${binding.bindingId}:${stamp}` }
+        }
+        if (finished.error !== undefined) throw finished.error
+        return finished.result
+    }
+
+    /**
+     * 提前交回给模型（“还没发出”或“还在发”）的那次中途发送终于发完了：发出了的附一句给下一轮（工具当时答应过“发出结果稍后告诉你”），
+     * 确定没送到的、结果不明的、改了发法的照现有的未送达路径告诉会话。
+     */
+    async function tellQueuedPushOutcome(sessionId, stamp, text, result, said) {
+        try {
+            if (result?.sent > 0) await host.core.attach(sessionId, `queued-push-${stamp}`, queuedPushDoneText(text, result, labelOf(result.platform), said))
+        } catch {
+            // 附不上不影响发送结果。
+        }
+        try {
+            await syncNotices(sessionId)
+        } catch {
+            // 附不上不影响发送结果；下一次对账还会附。
         }
     }
 
@@ -4825,25 +6141,72 @@ export async function createChannelRuntime(ctx, options) {
     }
 
     /**
+     * 失败轮实际领走的本人渠道原件：用一致 cut、核心 replyOf 表和现有批提取器核对输入归属
+     * （含 steer、原生引用、正文指纹、当前 surface），再用批的 inputRequestIds 对回收件行。
+     * 只选平台真实原件，转交、等待提醒和未进入这一轮的新消息都不借来当锚点。
+     * 已知限制：准备阶段领走输入、还没写进会话正文就失败的轮，无法核对归属，不发说明。
+     */
+    async function failedTurnAnchor(bindings, turn) {
+        const cut = await readSettledCut(bindings[0])
+        if (cut === null) return null
+        const rows = readIncomingRows()
+        const batches = extractReplyBatches(cut.events, cut.surfaceEvents, rows, {
+            original: host.core.provenance.original,
+            replyOf: cut.replyOf,
+            endKinds: ['error'],
+        })
+        const candidates = []
+        for (const batch of batches) {
+            if (batch.turn !== turn) continue
+            const binding = bindings.find(item => item.bindingId === batch.bindingId)
+            if (binding === undefined) continue
+            const latest = batch.inputRequestIds.map(id => rows.find(row => row.requestId === id && row.bindingId === binding.bindingId && platformOriginal(row)))
+                .filter(row => row !== undefined).at(-1)
+            if (latest !== undefined) candidates.push({ binding, latest, anchorKey: latest.replyAnchorKey ?? latest.anchorKey })
+        }
+        return candidates.sort((left, right) => right.latest.createdAt - left.latest.createdAt)[0] ?? null
+    }
+
+    /** 用户本人的渠道输入撞上一轮失败：不经模型立即说明，不算回答，也不在休息时段积攒。 */
+    async function noticeFailedTurn({ sessionId, turn, code } = {}) {
+        if (closing || !isNonEmptyString(sessionId) || !Number.isSafeInteger(turn) || turn < 0) return { status: 'skipped' }
+        const bindings = sessionScope(sessionId)
+        if (bindings.length === 0 || await host.core.executors.gatedFailure(sessionId, code)) return { status: 'skipped' }
+        const picked = await failedTurnAnchor(bindings, turn)
+        if (picked === null) return { status: 'skipped' }
+        const key = `turn-failed-${picked.anchorKey}`
+        return serialize(`failed-turn-notice:${key}`, async () => {
+            if (closing || answeredAnchor(picked.anchorKey) || systemNoticeExists(key)) return { status: 'skipped' }
+            if ((repliesLeftOn(picked.binding.platform, picked.anchorKey) ?? 2) < 2) return { status: 'unavailable', reason: 'NO_REPLIES_LEFT' }
+            const status = await sendSystem(picked.binding, FAILED_TURN_NOTICE, { key, system: 'stall', anchor: picked.anchorKey })
+            return { status, platform: picked.binding.platform }
+        })
+    }
+
+    /**
      * 不经模型告诉用户一句固定的话：经这个会话的渠道范围选路（对方最近在哪说话先用哪，现在发不了的换同一范围里能发的），
      * 借对方最近一条消息发出，给之后的回复留一次。同一 `key` 已经发过（不是失败）时不再发。
      * @returns `{ status: 'sent'|'failed', platform }` 或 `{ status: 'skipped'|'unavailable', reason }`
      */
-    async function noticeUser({ sessionId, key, text } = {}) {
+    async function noticeUser({ sessionId, key, text, privateOnly = false, firstSend } = {}) {
         if (!isNonEmptyString(sessionId) || !isNonEmptyString(key) || !isNonEmptyString(text)) {
             throw new ChannelRuntimeError('INVALID_NOTICE', 'noticeUser 需要 sessionId、key 与 text')
         }
         if (closing) return { status: 'skipped', reason: 'CLOSED' }
         return serialize(`user-notice:${key}`, async () => {
             if (systemNoticeExists(key)) return { status: 'skipped', reason: 'DUPLICATE' }
-            const bindings = sessionScope(sessionId)
+            const bindings = privateOnly ? mainScope(sessionId) : sessionScope(sessionId)
             if (bindings.length === 0) return { status: 'unavailable', reason: 'NOT_BOUND' }
             // 同中枢的回复：按配置的先后（`replyOrder`）；没走第一位时按 `rerouteNote` 开头注明。
-            const picked = pickReplyAnchor(bindings, { need: 2, prefer: config.replyOrder })
-            if (picked === null) return { status: 'unavailable', reason: 'NO_REPLY_ANCHOR' }
+            const picked = pickReplyAnchor(bindings, { need: 2, prefer: config.replyOrder, readyOnly: privateOnly })
+            if (picked === null) {
+                const candidates = anchoredCandidates(bindings)
+                const exhausted = candidates.length > 0 && candidates.every(candidate => (repliesLeftOn(candidate.binding.platform, candidate.anchorKey) ?? 2) < 2)
+                return { status: 'unavailable', reason: exhausted ? 'NO_REPLIES_LEFT' : 'NO_REPLY_ANCHOR' }
+            }
             if ((repliesLeftOn(picked.binding.platform, picked.anchorKey) ?? 2) < 2) return { status: 'unavailable', reason: 'NO_REPLIES_LEFT' }
             const note = rerouteNote(picked.binding)
-            const status = await sendSystem(picked.binding, note === null ? text : `${note}\n${text}`, { key, system: 'quota', anchor: picked.anchorKey })
+            const status = await sendSystem(picked.binding, note === null ? text : `${note}\n${text}`, { key, system: 'quota', anchor: picked.anchorKey, firstSend })
             return { status, platform: picked.binding.platform }
         })
     }
@@ -4880,9 +6243,10 @@ export async function createChannelRuntime(ctx, options) {
     }
 
     /** 这次额度用完已经说到的范围。 */
-    function quotaScopesSaid(outageId) {
+    function quotaScopesSaid(outageId, exceptDeliveryId) {
         const said = new Set()
-        for (const [, raw] of readEntries(tables.outgoing)) {
+        for (const [id, raw] of readEntries(tables.outgoing)) {
+            if (id === exceptDeliveryId) continue
             const parsed = outgoingSchema.safeParse(raw)
             if (!parsed.success || parsed.data.system !== 'quota') continue
             if (parsed.data.state === 'failed' || parsed.data.state === 'prepared') continue
@@ -4893,53 +6257,80 @@ export async function createChannelRuntime(ctx, options) {
     }
 
     /**
-     * 额度用完与用量提前提醒，不经模型。由额度闸门变化、`USAGE_LIMIT` 失败的一轮结束与定时检查调用，可以重复调用：
+     * 额度用完与用量提前提醒，不经模型。由额度闸门变化、闸门管的一轮结束（额度用完、账号用不了）与定时检查调用，可以重复调用：
      * 每次额度用完、每个范围只说一次（中枢私聊为一个范围，每个群各一个；群的不在群里说，私聊告诉用户、列出群）；
      * 用量过了某一档时每个窗口每档一次。休息时段里：撞上额度用完的是用户自己刚说的话时照样说，其余等时段结束。
      * @param request.quota - 执行方额度闸门的现状。
      */
     async function sweepQuota({ quota } = {}) {
-        // 不给现状就现读（插件入口在一轮以错误结束、和定时器上这样调）；给了就照它判（测试按这份现状核对说法）。
-        if (quota === undefined) quota = await quotaView()
-        if (closing || !isRecord(quota)) return { sent: [] }
+        // 正式入口每次复核都重读核心；显式测试快照可用函数提供随时间变化的输入。
+        const readQuota = quota === undefined ? quotaView : typeof quota === 'function' ? quota : () => quota
+        const initial = await readQuota()
+        if (closing || !isRecord(initial)) return { sent: [] }
+        return serialize(`quota-scan:${initial.outageId ?? 'usage'}`, () => sweepQuotaSerial(initial, readQuota))
+    }
+
+    function quotaPlans(quota, exceptDeliveryId) {
+        const plans = []
+        if (closing || !isRecord(quota)) return plans
         const options = config.quotaNotices
         const now = config.now()
-        const quiet = host.core.quietHours.inQuiet(now)
-        const main = [...hubSessions()][0]
-        const sent = []
-        if (main === undefined) return { sent }
+        const awake = host.core.provenance.userAwake(now).awake === true
+        if (host.core.quietHours.inQuiet(now) && !awake) return plans
         if (quota.state === 'limited' && isNonEmptyString(quota.outageId)) {
-            const said = quotaScopesSaid(quota.outageId)
-            const fresh = new Map()
+            const said = quotaScopesSaid(quota.outageId, exceptDeliveryId)
+            const affected = new Map()
             for (const sessionId of Object.keys(quota.backlog ?? {})) {
                 for (const { binding, latest } of waitingInputs(sessionId)) {
                     const group = isGroupBinding(binding)
                     const scope = group ? binding.bindingId : 'main'
-                    if (said.has(scope)) continue
                     const name = group ? binding.groupName ?? binding.conversationId.slice(GROUP_PREFIX.length) : null
-                    const previous = fresh.get(scope)
-                    fresh.set(scope, { group, name, at: Math.max(previous?.at ?? 0, latest.createdAt) })
+                    affected.set(scope, { group, name })
                 }
             }
-            const userHit = [...fresh.values()].some(item => item.at >= (quota.since ?? now) - options.userHitMs)
-            if (fresh.size > 0 && (!quiet || userHit)) {
+            const desktopOnly = affected.size === 0
+            const fresh = new Map([...affected].filter(([scope]) => !said.has(scope)))
+            if (desktopOnly && awake && !said.has('main')) fresh.set('main', { group: false, name: null })
+            if (fresh.size > 0) {
                 const groups = [...fresh.values()].filter(item => item.group).map(item => item.name)
-                const text = quotaNoticeText(quota, { main: fresh.has('main'), groups }, now, host.core.timezone)
-                const result = await noticeUser({ sessionId: main, key: quotaKey(quota.outageId, fresh.keys()), text })
-                sent.push({ kind: 'quota', ...result })
+                const text = quotaNoticeText(quota, { main: fresh.has('main'), groups, desktopOnly }, now, host.core.timezone)
+                plans.push({ kind: 'quota', key: quotaKey(quota.outageId, fresh.keys()), text })
             }
         }
-        if (!quiet) {
+        // 账号用不了时，额度用完的说明照发，档位不报。
+        if (!(quota.state === 'limited' && quota.cause === 'account')) {
             for (const type of options.usageWarnWindows) {
                 const window = quota.windows?.[type]
                 if (window === undefined || typeof window.resetsAt !== 'number' || window.resetsAt <= now) continue
                 // 这个窗口已经用完、正在停用：额度用完的说明已经说了，不再报用量。
                 if (quota.state === 'limited' && quota.window === type) continue
-                const level = warningLevel(type, window, options.usageWarnLevels, systemNoticeExists)
+                const level = warningLevel(type, window, options.usageWarnLevels, key => systemNoticeExists(key, exceptDeliveryId))
                 if (level === undefined) continue
-                const result = await noticeUser({ sessionId: main, key: usageKey(type, window.resetsAt, level), text: usageWarningText(type, window, level, now, host.core.timezone) })
-                sent.push({ kind: 'usage', window: type, level, ...result })
+                plans.push({ kind: 'usage', window: type, level, resetsAt: window.resetsAt,
+                    key: usageKey(type, window.resetsAt, level), text: usageWarningText(type, window, level, now, host.core.timezone) })
             }
+        }
+        return plans
+    }
+
+    async function sweepQuotaSerial(initial, readQuota) {
+        const main = hubSessionId()
+        const sent = []
+        if (main === null) return { sent }
+        for (const { key, text, resetsAt, ...notice } of quotaPlans(initial)) {
+            const result = await noticeUser({ sessionId: main, privateOnly: true, key, text, firstSend: async ({ binding, deliveryId, prepared }) => {
+                let quota
+                try { quota = await readQuota() } catch { return 'NOTICE_CHANGED' }
+                if (hubSessionId() !== main || !quotaPlans(quota, deliveryId).some(plan => plan.key === key && plan.text === text && plan.resetsAt === resetsAt)) {
+                    return 'NOTICE_CHANGED'
+                }
+                const { anchorKey, facts } = deliveryFacts(binding)
+                // 发送意图已落盘，当前这片已经占了一次。按适配器合同核剩余的一次。
+                return !pausedNow(binding) && anchorKey === prepared.anchorKey
+                    && config.platforms[binding.platform]?.canDeliverNow?.({ ...facts, repliesNeeded: 1 }) === true
+                    ? null : 'NOTICE_UNAVAILABLE'
+            } })
+            sent.push({ ...notice, ...result })
         }
         return { sent }
     }
@@ -4947,20 +6338,19 @@ export async function createChannelRuntime(ctx, options) {
     /**
      * 额度现状：状态和补充的字段问框架核心（`core.quota.detail(中枢)`，按中枢的执行方作答，渠道不认具体执行方）；
      * 哪些会话撞了额度、还有没答复的输入，从日志现推：接着渠道的会话最后一轮以错误结束，而这个错误码是那个会话的执行方
-     * 额度闸门管的（`core.executors.gatedFailure`）。
-     * @returns `{ state, since, resetsAt, window, outageId, windows, backlog: { <会话>: { at } } }`；没有中枢时为 null。
+     * 额度闸门管的（`core.executors.gatedFailure`）。核心给的补充字段原样带上（含这次停用的 `cause`、`reason`）。
+     * @returns `{ state, since, resetsAt, window, outageId, windows, cause, reason, backlog: { <会话>: { at } } }`；没有中枢时为 null。
      */
     async function quotaView() {
         const hub = hubSessionId()
         if (hub === null) return null
-        const detail = await host.core.quota.detail(hub)
         const backlog = {}
         for (const { sessionId } of exitSessions()) {
             const end = await lastTurnEnd(sessionId)
             if (end === null || !end.failed || !isNonEmptyString(end.code)) continue
             if (await host.core.executors.gatedFailure(sessionId, end.code)) backlog[sessionId] = { at: end.at }
         }
-        return { ...detail, backlog }
+        return { ...await host.core.quota.detail(hub), backlog }
     }
 
     /** 会话最后结束的一轮：`{ failed, code, at }`；读不出或还没有时为 `null`。 */
@@ -5491,8 +6881,66 @@ export async function createChannelRuntime(ctx, options) {
      *   （subject 是绑定），没送到的片变了再报；告诉会话以后报 `resolved`。
      * 由插件入口按定时器调。
      */
+    async function checkMissingReplies() {
+        const rows = readIncomingRows()
+        const checked = new Set()
+        for (const [, raw] of readEntries(tables.bindings)) {
+            const parsed = parseBinding(raw)
+            if (!parsed.success || !bindingActive(parsed.data)) continue
+            const binding = parsed.data
+            if (checked.has(binding.sessionId)) continue
+            checked.add(binding.sessionId)
+            const cut = await readSettledCut(binding)
+            if (cut === null || closing) continue
+            const sessionRows = rows.filter(row => readBindingById(row.bindingId)?.sessionId === binding.sessionId)
+            for (const item of replyObligations(cut.events, sessionRows)) {
+                if (config.now() - item.endTime < config.undeliveredGraceMs) continue
+                const owner = readBindingById(item.bindingId)
+                if (!owner || !bindingActive(owner) || owner.sessionId !== cut.sessionId) continue
+                const key = `reply-missing-${sha256(JSON.stringify([cut.sessionId, item.turn, item.endSeq, item.bindingId]))}`
+                await serialize(key, async () => {
+                    if (closing || readMainTurn(key) !== null) return
+                    // 中途发送与系统说明不是最终回复。所有普通投递状态均算已建单，失败片由未送达自查负责。
+                    const hasReplyDelivery = () => {
+                        const redirected = readMainTurn(mainTurnKey(cut.sessionId, item.turn, item.endSeq))
+                        const bindings = new Set([item.bindingId])
+                        // 来源核对被挡后，沿用这一轮持久的改发决定，不借同会话其它轮的投递。
+                        if (redirected?.kind === 'turn' && redirected.state === 'sending' && redirected.detached === true) bindings.add(redirected.bindingId)
+                        for (const bindingId of bindings) {
+                            if (readDeliveries(bindingId, item.turn, item.endSeq).some(({ record }) =>
+                                record.sessionId === cut.sessionId && record.push !== true && record.system === undefined && record.waitState === undefined)) return true
+                            // 全改道没有原绑定普通片；改道行的轮号为 0，用既有确定性投递编号认回原批。
+                            const origin = { bindingId, sessionId: cut.sessionId, turn: item.turn, endSeq: item.endSeq }
+                            for (const [deliveryId, raw] of tables.outgoing.entries()) {
+                                if (raw?.detour !== true || raw?.sessionId !== cut.sessionId) continue
+                                const parsed = outgoingSchema.safeParse(raw)
+                                if (!parsed.success) continue
+                                const record = parsed.data
+                                if (record.sessionId === cut.sessionId && record.detour === true
+                                    && record.state === 'sent'
+                                    && record.push !== true && record.system === undefined && record.waitState === undefined
+                                    && deliveryId === deliveryIdOf(origin, record.partIndex)) return true
+                            }
+                        }
+                        return false
+                    }
+                    if (hasReplyDelivery()) return
+                    const decision = await host.core.replyDecisionOf(cut.sessionId, item.turn, cut.events)
+                    if (closing || decision?.kind === 'silent' || decision?.kind === 'wait' || hasReplyDelivery()) return
+                    await putMainTurn(key, { kind: 'reply-missing', sessionId: cut.sessionId, turn: item.turn, endSeq: item.endSeq, bindingId: item.bindingId, at: config.now() })
+                    reportSafely(CHANNEL_REPORTS.replyMissing, {
+                        sessionId: cut.sessionId,
+                        text: `会话 ${cut.sessionId} 第 ${item.turn} 轮有渠道输入和回答文字，但没有普通投递，也没有明确的等待或不发决定（结束序号 ${item.endSeq}，绑定 ${item.bindingId}）。请核对投递记录；不会自动重发。`,
+                        data: { subject: key, turn: item.turn, endSeq: item.endSeq, bindingId: item.bindingId },
+                    })
+                })
+            }
+        }
+    }
+
     async function checkHealth() {
         if (closing || config.report === null) return
+        await checkMissingReplies()
         for (const platform of platformIds()) {
             if (config.platforms[platform] === undefined) continue
             const view = channelView(platform)
@@ -5512,7 +6960,7 @@ export async function createChannelRuntime(ctx, options) {
                 try {
                     action = RECONNECT_WORDS[(await reconnect(platform)).status] ?? '已重连一次'
                 } catch (error) {
-                    action = `重连没成（${error?.code ?? error?.message ?? error}）`
+                    action = `重连没成（${error?.code ?? describeError(error)}）`
                 }
                 reportSafely(CHANNEL_REPORTS.down, {
                     text: `消息渠道 ${label} 不是已连接（${view.phase}${view.errorCode ? `，${view.errorCode}` : ''}），连续 ${health.streak} 次；${action}`,
@@ -5693,32 +7141,33 @@ export async function createChannelRuntime(ctx, options) {
 
     /** 进程重启后 sending 一律转 unknown：已调用但无回执的发送永不自动重发。 */
     async function recoverSendingDeliveries() {
-        for (const [deliveryId, raw] of readEntries(tables.outgoing)) {
+        for (const [deliveryId, raw] of tables.outgoing.entries()) {
             if (!isRecord(raw) || raw.state !== 'sending') continue
-            const parsed = outgoingSchema.safeParse(raw)
-            if (!parsed.success) continue
-            try {
-                await tables.outgoing.put(deliveryId, {
-                    ...parsed.data,
-                    state: 'unknown',
-                    receipt: null,
-                    errorCode: 'PROCESS_INTERRUPTED',
-                })
-            } catch {
-                return
-            }
+            await putOutgoing(deliveryId, {
+                ...outgoingSchema.parse(raw),
+                state: 'unknown',
+                receipt: null,
+                errorCode: 'PROCESS_INTERRUPTED',
+            })
         }
     }
 
     async function runClose() {
         closing = true
+        stopWatchingSpoke()
+        stopRecoveringSpoke()
         clearTimeout(mergeTimer)
         clearTimeout(waitTimer)
-        clearTimeout(busyTimer?.timer)
+        clearTimeout(busyTimer)
+        for (const entry of cutRetries.values()) clearTimeout(entry.timer)
+        cutRetries.clear()
+
         clearTimeout(quietTimer?.timer)
         for (const state of platformStates.values()) clearTimeout(state.alarmTimer)
         reconcileRequested = false
         lifecycle.abort(new ChannelRuntimeError('RUNTIME_CLOSED', '渠道运行态已关闭'))
+        // 排着的批都放掉：等着的批看到关闭就回去记 RUNTIME_CLOSED，关闭不会挂在别人占着的队上。
+        abortPeerOrders()
         // 1) 先发平台 listen / 退避的 abort，并启动所有自有 helper 的 close（停止新准入）。
         const listeners = []
         for (const state of platformStates.values()) {
@@ -5754,7 +7203,32 @@ export async function createChannelRuntime(ctx, options) {
         return closePromise
     }
 
+    const stopRecoveringSpoke = host.core.provenance.recoverSource('渠道原件', () => {
+        // 不用 safeParse 后静默跳过：必要来源损坏必须沿 not_ready 交回。
+        return [...tables.incoming.entries()].map(([, raw]) => incomingSchema.parse(raw)).filter(platformOriginal)
+            .map(row => ({ at: row.userSpokeAt ?? row.createdAt, entry: row.platform,
+                original: { sessionId: readBindingById(row.bindingId)?.sessionId, incomingKey: incomingKeyOf(row.bindingId, row.platformMessageId) } }))
+    })
+    const stopWatchingSpoke = host.core.provenance.onUserSpoke(({ original }) => {
+        if (closing) return
+        for (const sessionId of hubSessions()) {
+            let releasing = false
+            for (const [key] of readEntries(tables.mainTurns)) {
+                const row = readMainTurn(key)
+                if (row?.kind !== 'turn' || row.sessionId !== sessionId || row.state !== 'held') continue
+                if (!releaseTriggers.has(key)) releaseTriggers.set(key, original)
+                releasing = true
+            }
+            if (releasing) startHeldRelease(sessionId)
+        }
+        track(sweepQuota()).catch(() => {})
+    })
     await recoverSendingDeliveries()
+    // 排空结束（没重启、取消了）马上对账一次，把留着的原件准入；已关闭就不做。
+    host.core.drain.onEnded(() => {
+        if (closing) return
+        requestWakeSafely()
+    })
     // 只有存在已启用 binding 时这次 wake 才会读取中枢并开始 listen。
     requestWakeSafely()
 
@@ -5771,6 +7245,7 @@ export async function createChannelRuntime(ctx, options) {
         close,
         push,
         noticeStall,
+        noticeFailedTurn,
         noticeUser,
         sweepQuota,
         markSessionBusy,
@@ -5840,6 +7315,25 @@ export async function createChannelRuntime(ctx, options) {
         undelivered,
         exitSessions,
         sentBetween,
+        /**
+         * 回复语言核对：用户本人在这个会话里最近一条看得出语言的消息是什么文字（`userLanguageOf`）。
+         * 从会话记录往回找他经渠道发来的原件（渠道代为放进来的不算）和桌面上打的字；收件表准入后不留正文，所以读会话记录。
+         * 读不了会话或找不到时为 null。
+         */
+        async latestUserLanguage(sessionId) {
+            const events = await sessionEvents(sessionId)
+            if (events === null) return null
+            const channel = channelInputs(readIncomingRows())
+            for (let index = events.length - 1; index >= 0; index -= 1) {
+                const event = events[index]
+                if (!isRecord(event) || event.type !== 'user/message' || !isRecord(event.data)) continue
+                if (inputOrigin(event.data.source, channel, { resolve: host.core.provenance.resolve })?.own !== true) continue
+                const text = host.core.provenance.original(event.data).filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+                const language = userLanguageOf(text)
+                if (language !== null) return language
+            }
+            return null
+        },
         /** 当前启用绑定指向的会话；只有它们的助手需要知道渠道的等待约定。 */
         boundSessionIds() {
             const ids = new Set()

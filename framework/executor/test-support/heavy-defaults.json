@@ -1,0 +1,14 @@
+{
+    "test:galatea/framework": 1536,
+    "test:galatea/delegate": 1024,
+    "test:galatea/agent-sdk": 1536,
+    "test:galatea/message-channels": 1536,
+    "test:galatea/project-tasks": 1536,
+    "test:galatea/cli": 1536,
+    "test:galatea/team": 1536,
+    "test:*": 1024,
+    "test:test-support": 1536,
+    "test:live": 2048,
+    "typecheck": 3072,
+    "install": 1536
+}

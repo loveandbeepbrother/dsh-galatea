@@ -1,9 +1,9 @@
 /**
  * 记忆模块：具体记忆和便签。提供服务 `memory`、`notes`，上下文段 `memory-index`，七个工具。
  *
- * - 便签：一个会话一本，都在同一个目录（配置）下，读和写用 `notes.js` 的同一套解析；不进上下文。中枢、后台思考、外部调用方共用
- *   `hub` 这一本（外部调用方只读时不能写）；项目里的会话一个项目一本，别的会话一个会话一本。写只写自己那本。中枢、后台思考、
- *   外部调用方可以读别的本子（中枢那本只记指向，细节在项目那本）；别的会话只读自己的。
+ * - 便签：一个会话一本，都在同一个目录（配置）下，读和写用 `notes.js` 的同一套解析。中枢、后台思考、外部调用方共用
+ *   `hub` 这一本（外部调用方只读时不能写）；项目里的会话一个项目一本，别的会话一个会话一本。中枢能写已有本子和已登记项目的本子，
+ *   其余调用方只写自己那本。中枢、后台思考、外部调用方可以读别的本子；别的会话只读自己的。项目会话开头带本项目的本子。
  *
  * - 一条一个文件，在核心内容库的 `memories/` 下（目录是配置），格式和旧的 mind-writes 相同；编号 `mem-<ULID>`。
  *   写入、删除经 `core.content.write`（留痕、用户手改的提交由内容库做）。
@@ -22,15 +22,17 @@
  * @module @loveandbeepbrother/dsh-galatea/memory
  */
 
+import { describeError } from '../executor/errors.js'
 import { createHash } from 'node:crypto'
 import { readdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { callerLabel } from '../core/content.js'
 import { agoText, clockText } from '../core/time.js'
+import { applyEdits, describeEditError } from '../core/text-edits.js'
 import { cosine, decodeVector, encodeVector } from '../embedder/index.js'
 import { NotesError, editNotes, excerpt, literalRanges, parseNotes, snippetAround, textWindow } from './notes.js'
 import { MEMORY_ID, NOTE_ID, describeIndexChange, formatMemory, indexFit, indexText, parseMemory, ulid, ulidTime } from './store.js'
@@ -39,17 +41,17 @@ export const name = 'mind-framework-memory'
 export const inject = ['core', 'storageDomain']
 export const SERVICE = 'memory'
 export const INDEX_SEGMENT = 'memory-index'
+const PROJECT_NOTES_SEGMENT = 'project-notes'
 const WRITES = Object.freeze([INDEX_SEGMENT])
 
 /** 中枢那一本。 */
 export const HUB_BOOK = 'hub'
-/** 便签以前的位置。 */
-const LEGACY_NOTES_FILE = 'notes.md'
 
 export const Config = Schema.object({
     memoriesDirectory: Schema.string().default('memories').description('具体记忆的目录（相对内容库）'),
     notesDirectory: Schema.string().default('notes').description('便签的目录（相对内容库），一个会话一本'),
     notesMaxChars: Schema.natural().default(8000).description('便签的篇幅上限（字），超了照样写、返回值里写明，并交给后台思考整理；0 不限'),
+    projectNotesChars: Schema.natural().default(6000).description('项目会话开头所带本项目便签正文的篇幅上限（Unicode 字符），超出时截断并提示检索'),
     indexChars: Schema.natural().default(4000).description('记忆目录的篇幅上限（字）'),
     keywordWeight: Schema.number().default(0.3).description('检索时关键词命中率的权重'),
     minSimilarity: Schema.number().default(0.3).description('没有关键词命中时，语义相似度至少这么高才列出'),
@@ -78,12 +80,16 @@ export class MemoryError extends Error {
  * @param project - 调用方会话所在的项目（`projectOf` 的结果）。
  * @returns `{ readAll, readable(scope), writable(scope) }`。
  */
-export function memoryAccess(who, project) {
+export function memoryAccess(who, project, team = null) {
     const own = project === null || project === undefined ? null : `workspace:${project.id}`
     const ownOnly = { readAll: false, readable: scope => scope === 'global' || scope === own, writable: scope => own !== null && scope === own }
     if (who?.kind === 'external') return { readAll: true, readable: () => true, writable: scope => !who.readOnly && scope === 'global' }
     if (who?.kind === 'program') return { readAll: false, readable: scope => scope === 'global', writable: () => false }
     if (who?.kind !== 'session') return { readAll: false, readable: () => false, writable: () => false }
+    if (who.role === 'team') {
+        const ownTeam = team?.team ? `team:${team.team}` : null
+        return { readAll: false, readable: scope => ownTeam !== null && scope === ownTeam, writable: scope => ownTeam !== null && scope === ownTeam }
+    }
     switch (who.role) {
         case 'hub': return { readAll: true, readable: () => true, writable: scope => scope === 'global' || /^workspace:\S+$/.test(scope) }
         case 'background':
@@ -161,13 +167,13 @@ export async function apply(ctx, config) {
         const memories = await load()
         for (const [id] of vectors().entries()) if (!memories.has(id)) await vectors().delete(id)
     } catch (error) {
-        core.report('memory/load-failed', { text: `记忆载入失败（${error?.message ?? error}）` })
+        core.report('memory/load-failed', { text: `记忆载入失败（${describeError(error)}）` })
     }
 
     /* ------------------------------------------------------------------ 权限 */
 
     const projectOfCaller = who => (who?.kind === 'session' ? core.sessions.projectOf(who.sessionId) : null)
-    const accessOf = who => memoryAccess(who, projectOfCaller(who))
+    const accessOf = who => memoryAccess(who, projectOfCaller(who), who?.kind === 'session' && who.role === 'team' ? core.sessions.teamOf(who.sessionId) : null)
 
     function titleOfProject(id) {
         const own = ctx.get('workspaceRegistry')?.list().find(item => String(item.id) === id)
@@ -177,13 +183,18 @@ export async function apply(ctx, config) {
     /** `global`、`project`（调用方自己的项目）、`workspace:<编号>` → 存进文件的范围。 */
     function resolveScope(scope, who) {
         const project = projectOfCaller(who)
+        if ((scope === undefined || scope === '' || scope === null || scope === 'project') && who?.kind === 'session' && who.role === 'team') {
+            const team = core.sessions.teamOf(who.sessionId)
+            if (team === null) throw new MemoryError('team 会话没有所属 team')
+            return `team:${team.team}`
+        }
         if (scope === undefined || scope === '' || scope === null) return project === null ? 'global' : `workspace:${project.id}`
         if (scope === 'global') return 'global'
         if (scope === 'project') {
             if (project === null) throw new MemoryError('这个会话不在项目里，没有"本项目"；写全局的用 scope "global"')
             return `workspace:${project.id}`
         }
-        if (/^workspace:\S+$/.test(scope)) return scope
+        if (/^workspace:\S+$/.test(scope) || /^team:[a-z0-9-]+$/.test(scope)) return scope
         throw new MemoryError('scope 只能是 global、project 或 workspace:<项目编号>')
     }
 
@@ -213,15 +224,42 @@ export async function apply(ctx, config) {
     /* ------------------------------------------------------------------ 服务 */
 
     async function write(args, who) {
-        const title = String(args.title ?? '').trim()
-        const summary = String(args.summary ?? '').trim()
-        const body = String(args.body ?? '').trim()
-        if (title === '' || summary === '' || body === '') throw new MemoryError('title、summary、body 都不能为空')
         await load()
         const existing = args.id === undefined || args.id === null || args.id === '' ? undefined : requireVisible(String(args.id), who)
-        if (existing !== undefined && String(args.baseHash ?? '') !== existing.hash) {
+        const hasEdits = args.edits !== undefined && args.edits !== null
+        const bodyProvided = String(args.body ?? '').trim() !== ''
+        let body
+        if (existing === undefined) {
+            if (hasEdits) throw new MemoryError('新建记忆要交 body，edits 只用于改已有的记忆')
+            if (String(args.title ?? '').trim() === '' || String(args.summary ?? '').trim() === '' || !bodyProvided) throw new MemoryError('title、summary、body 都不能为空')
+            body = String(args.body ?? '').trim()
+        } else if (hasEdits && bodyProvided) {
+            throw new MemoryError('body 和 edits 二选一：局部改动用 edits，整条重写才交 body')
+        } else if (hasEdits) {
+            let applied
+            try {
+                applied = applyEdits(existing.body, args.edits)
+            } catch (error) {
+                if (error instanceof TypeError) throw new MemoryError(describeError(error))
+                throw error
+            }
+            if (applied.error !== undefined) {
+                throw new MemoryError(`${describeEditError(applied.error)}，这一批一条都没改。基于下面的当前内容重新给 edits`, formatMemory(existing))
+            }
+            body = applied.text
+            if (body === '') throw new MemoryError(`改完的 body 不能是空的，基于下面的当前内容重新给 edits`, formatMemory(existing))
+        } else if (bodyProvided) {
+            body = String(args.body ?? '').trim()
+        } else {
+            throw new MemoryError('改已有的记忆要交 body 或 edits')
+        }
+        if (existing !== undefined && !hasEdits && String(args.baseHash ?? '') !== existing.hash) {
             throw new MemoryError(`记忆 ${existing.id} 在你读取以后已经变了，基于下面的当前内容重新改`, formatMemory(existing))
         }
+        // 改已有的记忆：标题、摘要没给或给了空的，保持原来的（以前空的会被拒，不能悄悄写成空标题）。
+        const keep = (given, current) => (String(given ?? '').trim() === '' ? current : String(given).trim())
+        const title = existing === undefined ? String(args.title ?? '').trim() : keep(args.title, existing.title)
+        const summary = existing === undefined ? String(args.summary ?? '').trim() : keep(args.summary, existing.summary)
         const access = accessOf(who)
         const scope = resolveScope(args.scope ?? existing?.scope, who)
         if (!access.writable(scope)) throw new MemoryError(`这个会话不能写范围 ${scope} 的记忆`)
@@ -244,7 +282,7 @@ export async function apply(ctx, config) {
             try {
                 await refreshVectors([memories.get(id)].filter(Boolean), embedder)
             } catch (error) {
-                note = `向量没算出来（${error?.message ?? error}），下次检索时再算`
+                note = `向量没算出来（${describeError(error)}），下次检索时再算`
             }
         }
         return { id, hash: written.hashes[pathOf(id)] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
@@ -289,9 +327,9 @@ export async function apply(ctx, config) {
                 const [asked] = await embedder.embed([String(query)])
                 similarity = new Map(candidates.map(memory => [memory.id, cosine(asked, decodeVector(vectors().get(memory.id).vector))]))
             } catch (error) {
-                note = `语义检索失败（${error?.message ?? error}），只按关键词检索`
+                note = `语义检索失败（${describeError(error)}），只按关键词检索`
                 searched.semantic = 'failed'
-                searched.reason = String(error?.message ?? error)
+                searched.reason = describeError(error)
             }
         }
         const hits = candidates.map((memory) => {
@@ -337,6 +375,10 @@ export async function apply(ctx, config) {
     /** 这个调用方看得到的范围；`null` 是全部。 */
     async function scopesFor(who) {
         const access = accessOf(who)
+        if (who?.kind === 'session' && who.role === 'team') {
+            const team = core.sessions.teamOf(who.sessionId)
+            return team === null ? [] : [`memory:team:${team.team}`]
+        }
         if (access.readAll) return null
         const scopes = new Set([...(await load()).values()].map(memory => memory.scope ?? 'global'))
         return [...scopes].filter(scope => access.readable(scope)).map(scope => `memory:${scope}`)
@@ -363,12 +405,18 @@ export async function apply(ctx, config) {
     /* ------------------------------------------------------------------ 便签 */
 
     const pathOfBook = book => `${config.notesDirectory}/${book}.md`
+    const projectBook = projectId => encodeURIComponent(`project-${projectId}`)
     const readsEveryBook = who => who?.kind !== 'session' || who.role === 'hub' || who.role === 'background' || who.role === 'tidy'
     /** 调用方自己的那本。不是某个会话调的（外部调用方、程序）算中枢那本。 */
     function ownBook(who) {
         if (readsEveryBook(who)) return HUB_BOOK
+        if (who.role === 'team') {
+            const team = core.sessions.teamOf(who.sessionId)
+            if (team === null) throw new NotesError('INVALID_ARGUMENT', '这个 team 会话没有登记所属的 team，用不了便签')
+            return encodeURIComponent(`team-${team.team}-${team.member}`)
+        }
         const project = core.sessions.projectOf(who.sessionId)
-        return encodeURIComponent(project === null ? `session-${who.sessionId}` : `project-${project.id}`)
+        return project === null ? encodeURIComponent(`session-${who.sessionId}`) : projectBook(project.id)
     }
     /** 这次要看的本子：不写就是自己的；只有中枢、后台思考、外部调用方能看别的本子。 */
     function bookFor(book, who) {
@@ -380,7 +428,29 @@ export async function apply(ctx, config) {
     }
     async function listBooks() {
         const entries = await core.content.list(config.notesDirectory)
-        return entries.map(({ path }) => /([^/\\]+)\.md$/.exec(path)?.[1]).filter(book => book !== undefined).sort()
+        const directory = join(core.content.root, config.notesDirectory)
+        return entries.map(({ path }) => /^([^/\\]+)\.md$/.exec(relative(directory, join(core.content.root, path)))?.[1]).filter(book => book !== undefined).sort()
+    }
+
+    /** 写别的本子只由中枢发起；已有本子可写，新的只认上游登记过的项目。 */
+    async function writableBook(book, who) {
+        const own = ownBook(who)
+        if (book === undefined || book === null || book === '' || book === own) return own
+        if (who?.kind !== 'session' || who.role !== 'hub') throw new NotesError('INVALID_ARGUMENT', '只有中枢能写别的本子')
+        const wanted = String(book)
+        if (!/^[^/\\.][^/\\]*$/.test(wanted)) throw new NotesError('INVALID_ARGUMENT', `没有便签本 "${wanted}"`)
+        if ((await listBooks()).includes(wanted)) return wanted
+        if (wanted.startsWith('project-')) {
+            let projectId
+            try {
+                projectId = decodeURIComponent(wanted.slice('project-'.length))
+            } catch {
+                throw new NotesError('INVALID_ARGUMENT', `便签本 "${wanted}" 的项目编号编码无效`)
+            }
+            if (projectId !== '' && projectBook(projectId) === wanted && ctx.get('workspaceRegistry')?.get(projectId) !== undefined) return wanted
+            throw new NotesError('INVALID_ARGUMENT', `项目 "${projectId}" 未登记，不能新建便签本 "${wanted}"；用 assistant_project_list 查看已登记项目`)
+        }
+        throw new NotesError('INVALID_ARGUMENT', `便签本 "${wanted}" 不存在；只能写已有的本子或已登记项目的本子`)
     }
 
     const notesCache = new Map()
@@ -396,7 +466,7 @@ export async function apply(ctx, config) {
             times = await core.content.lineTimes?.(path) ?? null
             if (times === null) reason = '心智仓里没有这本的提交记录'
         } catch (error) {
-            reason = `取提交记录失败（${error?.message ?? error}）`
+            reason = `取提交记录失败（${describeError(error)}）`
         }
         const mtime = await stat(join(core.content.root, path)).then(info => info.mtimeMs).catch(() => undefined)
         const entry = { fileHash, times, mtime, reason, pending: times?.includes(null) ?? false, at: Date.now() }
@@ -432,15 +502,6 @@ export async function apply(ctx, config) {
             notesCache.set(book, { fileHash, text, notes: parseNotes(text, { label: `${path} ` }).notes })
         }
         return notesCache.get(book)
-    }
-
-    // 便签以前是内容库根下的一个文件：挪成中枢那一本，留痕里看得到是一次移动。
-    const legacyNotes = await core.content.read(LEGACY_NOTES_FILE)
-    if (legacyNotes !== null && await core.content.read(pathOfBook(HUB_BOOK)) === null) {
-        await core.content.write([
-            { path: pathOfBook(HUB_BOOK), text: legacyNotes.text, baseHash: null },
-            { path: LEGACY_NOTES_FILE, text: null, baseHash: legacyNotes.hash },
-        ], { message: `便签挪到 ${pathOfBook(HUB_BOOK)}`, by: { kind: 'program', plugin: name } })
     }
 
     const clamp = (value, min, max, fallback) => {
@@ -507,18 +568,35 @@ export async function apply(ctx, config) {
         }
     }
 
-    async function notesEdit(action, { noteId, body, fileHash } = {}, who) {
-        if (!['add', 'update', 'remove'].includes(action)) throw new NotesError('INVALID_ARGUMENT', 'action 只能是 add、update 或 remove')
-        if (action !== 'remove' && String(body ?? '').trim() === '') throw new NotesError('INVALID_ARGUMENT', 'body 不能为空')
-        const book = ownBook(who)
+    async function notesEdit(action, { noteId, body, fileHash, edits } = {}, who, target) {
+        if (!['add', 'update', 'remove', 'edit'].includes(action)) throw new NotesError('INVALID_ARGUMENT', 'action 只能是 add、update、remove 或 edit')
+        if ((action === 'add' || action === 'update') && String(body ?? '').trim() === '') throw new NotesError('INVALID_ARGUMENT', 'body 不能为空')
+        const book = target ?? ownBook(who)
         const path = pathOfBook(book)
         const parsed = await currentNotes(book)
-        // add 不要调用方给版本（照旧）；内容库按这里读到的哈希写，读和写之间被别人改了照样会拒。
-        if (action !== 'add' && parsed.fileHash !== fileHash) throw new NotesError('REFERENCE_ERROR', `${path} 在你读取以后已经变了；请重新搜索`)
+        // add 不要调用方给版本（照旧）；内容库按这里读到的哈希写，读和写之间被别人改了照样会拒。edit 只认这一条，不要求整本版本一致。
+        if ((action === 'update' || action === 'remove') && parsed.fileHash !== fileHash) throw new NotesError('REFERENCE_ERROR', `${path} 在你读取以后已经变了；请重新搜索`)
         const id = action === 'add' ? `note-${ulid()}` : String(noteId ?? '')
         if (action !== 'add' && !NOTE_ID.test(id)) throw new NotesError('INVALID_ARGUMENT', 'noteId 应为 note-<ULID>')
-        const text = editNotes(parsed.text, { action, noteId: id, body })
-        const label = { add: '新增', update: '修改', remove: '删除' }[action]
+        let text
+        if (action === 'edit') {
+            const note = parsed.notes.find(entry => entry.id === id)
+            if (note === undefined) throw new NotesError('NOTE_MISSING', `便签里没有 ${id}`)
+            let applied
+            try {
+                applied = applyEdits(note.text, edits)
+            } catch (error) {
+                if (error instanceof TypeError) throw new NotesError('INVALID_ARGUMENT', describeError(error))
+                throw error
+            }
+            if (applied.error !== undefined) {
+                throw new NotesError('REFERENCE_ERROR', `${describeEditError(applied.error)}；便签本 ${path} 当前版本是 ${parsed.fileHash}，这条便签 ${id} 的当前正文：\n${note.text}`)
+            }
+            text = editNotes(parsed.text, { action: 'update', noteId: id, body: applied.text })
+        } else {
+            text = editNotes(parsed.text, { action, noteId: id, body })
+        }
+        const label = { add: '新增', update: '修改', remove: '删除', edit: '修改' }[action]
         const written = await core.content.write([{ path, text, baseHash: parsed.fileHash }], { message: `${label}便签 ${id}`, by: who })
         ctx.get('search')?.touch?.('notes')
         const note = notesOverLimit(text, book)
@@ -544,6 +622,7 @@ export async function apply(ctx, config) {
         search: notesSearch,
         read: notesRead,
         books: listBooks,
+        projectBook,
         /** 体检用：这一本里的第一条便签；空的时候是 `null`。 */
         /** 给检索底座：每本的每条便签一行。 */
         indexRows: async () => {
@@ -585,10 +664,37 @@ export async function apply(ctx, config) {
     /* ------------------------------------------------------------------ 段 */
 
     core.segment({
+        name: PROJECT_NOTES_SEGMENT,
+        order: 9390,
+        audience: 'opening',
+        nativeTarget: 'context',
+        onChange: 'notice',
+        noticeText: '本项目的便签本已由别处更新，需要时用 assistant_notes_search 看最新。',
+        text: async ({ sessionId, role }) => {
+            const book = ownBook({ kind: 'session', sessionId, role })
+            if (!book.startsWith('project-')) return ''
+            const parsed = await currentNotes(book)
+            if (parsed.text.trim() === '' || parsed.notes.length === 0) return ''
+            const characters = Array.from(parsed.text)
+            const body = characters.slice(0, config.projectNotesChars).join('')
+            const remaining = characters.length - config.projectNotesChars
+            const notice = remaining > 0 ? `\n（还有 ${remaining} 字没放进来，用 assistant_notes_search 看全；全本版本 ${sha256(parsed.text).slice(0, 8)}。）` : ''
+            return `这是本项目的便签本（${book}），待办、进度、等用户定的事记在这里。\n${body}${notice}`
+        },
+    })
+
+    core.segment({
         name: INDEX_SEGMENT,
         order: 9400,
         audience: 'opening',
+        nativeTarget: 'context',
         text: async ({ sessionId }) => {
+            // team 角色只列自己 team 的记忆，不列全局的（全局里有中枢的事）。
+            const team = core.sessions.teamOf(sessionId)
+            if (team !== null) {
+                const teamScope = `team:${team.team}`
+                return indexText([...(await load()).values()].filter(memory => memory.scope === teamScope), config.indexChars)
+            }
             const project = core.sessions.projectOf(sessionId)
             const own = project === null ? null : `workspace:${project.id}`
             const memories = [...(await load()).values()].filter(memory => (memory.scope ?? 'global') === 'global' || memory.scope === own)
@@ -608,7 +714,8 @@ export async function apply(ctx, config) {
     const canWriteSomewhere = (who) => {
         const access = accessOf(who)
         const project = projectOfCaller(who)
-        return access.writable('global') || (project !== null && access.writable(`workspace:${project.id}`))
+        const team = who?.kind === 'session' && who.role === 'team' ? core.sessions.teamOf(who.sessionId) : null
+        return access.writable('global') || (project !== null && access.writable(`workspace:${project.id}`)) || (team !== null && access.writable(`team:${team.team}`))
     }
 
     /** 存的 ISO 时刻换成给模型看的（核心的时区、带偏移），另给离现在多久；认不出的原样。 */
@@ -635,23 +742,24 @@ export async function apply(ctx, config) {
 
     tool({
         name: 'assistant_memory_write',
-        description: 'Save a specific memory: a concrete past fact worth recalling later, with where it came from (who said it in which conversation). scope "global" is visible in every session; "project" only in sessions of the current project (default inside a project). Pass id and baseHash to revise an existing memory. Every session lists the titles and summaries of the memories in its scope.',
+        description: 'Save a specific memory: a concrete past fact worth recalling later, with where it came from (who said it in which conversation). scope "global" is visible in every session; "project" only in sessions of the current project (default inside a project). To change an existing memory locally, pass id and edits (baseHash optional; title and summary keep their values unless given); pass body only to rewrite it (baseHash required). Every session lists the titles and summaries of the memories in its scope.',
         parameters: {
-            title: { type: 'string', required: true, description: 'Short title.' },
-            summary: { type: 'string', required: true, description: 'One-line gist shown in the memory index.' },
-            body: { type: 'string', required: true, description: 'The memory itself.' },
+            title: { type: 'string', description: 'Short title.' },
+            summary: { type: 'string', description: 'One-line gist shown in the memory index.' },
+            body: { type: 'string', description: 'The memory itself.' },
             // 上游不许同名工具按调用方各登记一份，说明只能所有人看到同一句。
             scope: { type: 'string', description: '"global" or "project" (the current project). The hub session is not in any project: to write a memory of a specific project it uses "workspace:<project id>", with the id from assistant_project_list.' },
             sources: { type: 'array', items: { type: 'string' }, description: 'Where it came from, e.g. "session <id> seq <n>" or a file path; defaults to the calling session.' },
             id: { type: 'string', description: 'Existing memory id to revise.' },
-            baseHash: { type: 'string', description: 'hash from assistant_memory_read, required with id.' },
+            baseHash: { type: 'string', description: 'hash from assistant_memory_read; required when rewriting body of an existing memory, optional with edits.' },
+            edits: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { old: { type: 'string', required: true }, new: { type: 'string', required: true } } }, description: 'Local changes to an existing memory: each old must appear exactly once in the current body.' },
         },
         execute: async (args, who) => {
             const written = await write(args, who)
             const reminder = await indexReminder()
             return reminder === undefined ? written : { ...written, note: [written.note, reminder].filter(Boolean).join('；') }
         },
-    }, { effect: 'write', writesSegments: WRITES, allow: canWriteSomewhere })
+    }, { effect: 'write', writesSegments: WRITES, team: true, allow: canWriteSomewhere })
     tool({
         name: 'assistant_memory_search',
         description: 'Search specific memories by meaning (semantic embedding) and keywords within what this session may see; each item reports its similarity and keyword match rate.',
@@ -664,7 +772,7 @@ export async function apply(ctx, config) {
             noteUsage(who, 'memory', found.hits.map(hit => hit.id), 'shown')
             return { ...found, hits: found.hits.map(shownTimes) }
         },
-    }, { effect: 'read' })
+    }, { effect: 'read', team: true })
     tool({
         name: 'assistant_memory_read',
         description: 'Read one specific memory in full with its sources and version hash.',
@@ -674,7 +782,7 @@ export async function apply(ctx, config) {
             noteUsage(who, 'memory', [memory.id], 'opened')
             return memory
         },
-    }, { effect: 'read' })
+    }, { effect: 'read', team: true })
     tool({
         name: 'assistant_notes_search',
         description: 'Search your notes book literally (case-insensitive, short Chinese terms work; words separated by spaces match separately, notes with more of them first). Each session has its own book: the hub and background reflection share one, a project has one. The hub, background reflection and outside callers can search another book with book, and the result lists the books. Returns the current file version hash plus note ids and line numbers for assistant_notes_read and assistant_note_write.',
@@ -688,7 +796,7 @@ export async function apply(ctx, config) {
             noteUsage(who, 'notes', found.items.map(item => `${found.book}/${item.noteId}`), 'shown')
             return found
         },
-    }, { effect: 'read' })
+    }, { effect: 'read', team: true })
     tool({
         name: 'assistant_notes_read',
         description: 'Read one note from the file version returned by assistant_notes_search. A changed file fails with REFERENCE_ERROR; search again then.',
@@ -704,18 +812,20 @@ export async function apply(ctx, config) {
             noteUsage(who, 'notes', [`${note.book}/${note.noteId}`], 'opened')
             return note
         },
-    }, { effect: 'read' })
+    }, { effect: 'read', team: true })
     tool({
         name: 'assistant_note_write',
-        description: 'Add, update or remove one note in your own book (recent leads and to-dos). A project\'s progress belongs in the project\'s book, and the hub keeps only a pointer to it. update and remove need the fileHash from assistant_notes_search. The body must not contain level-1 or level-2 headings, and code fences must be closed.',
+        description: 'Add, update, remove or edit one note in your own book (recent leads and to-dos). A project\'s progress belongs in the project\'s book, and the hub keeps only a pointer to it. The hub can use book to write a project\'s book, named "project-" plus the URI-encoded project id from assistant_project_list, to keep project matters in that project\'s own book; other callers can only write their own book. update and remove need the fileHash from assistant_notes_search. To change one note locally, use action "edit" with noteId and edits (fileHash optional); "update" replaces the whole note body. The body must not contain level-1 or level-2 headings, and code fences must be closed.',
         parameters: {
-            action: { type: 'string', required: true, description: '"add", "update" or "remove".' },
-            noteId: { type: 'string', description: 'note id for update/remove.' },
+            action: { type: 'string', required: true, description: '"add", "update", "remove" or "edit".' },
+            noteId: { type: 'string', description: 'note id for update/remove/edit.' },
             body: { type: 'string', description: 'Note text for add/update.' },
+            book: { type: 'string', description: 'Target book; defaults to your own. Only the hub can write another book: an existing book, or "project-" plus the URI-encoded id of a registered project from assistant_project_list.' },
             fileHash: { type: 'string', description: 'fileHash from assistant_notes_search, for update/remove.' },
+            edits: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { old: { type: 'string', required: true }, new: { type: 'string', required: true } } }, description: 'Local changes to one note: each old must appear exactly once in that note\'s current body.' },
         },
-        execute: (args, who) => notesEdit(String(args.action ?? ''), args, who),
-    }, { effect: 'write', alwaysLoad: true })
+        execute: async (args, who) => notesEdit(String(args.action ?? ''), args, who, args.book === undefined ? undefined : await writableBook(args.book, who)),
+    }, { effect: 'write', alwaysLoad: true, writesSegments: [PROJECT_NOTES_SEGMENT], team: true })
     tool({
         name: 'assistant_memory_forget',
         description: 'Delete a specific memory that is wrong or no longer worth keeping. The deletion stays in the history.',
@@ -725,5 +835,5 @@ export async function apply(ctx, config) {
             reason: { type: 'string', description: 'Why it is removed.' },
         },
         execute: (args, who) => forget(args.id, { baseHash: args.baseHash, reason: args.reason }, who),
-    }, { effect: 'write', destructive: true, writesSegments: WRITES, allow: canWriteSomewhere })
+    }, { effect: 'write', destructive: true, writesSegments: WRITES, team: true, allow: canWriteSomewhere })
 }

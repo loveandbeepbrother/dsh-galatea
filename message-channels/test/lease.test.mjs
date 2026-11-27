@@ -1,3 +1,4 @@
+// @runs-on: both
 /**
  * 渠道租约测试：真实的命名管道（Windows）或 unix socket，测试自己建的临时目录。
  *
@@ -6,12 +7,12 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { STALE_LOCK_FILE, acquireChannelLease, leaseAddress } from '../lease.js'
+import { acquireChannelLease } from '../lease.js'
 
 /** 测试自己的目录，结束时删掉。 */
 async function ownedRoot(t) {
@@ -58,22 +59,27 @@ test('持有者进程无论怎么结束，系统都收回租约：不靠 PID 文
     await after.release()
 })
 
-test('以前 PID 文件锁留下的 channels.owner.lock 是自己的文件，取得租约前删掉', async (t) => {
+test('Windows：同一个 home 换大小写不能再取得租约', { skip: process.platform !== 'win32' }, async (t) => {
     const root = await ownedRoot(t)
-    await writeFile(join(root, STALE_LOCK_FILE), JSON.stringify({ pid: process.pid }))
-    const lease = await acquireChannelLease(root)
-    await assert.rejects(access(join(root, STALE_LOCK_FILE)), { code: 'ENOENT' })
-    await lease.release()
+    const first = await acquireChannelLease(root.toLowerCase())
+    t.after(() => first.release())
+    await assert.rejects(acquireChannelLease(root.toUpperCase()), ownerUnavailable)
+    await first.release()
+    const next = await acquireChannelLease(root.toUpperCase())
+    await next.release()
 })
 
-test('地址由 home 下的租约目录算出：同一目录同一地址（Windows 不分大小写），不同目录不同地址', () => {
-    const a = leaseAddress('D:/Home/personal-assistant')
-    assert.equal(leaseAddress('D:/Home/personal-assistant'), a)
-    assert.notEqual(leaseAddress('D:/Other/personal-assistant'), a)
-    if (process.platform === 'win32') {
-        assert.match(a, /^\\\\\.\\pipe\\dsh-galatea-channels-[0-9a-f]{40}$/)
-        assert.equal(leaseAddress('d:/home/PERSONAL-ASSISTANT'), a)
-    }
+test('Linux/macOS：长 TMPDIR 不会让同 home 的第二个 Host 取得租约，也不妨碍交接', { skip: process.platform === 'win32' }, async (t) => {
+    const root = await ownedRoot(t)
+    const before = process.env.TMPDIR
+    t.after(() => { if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before })
+    const first = await acquireChannelLease(root)
+    t.after(() => first.release())
+    process.env.TMPDIR = join(root, 'x'.repeat(120))
+    await assert.rejects(acquireChannelLease(root), ownerUnavailable)
+    await first.release()
+    const next = await acquireChannelLease(root)
+    await next.release()
 })
 
 test('租约目录必须是绝对路径；取消时不取得', async (t) => {

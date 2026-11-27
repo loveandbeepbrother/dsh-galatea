@@ -9,10 +9,8 @@
  *   user（用户本人）、assistant、peer（别处转来）、out（发往别处）、system。`part` 是来源里的一部分（比如一个记录文件），
  *   `replaceFrom` 也可以带 `part`：同一条时间线由几份文件各自喂、各自重算时用。条目带 `title` 时，这条时间线较早的条目跟着改成这个标题。
  * - **读文件的小件** `parsers.readLines(path, offset, onLine)`：按行读 JSONL，从字节位置续读，给文件型来源用。
- * - **内置来源 DSH 会话**（`dsh.js`）：顺着上游 `session/event` 一条条收；某个会话第一次见到、或者 `seq` 和上一条接不上
- *   （`session/event` 不确认不重发，会话恢复时的"进程重开"标记也不派发）就把这个会话整份读一遍补齐；启动时把全部会话
- *   整份读一遍。日志是只追加的，所以只写不删。旧日志里没有 `speaker` 的消息：库里有的保留旧分类，没有的记"来处不明"。
- *   子代理的会话不收（它的工具调用在父会话里），分叉继承来的事件不收。
+ * - **内置来源 DSH 会话**（`dsh.js`）：完整解析后按冻结分界过滤；首次读取时核验甲留下的收录水位或旧条目坐标，不能证明时持久暂停。
+ *   整份补读替换分界后的完整后缀，实时事件只增量写入；收藏的旧编号始终保留。日志缺口时整份补读，子代理不收、分叉只收本地事件。
  * - **能查的范围**按调用方算：中枢、后台思考、外部调用方（按它绑定的中枢算）看全部；
  *   工作会话（没定角色的也按它算）看本项目的会话和它自己。串联在遍历时就筛：看不见的时间线不进队列、不当跳板，
  *   结果末尾只写"另有 N 处关联在你看不到的会话里"。
@@ -23,6 +21,7 @@
  * @module @loveandbeepbrother/dsh-galatea/experience
  */
 
+import { describeError } from '../executor/errors.js'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { agoText, clockText, parseTimeText, timeFields } from '../core/time.js'
@@ -33,7 +32,7 @@ import { excerpt, literalRanges, snippetAround, textWindow } from '../memory/not
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { MARKER_KINDS, openArchive, termsOf, vectorText } from './archive.js'
-import { createDshParser, nextStep, titleOf } from './dsh.js'
+import { createDshParser, eventDigest, eventTimeOf, nextStep, titleOf } from './dsh.js'
 import { readLines } from './files.js'
 
 export const name = 'mind-framework-experience'
@@ -54,6 +53,8 @@ const DEFAULT_LIMIT = 10
 const MAX_LIMIT = 30
 const DEFAULT_WINDOW = 12_000
 const MAX_WINDOW = 32_000
+/** 读一段经历默认给多少字：6000 字够看一两轮往返，要全文时显式传 maxCharacters（上限不变）。 */
+const DEFAULT_READ_WINDOW = 6_000
 const DEFAULT_CONTEXT = 2
 const MAX_CONTEXT = 5
 const DEFAULT_PAGE = 20
@@ -127,10 +128,14 @@ const opLine = op => (op.detail ? `${op.tool} ${op.detail}` : op.tool)
  * 调用方能看的时间线：`{ all: true }` 或 `{ threads: Set }`。
  * @param projectOf - 核心的 `projectOf`；`threadsOf()` 交回库里全部时间线。
  */
-export function visibilityOf(who, { projectOf, threadsOf }) {
+export function visibilityOf(who, { projectOf, threadsOf, teamOf, membersOf }) {
     if (who?.kind === 'external') return { all: true }
     if (who?.kind !== 'session') return { threads: new Set() }
     if (who.role === 'hub' || who.role === 'background' || who.role === 'tidy') return { all: true }
+    if (who?.kind === 'session' && who.role === 'team') {
+        const team = teamOf?.(who.sessionId)
+        return { threads: new Set(team === null || team === undefined ? [] : membersOf?.(team.team) ?? []) }
+    }
     const project = projectOf(who.sessionId)
     const threads = new Set([who.sessionId])
     if (project !== null) for (const thread of threadsOf()) if (projectOf(thread)?.id === project.id) threads.add(thread)
@@ -140,6 +145,9 @@ export function visibilityOf(who, { projectOf, threadsOf }) {
 /** @param options.archive - 换掉 SQLite 文件（测试用，`':memory:'`）。 */
 export async function apply(ctx, config, options = {}) {
     const core = ctx.core
+    if (typeof core.refs?.register !== 'function') {
+        throw new Error('mind-framework-experience: 核心组合不匹配，需要 core.refs.register')
+    }
     // 没配就放在 DSH home 下，和内容库在一处。
     const file = options.archive ?? (config.archiveFile || dshHomePath('galatea', 'experience.sqlite'))
     const archive = openArchive(file)
@@ -156,7 +164,7 @@ export async function apply(ctx, config, options = {}) {
     }
     const threadsStatement = archive.db.prepare('select distinct session_id from entries')
     const threadsOf = () => threadsStatement.all().map(row => row.session_id)
-    const visibility = who => visibilityOf(who, { projectOf: id => core.sessions.projectOf(id), threadsOf })
+    const visibility = who => visibilityOf(who, { projectOf: id => core.sessions.projectOf(id), threadsOf, teamOf: id => core.sessions.teamOf(id), membersOf: team => core.sessions.membersOf(team) })
     const sees = (seen, thread) => seen.all === true || seen.threads.has(thread)
 
     /* ------------------------------------------------------------------ 来源 */
@@ -166,7 +174,7 @@ export async function apply(ctx, config, options = {}) {
     /** 某个 category 的来源的 label（几个来源同一个 category 时取先登记的）；来源已撤销时为 undefined。 */
     const labelOf = category => [...sources.values()].find(source => source.category === category)?.label
 
-    function write(source, entries, replaceFrom, extraOps = []) {
+    function write(source, entries, replaceFrom, extraOps = [], { keep } = {}) {
         const byThread = new Map()
         const groupKey = (thread, part) => `${thread}\u0000${part ?? ''}`
         for (const entry of entries) {
@@ -191,6 +199,7 @@ export async function apply(ctx, config, options = {}) {
             }
         }
         let changed = 0
+        let rejected = 0
         for (const { thread, part, list } of byThread.values()) {
             const first = list.find(entry => entry.title !== undefined || entry.place !== undefined)
             const replaces = replaceFrom !== undefined && replaceFrom.thread === thread && (replaceFrom.part ?? undefined) === (part ?? undefined)
@@ -205,13 +214,14 @@ export async function apply(ctx, config, options = {}) {
                 title: first?.title,
                 place: first?.place,
                 ...replaces ? { replaceFrom: replaceFrom.tie } : {},
-            }, list, ops)
+            }, list, ops, { keep })
             changed += result.changed
+            rejected += result.rejected.length
             if (first?.title !== undefined) archive.retitle(thread, first.title)
             for (const message of result.rejected) core.report('experience/duplicate-id', { text: message, data: { source: source.id } })
         }
         if (changed > 0) embedLater()
-        return changed
+        return { changed, rejected }
     }
 
     /**
@@ -231,7 +241,7 @@ export async function apply(ctx, config, options = {}) {
         return Object.freeze({
             append: (entries, { replaceFrom, ops = [] } = {}) => {
                 if (sources.get(id) !== source) throw new Error(`来源 ${id} 已经撤销登记`)
-                return write(source, entries, replaceFrom, ops)
+                return write(source, entries, replaceFrom, ops).changed
             },
             dispose: () => {
                 if (sources.get(id) === source) sources.delete(id)
@@ -247,7 +257,7 @@ export async function apply(ctx, config, options = {}) {
             write(source, result.entries ?? [], result.replaceFrom, result.ops ?? [])
             if (result.cursor !== undefined) archive.setCursor(cursorKey(source.id), result.cursor)
         } catch (error) {
-            reportOnce('experience/pull-failed', `${source.id}:${error?.message ?? error}`, { text: `经历库问来源 ${source.label} 失败（${error?.message ?? error}），下次再问` })
+            reportOnce('experience/pull-failed', `${source.id}:${error?.message ?? error}`, { text: `经历库问来源 ${source.label} 失败（${describeError(error)}），下次再问` })
         }
     }
 
@@ -274,21 +284,11 @@ export async function apply(ctx, config, options = {}) {
         if (tick !== undefined) clearInterval(tick)
     }, 'mind-framework-experience: timers')
 
-    /** 从原始来源整体重建：清空条目、操作和读到的位置（向量按指纹复用）。 */
-    async function rebuild() {
-        archive.reset()
-        vectors = null
-        dshState.clear()
-        await readAllSessions()
-        await pullAll()
-        return archive.stats()
-    }
-
     /* ------------------------------------------------------------------ 内置来源：DSH 会话 */
 
     const dshSource = Object.freeze({ id: 'dsh-events', label: 'DSH 会话', category: 'dsh' })
     sources.set(dshSource.id, dshSource)
-    /** 会话 → `{ parser, lastSeq }`；`null` 表示子代理会话，不收。 */
+    /** 会话 → 收录解析状态；`null` 表示子代理会话，不收。冻结分界持久保存在 `cursors`。 */
     const dshState = new Map()
     const chains = new Map()
     const serial = (key, job) => {
@@ -296,21 +296,119 @@ export async function apply(ctx, config, options = {}) {
         chains.set(key, next.catch(() => {}))
         return next
     }
+    const collectedKey = sessionId => `dsh-collected:${sessionId}`
+    const frozenKey = sessionId => `dsh-frozen:${sessionId}`
 
-    /** 这一批里的条目按库里有没有处理：旧日志没有 speaker 的，库里有就留旧分类。 */
+    /** `legacy` 与 `unknown` 都按新分类写入；旧分类只由冻结分界保护。 */
     function settleDsh(sessionId, entries) {
-        const kept = []
-        for (const { legacy, unknown, ...item } of entries) {
-            if (legacy === true && archive.get(item.id) !== undefined) continue
-            if (unknown === true) reportOnce('experience/unknown-speaker', sessionId, { sessionId, text: `会话 ${sessionId} 里有认不出谁说的消息（${item.id}），记成"来处不明"` })
-            kept.push(item)
-        }
-        return kept
+        return entries.map(({ legacy, unknown, ...item }) => {
+            if (legacy === true || unknown === true) reportOnce('experience/unknown-speaker', sessionId, { sessionId, text: `会话 ${sessionId} 里有认不出谁说的消息（${item.id}），记成"来处不明"` })
+            return item
+        })
     }
 
-    function writeDsh(sessionId, parsed, { title, place } = {}) {
-        const entries = settleDsh(sessionId, parsed.entries).map(item => ({ ...item, ...title === undefined ? {} : { title }, ...place === undefined ? {} : { place } }))
-        write(dshSource, entries, undefined, parsed.ops.map(op => ({ ...op, thread: sessionId })))
+    function boundaryFor(sessionId, format) {
+        const frozen = archive.cursor(frozenKey(sessionId))
+        if (frozen === undefined) return null
+        if (frozen.basis === 'paused' || frozen.format !== format) {
+            const reason = frozen.basis === 'paused' ? frozen.reason ?? 'paused' : 'generation-changed'
+            const paused = frozen.basis === 'paused' ? frozen : setFrozen(sessionId, { ...frozen, basis: 'paused', reason, recordedFormat: frozen.format })
+            reportOnce('experience/boundary-paused', sessionId, { sessionId, reason, recordedFormat: paused.recordedFormat ?? paused.format ?? null, currentFormat: format ?? null,
+                text: `经历库暂停收录会话 ${sessionId}（${reason}；记下格式 ${paused.recordedFormat ?? paused.format ?? '未知'}，当前格式 ${format ?? '未知'}）` })
+            return { allowed: false, frozen: paused }
+        }
+        return { allowed: true, through: frozen.through, frozen }
+    }
+
+    function setFrozen(sessionId, value) {
+        const frozen = { ...value, at: Date.now() }
+        archive.setCursor(frozenKey(sessionId), frozen)
+        return frozen
+    }
+
+    /** 初次读取时验证旧坐标并持久定界；暂停状态不会因条件后来变好而自动解除。 */
+    function establishBoundary(sessionId, format, events) {
+        const existing = boundaryFor(sessionId, format)
+        if (existing !== null) return existing
+        const logEnd = events.at(-1)?.seq ?? -1
+        const collected = archive.cursor(collectedKey(sessionId))
+        let through, basis, reason
+        if (collected !== undefined) {
+            if (collected.format !== format) reason = 'generation-changed'
+            else if (collected.through === -1 || events.some(event => event.seq === collected.through && eventDigest(event) === collected.digest)) {
+                through = collected.through
+                basis = 'collected'
+            } else reason = 'digest-mismatch'
+        } else {
+            const coordinates = archive.dshCoordinates(sessionId)
+            if (coordinates.entries.length === 0 && coordinates.ops.length === 0) {
+                through = -1
+                basis = 'empty'
+            } else {
+                const eventBySeq = new Map(events.map(event => [event.seq, event]))
+                const entriesMatch = coordinates.entries.every(row => {
+                    const seq = Math.floor(row.tie)
+                    const event = eventBySeq.get(seq)
+                    return event !== undefined && eventTimeOf(event) === row.at
+                })
+                const maxTie = Math.max(-1, ...coordinates.entries.map(row => row.tie), ...coordinates.ops.map(row => row.tie))
+                if (!entriesMatch || maxTie > logEnd) reason = 'coordinate-mismatch'
+                else {
+                    through = logEnd
+                    basis = 'upgraded'
+                }
+            }
+        }
+        if (reason !== undefined) {
+            const recordedFormat = reason === 'generation-changed' ? collected?.format : format
+            const frozen = setFrozen(sessionId, { through: logEnd, format, ...(recordedFormat === undefined ? {} : { recordedFormat }), basis: 'paused', reason, logEnd })
+            reportOnce('experience/boundary-paused', sessionId, { sessionId, reason, recordedFormat: recordedFormat ?? null, currentFormat: format ?? null,
+                text: `经历库暂停收录会话 ${sessionId}（${reason}；记下格式 ${recordedFormat ?? '未知'}，当前格式 ${format ?? '未知'}）` })
+            return { allowed: false, frozen }
+        }
+        const frozen = setFrozen(sessionId, { through, format, basis, logEnd, pending: true })
+        return { allowed: true, through, frozen }
+    }
+
+    /** 写库出口按产出自己的条目/操作事件号守分界。整份补读一次替换完整后缀，实时只增量写。 */
+    async function writeDsh(sessionId, parsed, { title, place, format, events, state, refill = false, boundary: knownBoundary } = {}) {
+        const boundary = knownBoundary ?? establishBoundary(sessionId, format, events ?? [])
+        if (!boundary.allowed) return { written: false, paused: true, boundary }
+        let keep
+        try {
+            keep = await favoriteRefs()
+        } catch (error) {
+            reportOnce('experience/favorites-unreadable', 'process', { sessionId, text: `经历库收藏文件读不出（${describeError(error)}），这一批未写入；收藏文件修好以后重启 Host，整份补读会补回` })
+            return { written: false, boundary }
+        }
+        const entries = settleDsh(sessionId, parsed.entries.filter(item => item.tie > boundary.through))
+            .map(item => ({ ...item, ...title === undefined ? {} : { title }, ...place === undefined ? {} : { place } }))
+        const ops = parsed.ops.filter(op => op.tie > boundary.through).map(op => ({ ...op, thread: sessionId }))
+        for (const item of entries) {
+            const owner = archive.get(item.id)
+            if (owner !== undefined && (owner.origin !== dshSource.id || owner.session_id !== sessionId)) {
+                core.report('experience/duplicate-id', { text: `经历库的编号 ${item.id} 已经属于来源 ${owner.origin}（时间线 ${owner.session_id}），拒收`, data: { source: dshSource.id } })
+                if (state !== undefined) state.broken = true
+                return { written: false, boundary }
+            }
+        }
+        try {
+            const result = write(dshSource, entries, refill ? { thread: sessionId, tie: boundary.through + 0.5 } : undefined, ops, { keep })
+            if (result.rejected > 0) {
+                if (state !== undefined) state.broken = true
+                return { written: false, boundary }
+            }
+            if (refill && boundary.frozen.pending === true) {
+                const frozen = { ...boundary.frozen, pending: false }
+                archive.setCursor(frozenKey(sessionId), frozen)
+                boundary.frozen = frozen
+            }
+            if (refill && state !== undefined) state.broken = false
+            return { written: true, boundary }
+        } catch (error) {
+            if (state !== undefined) state.broken = true
+            throw error
+        }
     }
 
     /**
@@ -318,33 +416,63 @@ export async function apply(ctx, config, options = {}) {
      * 补出来的事件占了 seq，之后真来的事件就接不上，每条都会再整份读一遍。
      */
     async function readSessionWhole(sessionId, live = ctx.get('agents')?.get(SessionId(sessionId))?.session) {
-        if (closed) return
+        if (closed) return null
         let snapshot
         try {
             snapshot = live !== undefined
                 ? { session: live.header, inheritedEventCount: live.inheritedEventCount, events: live.snapshotEvents() }
                 : await ctx.sessionQuery.readSession(SessionId(sessionId))
         } catch (error) {
-            reportOnce('experience/session-read-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库读会话 ${sessionId} 失败（${error?.message ?? error}）` })
-            return
+            reportOnce('experience/session-read-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库读会话 ${sessionId} 失败（${describeError(error)}）` })
+            return null
         }
-        if (closed) return
+        if (closed) return null
         if (snapshot.session?.origin === 'subagent') {
             dshState.set(sessionId, null)
-            return
+            return null
         }
-        const events = snapshot.events.slice(snapshot.inheritedEventCount ?? 0)
-        const parser = createDshParser(sessionId)
+        const format = live !== undefined ? live.header?.version : snapshot.session?.version
+        const allEvents = snapshot.events
+        const events = allEvents.slice(snapshot.inheritedEventCount ?? 0)
+        const boundary = establishBoundary(sessionId, format, allEvents)
+        if (!boundary.allowed) return { sessionId, boundary }
+        let replyEvents = allEvents
+        const readers = {
+            replyOf: turn => core.replyOf(sessionId, turn, replyEvents),
+            piecesOf: turn => core.replyPiecesOf(sessionId, turn),
+        }
+        const parser = createDshParser(sessionId, readers)
         const parsed = { entries: [], ops: [] }
-        for (const event of events) {
-            const one = parser.feed(event)
-            parsed.entries.push(...one.entries)
-            parsed.ops.push(...one.ops)
+        try {
+            for (const event of events) {
+                const one = await parser.feed(event)
+                parsed.entries.push(...one.entries)
+                parsed.ops.push(...one.ops)
+            }
+        } catch (error) {
+            reportOnce('experience/ingest-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库收录会话 ${sessionId} 失败（${describeError(error)}）；这一批未写入` })
+            return null
         }
-        const title = titleOf(snapshot.events)
-        writeDsh(sessionId, parsed, { title, place: snapshot.session?.cwd })
-        if (title !== undefined) archive.retitle(sessionId, title)
-        dshState.set(sessionId, { parser, lastSeq: events.at(-1)?.seq ?? snapshot.events.at(-1)?.seq ?? -1 })
+        const previous = dshState.get(sessionId)
+        const state = {
+            parser,
+            updateReplyEvents: nextEvents => { replyEvents = nextEvents },
+            lastSeq: events.at(-1)?.seq ?? allEvents.at(-1)?.seq ?? -1,
+            broken: previous?.broken ?? false,
+            recent: live !== undefined ? allEvents.slice(-256).sort((left, right) => left.seq - right.seq) : [],
+        }
+        dshState.set(sessionId, state)
+        const title = titleOf(allEvents)
+        try {
+            const result = await writeDsh(sessionId, parsed, { title, place: snapshot.session?.cwd, format, events, state, refill: true, boundary })
+            if (!result.written) state.broken = true
+            if (result.written && title !== undefined) archive.retitle(sessionId, title)
+            return { sessionId, boundary: result.boundary ?? boundary, result }
+        } catch (error) {
+            state.broken = true
+            reportOnce('experience/ingest-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库收录会话 ${sessionId} 失败（${describeError(error)}）；这一批未写入` })
+            return { sessionId, boundary, error }
+        }
     }
 
     async function readAllSessions() {
@@ -352,7 +480,7 @@ export async function apply(ctx, config, options = {}) {
         try {
             records = await ctx.sessionQuery.listSessions()
         } catch (error) {
-            core.report('experience/session-list-failed', { text: `经历库列会话失败（${error?.message ?? error}）` })
+            core.report('experience/session-list-failed', { text: `经历库列会话失败（${describeError(error)}）` })
             return
         }
         for (const record of records) {
@@ -366,16 +494,67 @@ export async function apply(ctx, config, options = {}) {
         if (closed || !started) return
         const sessionId = String(session.id)
         serial(sessionId, async () => {
+            const format = session.header?.version
             const state = dshState.get(sessionId)
-            const step = nextStep(state, event.seq)
+            if (state === null) return
+            const existingBoundary = boundaryFor(sessionId, format)
+            if (existingBoundary !== null && !existingBoundary.allowed) return
+            if (state === undefined) {
+                return readSessionWhole(sessionId, session)
+            }
+            // 分界闸先于断号判断；有缺口才整份读取。
+            const step = state?.broken === true ? 'reread' : nextStep(state, event.seq)
             if (step === 'skip') return
-            // 整份读一遍补齐，这一条也在里面。
             if (step === 'reread') return readSessionWhole(sessionId, session)
+            const events = session.snapshotEvents()
+            state.updateReplyEvents?.(events)
+            const parsed = await state.parser.feed(event)
             state.lastSeq = event.seq
-            writeDsh(sessionId, state.parser.feed(event), { place: session.header?.cwd })
-            if (event.type === 'session/title' && typeof event.data?.title === 'string') archive.retitle(sessionId, event.data.title)
-        }).catch(error => reportOnce('experience/ingest-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库收录会话 ${sessionId} 失败（${error?.message ?? error}）` }))
+            state.recent = [...(state.recent ?? []), event].slice(-256).sort((left, right) => left.seq - right.seq)
+            const result = await writeDsh(sessionId, parsed, { place: session.header?.cwd, format, events, state })
+            if (!result.written) state.broken = true
+            if (result.written && event.type === 'session/title' && typeof event.data?.title === 'string') archive.retitle(sessionId, event.data.title)
+        }).catch(error => reportOnce('experience/ingest-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库收录会话 ${sessionId} 失败（${describeError(error)}）；这一批未写入` }))
     }, { global: true })
+
+    /** 在线重定一个会话的分界，并在同一串行链里立刻整份补读。 */
+    async function setBoundary(sessionId, through) {
+        const allPaused = sessionId === undefined || sessionId === null || sessionId === ''
+        let targets
+        if (allPaused) {
+            const pausedIds = archive.cursorsLike('dsh-frozen:%').filter(item => item.value.basis === 'paused').map(item => item.key.slice('dsh-frozen:'.length))
+            targets = pausedIds
+        } else targets = [String(sessionId)]
+        const results = []
+        for (const id of targets) {
+            const result = await serial(id, async () => {
+                const live = ctx.get('agents')?.get(SessionId(id))?.session
+                let snapshot
+                try {
+                    snapshot = live !== undefined
+                        ? { session: live.header, events: live.snapshotEvents() }
+                        : await ctx.sessionQuery.readSession(SessionId(id))
+                } catch (error) {
+                    return { sessionId: id, ok: false, reason: 'session-read-failed', error: describeError(error) }
+                }
+                const format = live !== undefined ? live.header?.version : snapshot.session?.version
+                const previous = archive.cursor(frozenKey(id))
+                if (previous?.basis === 'paused' && previous.reason === 'generation-changed' || (previous !== undefined && previous.format !== format)) {
+                    return { sessionId: id, ok: false, reason: 'generation-changed', recordedFormat: previous?.format ?? null, currentFormat: format ?? null }
+                }
+                const logEnd = snapshot.events.at(-1)?.seq ?? -1
+                const chosen = allPaused || through === undefined || through === null ? logEnd : Number(through)
+                if (!Number.isInteger(chosen) || chosen < -1 || chosen > logEnd) return { sessionId: id, ok: false, reason: 'invalid-through', logEnd }
+                setFrozen(id, { through: chosen, format, basis: 'manual', logEnd, pending: true })
+                const ingested = await readSessionWhole(id, live)
+                const frozen = archive.cursor(frozenKey(id))
+                return { sessionId: id, ok: ingested?.result?.written === true, through: chosen, basis: 'manual', logEnd, boundary: frozen, result: ingested?.result ?? null,
+                    ...ingested?.error ? { error: describeError(ingested.error) } : {} }
+            })
+            results.push(result)
+        }
+        return { results }
+    }
 
     /* ------------------------------------------------------------------ 向量 */
 
@@ -409,8 +588,8 @@ export async function apply(ctx, config, options = {}) {
                 })
             }
         })().catch(error => {
-            backfillError = String(error?.message ?? error)
-            reportOnce('experience/embed-failed', String(error?.message ?? error), { text: `经历库补算向量失败（${error?.message ?? error}），下次有新条目时再试` })
+            backfillError = describeError(error)
+            reportOnce('experience/embed-failed', String(error?.message ?? error), { text: `经历库补算向量失败（${describeError(error)}），下次有新条目时再试` })
         }).finally(() => {
             embedding = null
         })
@@ -554,8 +733,8 @@ export async function apply(ctx, config, options = {}) {
                 }
             } catch (error) {
                 searched.semantic = 'failed'
-                searched.reason = String(error?.message ?? error)
-                notes.push(`语义检索暂时不可用：${error?.message ?? error}`)
+                searched.reason = describeError(error)
+                notes.push(`语义检索暂时不可用：${describeError(error)}`)
             }
             if (backfillError !== null) searched.backfillError = backfillError
         }
@@ -594,7 +773,7 @@ export async function apply(ctx, config, options = {}) {
     async function read(args = {}, by) {
         const seen = visibility(by)
         const limit = clamp(args.limit, 1, MAX_PAGE, DEFAULT_PAGE)
-        const budget = clamp(args.maxCharacters, 1, MAX_WINDOW, DEFAULT_WINDOW)
+        const budget = clamp(args.maxCharacters, 1, MAX_WINDOW, DEFAULT_READ_WINDOW)
         const offset = clamp(args.offset, 0, Number.MAX_SAFE_INTEGER, 0)
         const sessionId = args.sessionId === undefined ? undefined : String(args.sessionId)
         let direction = args.direction ?? 'forward'
@@ -838,7 +1017,7 @@ export async function apply(ctx, config, options = {}) {
     /* ------------------------------------------------------------------ 使用统计 */
 
     /** 调用方记在哪个角色下；体检、程序自己调的不记（`null`）。没定角色的会话按工作会话算。 */
-    const usageRole = who => (who?.probe === true ? null : who?.kind === 'external' ? 'external' : who?.kind === 'session' ? (who.role ?? 'worker') : null)
+    const usageRole = who => (who?.probe === true ? null : who?.kind === 'external' ? 'external' : who?.kind === 'session' ? (who.role === 'team' ? 'team' : who.role ?? 'worker') : null)
 
     /** 这几条被搜到（`shown`）或被打开（`opened`）一次。记不下来不影响工具本身，报一次。 */
     function noteUsage(who, source, refs, kind) {
@@ -848,7 +1027,7 @@ export async function apply(ctx, config, options = {}) {
         try {
             archive.noteUsage(source, list, kind, role)
         } catch (error) {
-            reportOnce('experience/usage-failed', String(error?.message ?? error), { text: `使用统计没记下（${error?.message ?? error}）` })
+            reportOnce('experience/usage-failed', String(error?.message ?? error), { text: `使用统计没记下（${describeError(error)}）` })
         }
     }
 
@@ -894,8 +1073,15 @@ export async function apply(ctx, config, options = {}) {
     }
 
     ctx.provide(SERVICE, {
-        registerSource, search, read, thread, rebuild, refresh: pullAll, stats: () => archive.stats(), sample, digest, parsers,
+        registerSource, search, read, thread, setBoundary, refresh: pullAll, stats: () => archive.stats(), sample, digest, parsers,
         noteUsage, favoriteRefs,
+        /** 回复前核对断言的记录（检索模块写、读；表在经历库里，重建不清）。 */
+        checks: {
+            put: row => archive.putCheck(row),
+            list: filter => archive.checks(filter),
+            get: id => archive.check(id),
+            count: () => archive.checkCount(),
+        },
         /** 语义索引的进度（按给定模型）：还没算向量的条数、能算的总数、补算最近一次失败的原因（没失败是 `null`）。 */
         vectorState: model => ({ unindexed: archive.staleCount(model), embeddable: archive.stats().embeddable, backfillError }),
         // 给检索底座：它按游标接新的，按指纹对账。
@@ -910,6 +1096,26 @@ export async function apply(ctx, config, options = {}) {
         },
         nearest,
     })
+
+    /* ------------------------------------------------------------------ 交接引用：msg */
+
+    /**
+     * 交接文档 `〔msg:编号〕` 的现状：这一条之后同一线程里有没有新条目（有就是那边已经有回音了）。
+     * state 只分有没有：被引用的条目常在中枢的线程里，中枢之后每多一条，条数就变一次，按条数比会次次都算“有变化”。
+     * 只取紧接着的 101 条，条数最多写到 100+。
+     */
+    const REFS_PEEK = 100
+    const resolveEntry = (id) => {
+        const row = archive.get(String(id))
+        if (row === undefined) throw new Error(`经历库里没有 ${id}`)
+        // 压缩、交接、进程重开这类标记不算：会话自己交接、DSH 重启都会往线程里记一条，算进来就次次判成有变化。
+        const later = archive.laterContent(row, REFS_PEEK + 1)
+        if (later.length === 0) return { state: 'after:none', line: '这一条之后同一线程还没有新条目', at: row.at }
+        const next = later[0]
+        const count = later.length > REFS_PEEK ? `${REFS_PEEK}+` : String(later.length)
+        return { state: 'after:some', line: `之后有 ${count} 条新条目（紧接着的一条：${ROLES[next.role] ?? next.role} ${preview(next.text, 30)}）`, at: next.at }
+    }
+    ctx.effect(() => core.refs.register('msg', resolveEntry), 'mind-framework-experience: msg refs')
 
     /* ------------------------------------------------------------------ 工具 */
 
@@ -939,7 +1145,7 @@ export async function apply(ctx, config, options = {}) {
             noteUsage(who, 'experience', found.items.map(item => item.ref), 'shown')
             return found
         },
-    })
+    }, { team: true })
     tool({
         name: 'assistant_history_read',
         description: 'Read one session of the experience archive in its original order. Start from an entry (ref), from a time (sessionId + at), from the latest marker (sessionId + marker: handoff, compaction, restart, model or any), or give only sessionId to read the latest entries. Replies list the operations done before them (tool name and key parameters only). previous/next are refs to continue; a long entry returns nextOffset, read on with ref + offset.',
@@ -951,14 +1157,14 @@ export async function apply(ctx, config, options = {}) {
             direction: { type: 'string', description: '"forward" (default) or "backward" from the start point.' },
             limit: { type: 'integer', description: 'Entries, 1-100, default 20.' },
             offset: { type: 'integer', description: 'Character offset into the first entry, for a long entry.' },
-            maxCharacters: { type: 'integer', description: 'Total text budget, 1-32000, default 12000.' },
+            maxCharacters: { type: 'integer', description: 'Total text budget, 1-32000, default 6000.' },
         },
         execute: async (args, who) => {
             const result = await read(args, who)
             if (args.ref !== undefined) noteUsage(who, 'experience', [String(args.ref)], 'opened')
             return result
         },
-    })
+    }, { team: true })
     tool({
         name: 'assistant_history_thread',
         description: 'Follow one matter across sessions: from an entry, take its segment (from the input that started it to the next input), follow the link ids in it (message ids between sessions, development-session message ids, task ids) to the matching entries in other sessions, and return all of them in time order with where each happened. Sessions this session may not see are skipped and only counted.',
@@ -968,7 +1174,7 @@ export async function apply(ctx, config, options = {}) {
             maxCharacters: { type: 'integer', description: 'Total text budget, 1-32000, default 12000.' },
         },
         execute: (args, who) => thread(args, who),
-    })
+    }, { team: true })
 
     const readsUsage = who => who?.kind === 'external' || (who?.kind === 'session' && ['hub', 'background', 'tidy'].includes(who.role))
     tool({
@@ -998,6 +1204,15 @@ export async function apply(ctx, config, options = {}) {
             if (args.action === 'remove') return favoriteRemove(args, who)
             throw new ExperienceError('INVALID_ARGUMENT', 'action 只能是 add 或 remove')
         },
+    }, { effect: 'write', allow: who => who?.kind === 'session' && who.role === 'hub' })
+    tool({
+        name: 'assistant_experience_set_boundary',
+        description: 'Set the DSH experience-ingest boundary for a session and immediately refill its suffix. Hub only. Specify sessionId for one session and optional through (event number); omit sessionId to set every same-format paused session to its current log end. A session whose log format changed is rejected.',
+        parameters: {
+            sessionId: { type: 'string', description: 'Session to set; omit to resume all paused sessions of the current compatible format.' },
+            through: { type: 'integer', description: 'Freeze through this event number; defaults to the current log end.' },
+        },
+        execute: args => setBoundary(args.sessionId, args.through),
     }, { effect: 'write', allow: who => who?.kind === 'session' && who.role === 'hub' })
     tool({
         name: 'assistant_favorite_list',

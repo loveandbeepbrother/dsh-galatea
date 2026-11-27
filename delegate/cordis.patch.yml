@@ -1,0 +1,52 @@
+# Galatea 的派活：把写清了规格的活交给另一个模型做，结果交回派活的会话。装上就启用；模型别名在 models 里配。
+# 同时插一个子会话用的精简预设 delegate：只带命令行、文件读写和搜索、压缩，不带定时任务、目标、技能、子代理、工作流这些。
+# 照 DSH 自带的 standard 预设裁出来；命令行用一次性的 pwsh / bash 工具（自带 minimal 预设的持久终端在派活的子会话里起不来）。
+- insert:
+    - id: delegate-framework
+      name: '@loveandbeepbrother/dsh-galatea-delegate'
+- insert:
+    - id: preset-delegate
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: delegate
+        order: 9
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a worker agent powered by the {{model}} model, carrying out one delegated task. Do exactly the task, report the result in a few sentences, and do not start unrelated work.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

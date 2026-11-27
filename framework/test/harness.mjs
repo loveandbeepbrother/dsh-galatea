@@ -43,6 +43,40 @@ import * as CoreModule from '../core/index.js'
 
 export const { SessionId } = SessionModule
 export const { createUserMessage } = LlmModule
+
+/** 按真实控制器或钩子载荷探测，和产品的兼容分支用同一判据。 */
+export function hostHas(subject, method) {
+    return typeof subject?.[method] === 'function'
+}
+
+/** 用独立会话领取一次输入，探测首步能力，不污染被测会话的队列与计数。 */
+export async function hostRestoresClaims(t) {
+    const h = await makeHarness(t, { core: false })
+    const agent = await h.createSession('development-fake-host-probe')
+    const entered = Promise.withResolvers()
+    t.after(h.ctx.on('agent/pre-step', (payload, next) => {
+        if (payload.agent !== agent) return next()
+        entered.resolve(hostHas(payload, 'restoreClaim'))
+        return { kind: 'reject' }
+    }))
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'development_fake 首步能力探测' }] }))
+    const supported = await withTimeout(entered.promise, '探测 pre-step 的 restoreClaim')
+    await withTimeout(agent.whenIdle(), '能力探测会话收尾')
+    return supported
+}
+
+/** 现役单发放回事件；官方走普通插入，同一编号必须已经被领走才算放回。 */
+export function observeInboxRestores(ctx, agent, restoresClaims, onRestore) {
+    if (restoresClaims) {
+        ctx.on('agent/inbox/restored', ({ agent: subject, message }) => { if (subject === agent) onRestore(message) })
+        return
+    }
+    const claimed = new Set()
+    ctx.on('agent/inbox/claimed', ({ agent: subject, message }) => { if (subject === agent) claimed.add(message.id) })
+    ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
+        if (subject === agent && claimed.delete(message.id)) onRestore(message)
+    })
+}
 export const ROUTE = Object.freeze({ provider: 'development_fake-framework', model: 'framework-model-1' })
 const PRESET = 'plain-preset'
 
@@ -209,7 +243,7 @@ export async function makeHarness(t, options = {}) {
         adapter,
         warnings,
         /** 核心的配置（默认带一个临时的内容目录）。 */
-        coreConfig: { contentDirectory: join(root, 'content'), starter: false, ...options.coreConfig },
+        coreConfig: { contentDirectory: join(root, 'content'), starter: false, windowsAclGuard: true, ...options.coreConfig },
         async mountCore() {
             // 日志换成记录器，好核对"只写进日志"的异常。
             const logger = { warn: text => warnings.push(String(text)), info() {}, debug() {}, error: text => warnings.push(String(text)) }
@@ -254,6 +288,10 @@ export async function makeHarness(t, options = {}) {
         },
         async userMessages(id) {
             return (await h.events(id)).filter(event => event.type === 'user/message').map(event => event.data)
+        },
+        // 运行时上下文快照也记成 user/message，不算投进来的输入。
+        async inputMessages(id) {
+            return (await h.userMessages(id)).filter(message => message.source?.kind !== 'runtime-context')
         },
         async turnEnds(id) {
             return (await h.events(id)).filter(event => event.type === 'turn/end')

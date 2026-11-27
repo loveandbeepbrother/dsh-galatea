@@ -14,6 +14,7 @@
  * - 只依赖 Node 自带模块；直连本机，不经代理。
  */
 
+import { describeError } from '../executor/errors.js'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join } from 'node:path'
@@ -50,7 +51,7 @@ function discover() {
     try {
         found = JSON.parse(readFileSync(discoveryFile, 'utf8'))
     } catch (error) {
-        return { down: `${DOWN}（读不到 ${discoveryFile}：${error.message}）` }
+        return { down: `${DOWN}（读不到 ${discoveryFile}：${describeError(error)}）` }
     }
     try {
         process.kill(found.pid, 0)
@@ -130,7 +131,7 @@ async function handle(message) {
     try {
         answer = await post(where.url, message)
     } catch (error) {
-        if (message.id !== undefined) offline(message, `连不上 DSH（${error.message}）`)
+        if (message.id !== undefined) offline(message, `连不上 DSH（${describeError(error)}）`)
         return
     }
     if (message.id === undefined || answer === null) return
@@ -156,5 +157,5 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     } catch {
         return
     }
-    handle(message).catch(error => process.stderr.write(`mind-framework bridge: ${error?.message ?? error}\n`))
+    handle(message).catch(error => process.stderr.write(`mind-framework bridge: ${describeError(error)}\n`))
 })

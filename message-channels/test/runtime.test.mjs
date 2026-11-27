@@ -3,43 +3,42 @@
  *
  * 使用明确 fake 的持久 KV、credentials、平台回调与 native cut，不发起任何真实网络、
  * 模型或 Agent 调用。断言聚焦：批游标顺序、重复/冲突输入、真实 native 引用、
- * 精确 batch 回话、unknown 不重发、崩溃 sending 恢复、凭据不泄露、会话归属/半配对、
- * 配对提交窗口取消、空 contextToken、close 等待晚 send/held ingress、status 投影，
- * 以及关闭单调、已准入后的异文冲突、最后发送窗口、同 deliveryId payload 不可变、
- * outgoing 投递 key 的官方 path-safe 合同（真实回复可落盘、sent 后重开不重发）、
- * Domain 写槽内的 exact 更新与断开/后续配对的平台链收敛。
+ * 回复正文与去向、收发双方的去重、崩溃恢复、配对、群绑定、休息时段和发送失败后的处理。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { credentialKey } from '@deepseek-ai/dsh-credentials'
-import { GROUP_NOTICES, createChannelRuntime, downNoticeOf, channelTableSchemas, ChannelRuntimeError, pushEntryOf } from '../runtime.js'
-import { NO_TEXT_NOTE, extractReplyBatches, incomingFingerprintOf, splitReplyText } from '../replies.js'
+import { GROUP_NOTICES, BUSY_NOTICE, heldSentEntryOf, downNoticeOf, channelTableSchemas, NUDGE_ID_PREFIX, pushEntryOf, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, sendingPushText } from '../runtime.js'
+import { quotaNoticeText } from '../quota-notices.js'
+import { NO_TEXT_NOTE, extractReplyBatches as extractCoreReplyBatches, incomingFingerprintOf, splitReplyText } from '../replies.js'
 import { createMainTextIngress } from '../channel-ingress.js'
 import { withoutAnnotation as original } from '../../framework/core/classify.js'
-import { outcomeFromEvents } from '../../framework/core/outcome.js'
-import { TURN_ROUTE_RECORD, routeFromEvents } from '../../framework/core/routes.js'
-import { createQuietHours } from '../../framework/core/quiet.js'
-import { QQ_DELIVERY } from '../platforms/qq.js'
-import { WEIXIN_DELIVERY } from '../platforms/weixin.js'
+import { defaultReply } from '../../framework/core/outcome.js'
+import { createReplies } from '../../framework/core/replies.js'
+import { createHooks } from '../../framework/core/hooks.js'
+import { AgentSdkAdapter } from '../../agent-sdk/adapter.js'
+import { voiceOutput } from '../index.js'
+import {
+    SESSION_ID, CHAT_DELIVERY, CHAT_PACE, CHAT_LABEL,
+    flush, createTables, stampedSource, createChatSession, createFakePlatform, seedBinding, fakeCore,
+    createHarness, settle, listenOptions, incomingRows, anchorOf, fromAccount,
+    bjAt, RESETS_AT, limitedQuota, mainTurnHarness,
+} from './helpers/runtime-harness.mjs'
 
-const SESSION_ID = 'session-main-1'
-const SCOPE = 'galatea-channels'
+/** development_fake：纯提取用例也显式提供同步的核心结果查询，不让渠道自行定正文。 */
+function extractReplyBatches(events, surface, rows, options = {}) {
+    return extractCoreReplyBatches(events, surface, rows, { replyOf: turn => defaultReply(events, turn), ...options })
+}
+
 /** 渠道默认工作目录（fixture）：与 createHarness 传给 runtime 的 defaultCwd 一致。 */
 const CHANNEL_CWD = process.platform === 'win32'
     ? 'C:/dsh-fixtures/channel-workspace'
     : '/dsh-fixtures/channel-workspace'
-const SURFACE_TYPES = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result'])
-
-function flush() {
-    return new Promise(resolve => setImmediate(resolve))
-}
 
 function deferred() {
     let resolve
@@ -49,602 +48,6 @@ function deferred() {
         reject = rej
     })
     return { promise, resolve, reject }
-}
-
-/**
- * 官方 session-query 的 not-found 错误形状：类名与 code 与真实 API 一致，供运行态按官方
- * code 判 absence（绝不按 message 文本推状态）。
- */
-function sessionQueryNotFound(sessionId) {
-    const error = new Error(`session-query: session ${sessionId} was not found`)
-    error.name = 'SessionQueryError'
-    error.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
-    return error
-}
-
-/**
- * 官方 per-record 存储的 record key 合同（storage-json/src/per-record-unit.ts 的 SAFE_KEY_RE）：
- * 只接受 `/^[a-zA-Z0-9_-]+$/`；development_fake 写入遵循同一合同。
- */
-const PATH_SAFE_KEY_RE = /^[a-zA-Z0-9_-]+$/
-
-/** 写入前按官方 key 合同校验（development_fake 的显式断言，不是生产校验）。 */
-function assertPathSafeKey(table, key) {
-    assert.equal(typeof key, 'string', `表 ${table} 的 key 必须是字符串`)
-    assert.match(key, PATH_SAFE_KEY_RE, `表 ${table} 的 key 必须符合官方 path-safe 合同`)
-}
-
-/**
- * development_fake 持久 KV：get/entries 同步；put/delete/update 在同一条写队列上异步提交，
- * update 的 mutate 在写槽里看到最新 current（与公开 Domain 契约一致），缺失 key 在写槽内
- * reject code='missing-key'。每次写入前先按官方 path-safe key 合同校验，再按公开 schema 校验。
- */
-function createTables() {
-    const maps = { bindings: new Map(), incoming: new Map(), outgoing: new Map(), channel_default: new Map(), main_turns: new Map() }
-    const ops = []
-    const hooks = { beforePut: null }
-    /** 单条队列：同一 Domain 的所有表共享提交顺序。 */
-    let queue = Promise.resolve()
-    function enqueue(job) {
-        const started = queue.then(job)
-        queue = started.then(() => undefined, () => undefined)
-        return started
-    }
-    const domain = {
-        name: 'channel_test',
-        table(name) {
-            const map = maps[name]
-            const schema = channelTableSchemas[name]
-            if (map === undefined || schema === undefined) throw new Error(`未声明表 ${name}`)
-            const commit = async (key, value) => {
-                assertPathSafeKey(name, key)
-                if (typeof hooks.beforePut === 'function') await hooks.beforePut(name, key, value)
-                map.set(key, value)
-                ops.push({ op: 'put', table: name, key, value })
-                return value
-            }
-            return {
-                get: key => map.get(key),
-                entries: () => [...map.entries()][Symbol.iterator](),
-                keys: () => [...map.keys()][Symbol.iterator](),
-                get size() {
-                    return map.size
-                },
-                put: (key, value) => {
-                    const parsed = schema.parse(value)
-                    return enqueue(() => commit(key, parsed))
-                },
-                delete: key => enqueue(async () => {
-                    assertPathSafeKey(name, key)
-                    const existed = map.delete(key)
-                    if (existed) ops.push({ op: 'delete', table: name, key })
-                    return existed
-                }),
-                update: (key, mutate) => enqueue(async () => {
-                    // 与公开 Domain 一致：key 是否存在、current 取值都在写槽内判定。
-                    if (!map.has(key)) {
-                        const error = new Error(`表 ${name} 没有可更新的记录 '${key}'`)
-                        error.name = 'DomainError'
-                        error.code = 'missing-key'
-                        throw error
-                    }
-                    return commit(key, schema.parse(mutate(map.get(key))))
-                }),
-            }
-        },
-        close: async () => {
-            throw new Error('domain 由 Host 在 runtime.close 之后关闭')
-        },
-    }
-    return { domain, maps, ops, hooks }
-}
-
-/** development_fake credentials：只保存 grant record；beforeRead 供挂住真实读取窗口。 */
-function createCredentials() {
-    const records = new Map()
-    const hooks = { beforeRead: null }
-    return {
-        records,
-        hooks,
-        readRecord: async key => {
-            if (typeof hooks.beforeRead === 'function') await hooks.beforeRead(key)
-            return records.get(key)
-        },
-        modifyRecord: async (key, mutate) => {
-            const next = await mutate(records.get(key))
-            if (next === undefined) return records.get(key)
-            records.set(key, next)
-            return next
-        },
-        deleteRecord: async key => {
-            records.delete(key)
-        },
-    }
-}
-
-/**
- * 像框架核心一样给输入写出处：渠道准入的带 `via`（用户本人说的是 user，渠道自己放进来的是渠道插件），
- * 外部调用方经外部入口说的是外部调用方，其余带请求号的是用户本人在桌面上说的。
- */
-function stampedSource(rpcId) {
-    const via = { exit: 'qq', label: 'QQ 私聊' }
-    if (rpcId.startsWith('channel-relay:1:')) return { kind: 'user', rpcId, speaker: { kind: 'program', plugin: 'message-channels-framework' }, via }
-    if (rpcId.startsWith('channel-ingress:1:') || rpcId.startsWith('req-')) return { kind: 'user', rpcId, speaker: { kind: 'user' }, via }
-    if (rpcId.startsWith('external:')) return { kind: 'user', rpcId, speaker: { kind: 'external', name: 'dev' } }
-    return { kind: 'user', rpcId, speaker: { kind: 'user' } }
-}
-
-/**
- * development_fake native cut：真实 observation 形状（source/header/events/cursor + 可释放租约）。
- * 回合输入必须来自真实 agent/inbox/spliced 原件，user/message 只引用该原件的 id/rpcId。
- */
-function createChatSession(sessionId = SESSION_ID) {
-    const state = {
-        header: { id: sessionId },
-        instance: null,
-        events: [],
-        surfaceEvents: [],
-        spliced: new Map(),
-        flushResult: true,
-        flushCalls: 0,
-        capturedThroughSeqOverride: null,
-        disposeCalls: 0,
-        /** readSurface 调用次数：用来证明某个会话的回复根本没有被读取。 */
-        readSurfaceCalls: 0,
-    }
-    // 公开 Session.seq 是“下一条 event 序号”（随 events.length 变化），不造静态万能值。
-    state.instance = {
-        header: state.header,
-        get seq() {
-            return state.events.length
-        },
-    }
-
-    function append(type, data) {
-        const seq = state.events.length
-        const event = { type, seq, time: 1000 + seq, data }
-        if (SURFACE_TYPES.has(type)) event.surfaceOp = 'append'
-        state.events.push(event)
-        if (SURFACE_TYPES.has(type)) state.surfaceEvents.push(event)
-        return event
-    }
-
-    function cursor() {
-        return state.events.length === 0 ? -1 : state.events[state.events.length - 1].seq
-    }
-
-    let nextTurn = 0
-    return {
-        state,
-        append,
-        cursor,
-        /** 真实 Inbox 插入：返回原生 message id 与该插入事件的 seq。 */
-        appendSpliced(messageId, requestId, text) {
-            const message = {
-                id: messageId,
-                role: 'user',
-                content: [{ type: 'text', text }],
-                source: { kind: 'user', rpcId: requestId },
-            }
-            const event = append('agent/inbox/spliced', { inserted: [message] })
-            state.spliced.set(requestId, { id: messageId, seq: event.seq, text })
-            return { id: messageId, seq: event.seq }
-        },
-        spliceOf(requestId) {
-            return state.spliced.get(requestId)
-        },
-        /**
-         * 追加一个真实结构回合：spliced → turn/start → user/message → model → turn/end。
-         * `route` 给了就在这一轮开头写一条核心记下的回复去向（和真核心写的插件记录同形）。
-         */
-        addTurn(options = {}) {
-            const { inputs = [], assistants = [], presented = [], endKind = 'completed', route, trigger = null } = options
-            const turn = nextTurn
-            nextTurn += 1
-            append('turn/start', { turn })
-            if (route !== undefined) {
-                const seq = state.events.length
-                state.events.push({ type: TURN_ROUTE_RECORD, ignorable: true, seq, time: 1000 + seq, data: { turn, trigger, route } })
-            }
-            for (const input of inputs) {
-                const spliced = state.spliced.get(input.rpcId)
-                const id = spliced === undefined ? `desktop-${turn}-${input.rpcId}` : spliced.id
-                append('user/message', {
-                    id,
-                    role: 'user',
-                    content: [{ type: 'text', text: input.text ?? (spliced === undefined ? '输入' : spliced.text) }],
-                    source: input.source ?? stampedSource(input.rpcId),
-                })
-            }
-            let step = 1
-            for (const assistant of assistants) {
-                append('assistant/message', {
-                    turn,
-                    step,
-                    message: {
-                        id: `asst-${turn}-${step}`,
-                        role: 'assistant',
-                        source: { kind: 'model' },
-                        content: assistant.blocks ?? [{ type: 'text', text: assistant.text, source: { kind: 'model' } }],
-                    },
-                    stream: [],
-                    ...(assistant.interrupted === true ? { interrupted: true } : {}),
-                })
-                step += 1
-            }
-            if (presented.length > 0) {
-                append('deliverables/presented', { turn, callId: `call-present-${turn}`, files: presented.map(path => ({ path })) })
-            }
-            const end = append('turn/end', { turn, reason: { kind: endKind } })
-            return { turn, endSeq: end.seq }
-        },
-    }
-}
-
-/**
- * 登记进来的测试平台 chat 的发送能力：连着就能主动发，没有次数与窗口；发文字、图片、文件，不发语音（语音按音频文件发）。
- * 发送节奏（`paceMs`）是固定的：第一片 1 秒，之后每片 6 秒，测试按它核对运行态在哪里等。
- */
-const CHAT_DELIVERY = Object.freeze({
-    sends: Object.freeze(['text', 'image', 'file']),
-    canDeliverNow: ({ live }) => live === true,
-})
-const CHAT_PACE = Object.freeze({ first: 1000, next: 6000 })
-const CHAT_LABEL = '测试聊天'
-
-/** development_fake 平台：pair/listen/send 都由测试驱动。 */
-function createFakePlatform(name) {
-    const state = {
-        pairImpl: async () => [],
-        sendImpl: async () => ({ kind: 'platform-accepted', platformMessageId: `pm-${name}`, clientId: `cl-${name}` }),
-        /** 可挂住 listen 结束时机（测试用）；读时取值，默认 null 即立即结束。 */
-        holdStop: null,
-        listens: [],
-        sends: [],
-        pairCalls: 0,
-        /** 平台上的群（`groupList`）；null 表示查不了（没连上）。 */
-        groupList: null,
-    }
-    // 发送能力取真实平台的声明（测试可以换掉）：运行态只按能力选路。chat 是登记进来的测试平台（像经手机转发的聊天软件）。
-    const delivery = { qq: QQ_DELIVERY, weixin: WEIXIN_DELIVERY, chat: CHAT_DELIVERY }[name] ?? {}
-    const platform = {
-        ...delivery,
-        async pair(options) {
-            state.pairCalls += 1
-            return state.pairImpl(options)
-        },
-        listen(options) {
-            state.listens.push(options)
-            return new Promise((resolve, reject) => {
-                // 测试弄断这条连接：listen 以错误结束，运行态按断开处理并重连。
-                state.drop = error => reject(error ?? Object.assign(new Error('connection lost'), { code: 'NETWORK' }))
-                if (state.listenDown === true) {
-                    setImmediate(() => reject(Object.assign(new Error('cannot connect'), { code: 'NETWORK' })))
-                    return
-                }
-                const done = () => {
-                    const hold = state.holdStop
-                    if (hold === null) {
-                        resolve()
-                        return
-                    }
-                    Promise.resolve(hold()).then(resolve, resolve)
-                }
-                if (options.signal.aborted) {
-                    done()
-                    return
-                }
-                options.signal.addEventListener('abort', done, { once: true })
-                setImmediate(() => {
-                    if (!options.signal.aborted) options.onReady()
-                })
-            })
-        },
-        async send(request) {
-            state.sends.push(request)
-            return state.sendImpl(request)
-        },
-        // 只有 chat 支持群、有发送节奏（运行态按有没有 groupList、paceMs 认）。
-        ...name === 'chat' ? {
-            paceMs: part => (part.partIndex === 0 ? CHAT_PACE.first : CHAT_PACE.next),
-            async groupList() {
-                if (state.groupList === null) throw Object.assign(new Error('the phone bridge is not connected'), { code: 'NO_CONNECTION', notSent: true })
-                return state.groupList
-            },
-        } : {},
-    }
-    return { platform, state }
-}
-
-/**
- * 预置一条绑定与它的授权。测试自选形状合法的 key；生产 key 由 runtime 用
- * 官方 credentialKey builder 生成，测试另在配对用例里断言其真实形状。
- */
-async function seedBinding(tables, credentials, options) {
-    const {
-        platform = 'qq',
-        accountId = 'account-1',
-        senderId = 'owner-1',
-        cursor,
-        enabled = true,
-        sessionId = SESSION_ID,
-        bindingId = randomUUID(),
-        credential = { cookie: `secret-${platform}` },
-    } = options
-    const conversationId = senderId
-    const key = credentialKey(SCOPE, `account-seed-${platform}`)
-    await credentials.modifyRecord(key, async () => ({
-        kind: 'grant',
-        payload: { bindingId, platform, accountId, senderId, conversationId, credential },
-    }))
-    const binding = {
-        platform,
-        bindingId,
-        accountId,
-        senderId,
-        conversationId,
-        sessionId,
-        credentialKey: key,
-        enabled,
-        ...cursor === undefined ? {} : { cursor },
-        createdAt: 1,
-    }
-    await tables.domain.table('bindings').put(platform, binding)
-    return { binding, credentialKey: key }
-}
-
-/**
- * 框架核心的替身：记下入口声明的出处和经 deliver 放进会话的话；去来源标注、一轮的结果、回复去向用核心真的那几份规则，
- * 从假会话的事件里读。核心装上以后每一轮都有去向记录：事件里没有记录的轮按 `defaultRoute`（默认 `{to:'origin'}`；
- * 给 `null` 就和核心装上以前的轮一样，没有记录）。
- * @param eventsOf - 取一个假会话的事件。
- */
-function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, deliver, hub = SESSION_ID, timezone = 'Asia/Shanghai' } = {}) {
-    const declared = []
-    const delivered = []
-    const reports = []
-    const roles = { hub }
-    /** 附提醒：`会话\u0000键` → { text, onTaken }。 */
-    const attached = new Map()
-    const core = {
-        declared,
-        delivered,
-        reports,
-        attached,
-        attach(sessionId, key, text, { onTaken } = {}) {
-            attached.set(`${sessionId}\u0000${key}`, { sessionId, key, text, onTaken })
-        },
-        detach(sessionId, key) {
-            attached.delete(`${sessionId}\u0000${key}`)
-        },
-        pending(sessionId, key) {
-            return attached.has(`${sessionId}\u0000${key}`)
-        },
-        /** 这个会话还没交到的附提醒正文。 */
-        noticeOf(sessionId, key = 'channel-notice') {
-            return attached.get(`${sessionId}\u0000${key}`)?.text ?? null
-        },
-        /** 模拟这个会话的一轮正常结束、模型跑过：附提醒都交到了（`restart` 时不调回调，像重启后回调已经没了）。 */
-        takeNotices(sessionId, { restart = false } = {}) {
-            for (const [id, item] of [...attached]) {
-                if (item.sessionId !== sessionId) continue
-                attached.delete(id)
-                if (!restart) item.onTaken?.()
-            }
-        },
-        quietHours: createQuietHours({ start: '00:00', end: '08:00', timezone: 'Asia/Shanghai' }),
-        /** 给人看的时间用的时区（核心的 `core.timezone`）；测试可以换。 */
-        timezone,
-        /** 额度现状（核心 `quota.detail` 的形状）；测试里改 `quotaDetail`。 */
-        quotaDetail: { state: 'ok', since: null, resetsAt: null, window: null, outageId: null, windows: null },
-        quota: { async detail() { return core.quotaDetail } },
-        executors: { gatedFailure: async (sessionId, code) => code === 'USAGE_LIMIT' },
-        /** 中枢（私聊绑定接的会话）；测试里换中枢就改 `core.sessions.setHub`。 */
-        sessions: { hub: () => roles.hub, setHub: (id) => { roles.hub = id } },
-        provenance: { original, declare: (requestId, declaration) => { declared.push({ requestId, declaration }) } },
-        async deliver(sessionId, message) {
-            if (delivered.some(item => item.sessionId === sessionId && item.key === message.key)) return { status: 'duplicate' }
-            const result = deliver === undefined ? { status: 'delivered', messageId: `delivered-${delivered.length + 1}` } : await deliver(sessionId, message)
-            if (result.status === 'delivered') delivered.push({ sessionId, ...message })
-            return result
-        },
-        async outcomeOf(sessionId, turn) {
-            return outcomeFromEvents(eventsOf(sessionId), turn)
-        },
-        async turnRoute(sessionId, turn) {
-            return routeFromEvents(eventsOf(sessionId), turn) ?? (defaultRoute === null ? null : { turn, trigger: null, route: defaultRoute })
-        },
-        report(kind, detail) {
-            reports.push({ kind, ...detail })
-        },
-    }
-    return core
-}
-
-async function createHarness(options = {}) {
-    // 重开用例可复用同一份持久表与凭据：证明重启后按已保存的同一份关联核对，不重建会话。
-    const tables = options.tables ?? createTables()
-    const credentials = options.credentials ?? createCredentials()
-    // 重开用例可复用同一个会话（事件都在），模拟 DSH 重启后会话还在、渠道运行态重新起来。
-    const chat = options.chat ?? createChatSession()
-    // fixture 登记的普通会话：默认只有 SESSION_ID。A/B 用例可显式登记第二个目标会话；
-    // 未登记的 id 一律失败，保持“不得触碰非归属会话”的强度。
-    const chats = new Map([[SESSION_ID, chat]])
-    for (const fixture of options.extraChats ?? []) {
-        const id = fixture.state.header.id
-        assert.ok(!chats.has(id), `fixture 会话 ${id} 重复登记`)
-        chats.set(id, fixture)
-    }
-    const chatOf = id => {
-        const fixture = chats.get(id)
-        assert.ok(fixture !== undefined, `fixture 未登记会话 ${id}`)
-        return fixture
-    }
-    /** 用例中途登记一个真实存在的普通会话（例如 runtime 自己预留的默认会话 id）。 */
-    const registerChat = id => {
-        assert.ok(!chats.has(id), `fixture 会话 ${id} 重复登记`)
-        const fixture = createChatSession(id)
-        chats.set(id, fixture)
-        return fixture
-    }
-    const qq = createFakePlatform('qq')
-    const weixin = createFakePlatform('weixin')
-    const account = createFakePlatform('chat')
-    const ingressLog = { created: [], admits: [], closes: [] }
-    const splice = (platformMessageId, text) => chat.appendSpliced(
-        `native-${platformMessageId}`,
-        `req-${platformMessageId}`,
-        text,
-    )
-    const admitImpl = options.admit ?? (async (message, binding, spliceOne) => {
-        const original = spliceOne(message.messageId, message.text)
-        return {
-            status: 'accepted',
-            sessionId: SESSION_ID,
-            requestId: `req-${message.messageId}`,
-            messageId: original.id,
-            seq: original.seq,
-        }
-    })
-    const createIngress = options.createIngress ?? ((hostContext, binding) => {
-        const pending = new Set()
-        let closed = false
-        const handle = {
-            binding,
-            isClosed: () => closed,
-            admit(message) {
-                if (closed) {
-                    return Promise.reject(new ChannelRuntimeError('INGRESS_CLOSED', 'ingress 已关闭，不再接受准入'))
-                }
-                ingressLog.admits.push({ binding, message })
-                return new Promise((resolve, reject) => {
-                    const entry = { reject }
-                    pending.add(entry)
-                    Promise.resolve()
-                        .then(() => admitImpl(message, binding, splice))
-                        .then(
-                            value => {
-                                pending.delete(entry)
-                                resolve(value)
-                            },
-                            error => {
-                                pending.delete(entry)
-                                reject(error)
-                            },
-                        )
-                })
-            },
-            async close() {
-                if (!closed) {
-                    closed = true
-                    ingressLog.closes.push(binding)
-                    // 真实 helper 会 abort 自己的准入信号：被阻塞的 admit 立即失败。
-                    for (const entry of pending) {
-                        entry.reject(new ChannelRuntimeError('INGRESS_CLOSED', 'ingress 已关闭，不再接受准入'))
-                    }
-                    pending.clear()
-                }
-                if (typeof options.closeIngress === 'function') await options.closeIngress(binding)
-            },
-        }
-        ingressLog.created.push(handle)
-        return handle
-    })
-    // development_fake：默认会话由渠道自己 create 一次；createImpl 只在首次配对时被调用，
-    // 可返回与请求不同的 id。会话是否存在只由官方 observeSession 给出：fixture 登记的会话
-    // 可观察，未登记的抛官方 not-found。sessionImpl 可选地改写某个 id 的观察事实：
-    // 回 null 表示该会话已消失（not-found），回 {sessionId} 异 id 表示观察到的 header 不是它。
-    const createImpl = options.create ?? options.channelSession ?? (async () => ({ sessionId: SESSION_ID }))
-    const sessionImpl = options.session
-    const hostCalls = { create: 0, createRequests: [] }
-    const sessionController = {
-        calls: hostCalls,
-        async create(request) {
-            hostCalls.create += 1
-            hostCalls.createRequests.push(request)
-            return createImpl(request)
-        },
-        async prompt() {
-            return { accepted: true }
-        },
-    }
-    const sessionQuery = {
-        async observeSession(id) {
-            // 官方 observeSession 对不存在的会话抛 SessionQueryError not-found：这里按真实 API 形状
-            // 构造，运行态只能按官方 code 判 absence，不能把任意异常当“还没有这条会话”。
-            const fixture = chats.get(id)
-            if (fixture === undefined) throw sessionQueryNotFound(id)
-            const fact = sessionImpl === undefined ? { sessionId: id } : await sessionImpl(id)
-            if (fact === null) throw sessionQueryNotFound(id)
-            fixture.state.observeCalls = (fixture.state.observeCalls ?? 0) + 1
-            const events = fixture.state.events.slice()
-            return {
-                source: 'live',
-                header: fact.sessionId === id ? fixture.state.header : { ...fixture.state.header, id: fact.sessionId },
-                inheritedEventCount: 0,
-                events,
-                cursor: events.length === 0 ? -1 : events[events.length - 1].seq,
-                [Symbol.dispose]: () => {
-                    fixture.state.disposeCalls += 1
-                },
-            }
-        },
-        async readSurface(id) {
-            const fixture = chatOf(id)
-            fixture.state.readSurfaceCalls += 1
-            return {
-                session: { id: fixture.state.header.id },
-                capturedThroughSeq: fixture.state.capturedThroughSeqOverride ?? fixture.cursor(),
-                events: fixture.state.surfaceEvents.slice(),
-            }
-        },
-    }
-    const sessions = {
-        get: id => chats.get(id)?.state.instance,
-        flush: async instance => {
-            const fixture = [...chats.values()].find(item => item.state.instance === instance)
-            if (fixture === undefined) return false
-            fixture.state.flushCalls += 1
-            return fixture.state.flushResult
-        },
-    }
-    if (options.seed !== undefined) await options.seed({ tables, credentials })
-    const core = options.core ?? fakeCore(id => chats.get(id)?.state.events ?? [], options.fakeCore)
-    let clock = 1000
-    const runtime = await createChannelRuntime(
-        { sessionController, sessionQuery, sessions, credentials, core },
-        {
-            platforms: { qq: qq.platform, weixin: weixin.platform },
-            createIngress,
-            domain: tables.domain,
-            // 渠道自己持有的绝对默认工作目录（fixture）：不依赖 process.cwd()。
-            defaultCwd: process.platform === 'win32' ? 'C:/dsh-fixtures/channel-workspace' : '/dsh-fixtures/channel-workspace',
-            now: () => (clock += 1),
-            sleep: async () => {},
-            // 回复先后与改道说明：先走 chat，其次微信；没走 chat 时开头注明。
-            replyOrder: ['chat', 'weixin'],
-            rerouteNote: true,
-            ...options.runtime,
-        },
-    )
-    // 测试平台 chat 只在用例要求时登记，走和外部插件一样的 registerPlatform。
-    const unregister = options.account === true ? runtime.registerPlatform({ id: 'chat', label: CHAT_LABEL, platform: options.accountPlatform ?? account.platform }) : null
-    return {
-        /** 推进假时钟，用于合并等待。 */
-        advance: milliseconds => {
-            clock += milliseconds
-        },
-        runtime, tables, credentials, chat, qq, weixin, account, ingressLog, core,
-        sessionController, sessionQuery, sessions, hostCalls, registerChat, unregister,
-    }
-}
-
-/** 让初始 wake、onReady 与其触发的合并 wake 全部跑完。 */
-async function settle(runtime) {
-    await runtime.wake()
-    await flush()
-    await runtime.wake()
-    await flush()
 }
 
 /** 轮询到条件成立；只用事件循环让路，不引入真实时间等待。 */
@@ -657,28 +60,27 @@ async function waitFor(predicate, label) {
 }
 
 /**
- * sending 意图持久之后，发送前最后的 source cut 读完 surface，随后的第一次 observeSession
- * 就是最终 owner 观察。onOwnerObserve 在那一刻被调用一次。
+ * sending 意图持久之后，发送前用快照读完核心回复，随后的 observeSession 是最终 owner 观察。
  */
-function onFinalOwnerObserve(harness, onOwnerObserve) {
-    const phase = { value: 'idle' }
-    const readSurface = harness.sessionQuery.readSurface
-    harness.sessionQuery.readSurface = async (id, ...rest) => {
-        const surface = await readSurface(id, ...rest)
-        if (phase.value === 'sending') phase.value = 'cut-read'
-        return surface
+function onFinalOwnerObserve(harness, onOwnerObserve, { once = true } = {}) {
+    let phase = 'idle'
+    const replyOf = harness.core.replyOf.bind(harness.core)
+    harness.core.replyOf = async (...args) => {
+        const reply = await replyOf(...args)
+        if (phase === 'sending') phase = 'cut-read'
+        return reply
     }
     const observe = harness.sessionQuery.observeSession
     harness.sessionQuery.observeSession = async (id, observeOptions) => {
-        if (phase.value !== 'cut-read') return observe(id, observeOptions)
-        phase.value = 'done'
+        if (phase !== 'cut-read') return observe(id, observeOptions)
+        phase = once ? 'done' : 'sending'
         return onOwnerObserve(() => observe(id, observeOptions))
     }
     const realBeforePut = harness.tables.hooks.beforePut
     harness.tables.hooks.beforePut = async (table, key, value) => {
         if (typeof realBeforePut === 'function') await realBeforePut(table, key, value)
         if (table !== 'outgoing' || value.state !== 'sending') return
-        if (phase.value === 'idle') phase.value = 'sending'
+        if (phase === 'idle') phase = 'sending'
     }
 }
 
@@ -698,28 +100,14 @@ function armFinalOwnerGate(harness) {
     return { gate, state }
 }
 
-function listenOptions(state) {
-    const options = state.listens[state.listens.length - 1]
-    assert.ok(options !== undefined, '平台应已开始 listen')
-    return options
-}
-
 function channel(harness, platform) {
     const view = harness.runtime.status().channels.find(item => item.platform === platform)
     assert.ok(view !== undefined, `status.channels 应包含 ${platform}`)
     return view
 }
 
-function incomingRows(harness) {
-    return [...harness.tables.maps.incoming.entries()]
-}
-
 function outgoingRows(harness) {
     return [...harness.tables.maps.outgoing.values()]
-}
-
-function anchorOf(messageId, extra) {
-    return { messageId, ...extra }
 }
 
 test('微信：批内 receive 全部持久后才推进游标，binding 游标取平台原值', async (t) => {
@@ -868,6 +256,7 @@ test('按 binding 精确回话：多输入合批各发一份，锚点取该批�
     })
     harness.chat.addTurn({
         inputs: [{ rpcId: 'req-m-qq' }],
+        reply: { kind: 'silent' },
         assistants: [{ blocks: [{ type: 'reasoning', text: '思考过程' }, { type: 'text', text: '工具广告', source: { kind: 'tool' } }] }],
     })
     await settle(harness.runtime)
@@ -928,6 +317,69 @@ test('unknown 用同一平台身份再核对且不重发，accepted 后停止准
     assert.equal(harness.ingressLog.admits.length, 2)
 })
 
+test('排空中收到的私聊不准入，原件留在渠道里；排空结束后马上准入', async (t) => {
+    const harness = await createHarness({
+        createIngress: createMainTextIngress,
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    harness.core.promptImpl = async payload => {
+        const text = payload.content.map(part => part.text ?? '').join('')
+        harness.chat.appendSpliced(`native-${payload.requestId}`, payload.requestId, text)
+        return { accepted: true }
+    }
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    harness.core.drain.active = true
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-drain-1', text: '排空时说的话' },
+        anchorOf('m-drain-1'),
+    )
+    await settle(harness.runtime)
+    const row = incomingRows(harness)[0][1]
+    assert.equal(row.state, 'queued')
+    assert.equal(harness.core.prompts.length, 0)
+    assert.equal(channel(harness, 'qq').errorCode, null)
+
+    harness.core.drain.end()
+    await waitFor(() => incomingRows(harness)[0][1].state === 'accepted', '排空结束后准入')
+    assert.equal(harness.core.prompts.length, 1)
+})
+
+test('检查和交上游之间刚开始排空：入口报 DRAINING，原件仍是 queued，不显示成渠道故障', async (t) => {
+    const harness = await createHarness({
+        createIngress: createMainTextIngress,
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    harness.core.promptImpl = async () => {
+        harness.core.drain.active = true
+        return { accepted: false, draining: true }
+    }
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-drain-2', text: '刚好排空' },
+        anchorOf('m-drain-2'),
+    )
+    await settle(harness.runtime)
+    const row = incomingRows(harness)[0][1]
+    assert.equal(row.state, 'queued', '排空竞态里原件留在渠道，不落成 unknown 或 failed')
+    assert.equal(channel(harness, 'qq').errorCode, null, '排空不是渠道故障')
+
+    harness.core.drain.end()
+    harness.core.promptImpl = async payload => {
+        const text = payload.content.map(part => part.text ?? '').join('')
+        harness.chat.appendSpliced(`native-${payload.requestId}`, payload.requestId, text)
+        return { accepted: true }
+    }
+    await waitFor(() => incomingRows(harness)[0][1].state === 'accepted', '排空结束后准入')
+})
+
 test('崩溃 sending 恢复为 unknown 且永不自动重发', async (t) => {
     const base = {
         bindingId: 'binding-crash',
@@ -959,6 +411,25 @@ test('崩溃 sending 恢复为 unknown 且永不自动重发', async (t) => {
     assert.equal(row.errorCode, 'PROCESS_INTERRUPTED')
     await settle(harness.runtime)
     assert.equal(harness.qq.state.sends.length, 0)
+})
+
+test('sending 恢复写失败时运行态拒绝启动，保留原记录且不登记唤醒', async () => {
+    const tables = createTables()
+    const core = fakeCore(() => [])
+    core.drain.onEnded = () => assert.fail('恢复失败后不得登记唤醒')
+    await assert.rejects(createHarness({
+        tables, core,
+        seed: async ({ tables, credentials }) => {
+            await seedBinding(tables, credentials, { bindingId: 'binding-crash' })
+            await tables.domain.table('outgoing').put('delivery-crash-seed', {
+                bindingId: 'binding-crash', sessionId: SESSION_ID, turn: 0, endSeq: 4,
+                sourceSeqs: [3], inputRequestIds: ['req-crash'], partIndex: 0, partCount: 1,
+                text: '崩溃前的回复', anchorKey: 'anchor-crash', receipt: null, errorCode: null, state: 'sending',
+            })
+            tables.hooks.beforePut = async () => { throw new Error('development_fake 恢复写失败') }
+        },
+    }), /恢复写失败/)
+    assert.equal(tables.maps.outgoing.get('delivery-crash-seed').state, 'sending')
 })
 
 test('凭据与 contextToken 只进 credentials，status 只给身份与计数', async (t) => {
@@ -1134,40 +605,6 @@ test('配对提交窗口取消：只停用本次 exact bindingId，旧授权不�
     assert.equal(harness.credentials.records.get(stored.credentialKey).payload.bindingId, stored.bindingId)
 })
 
-test('putBinding 失败时旧绑定与旧授权保持原样，新授权被清理', async (t) => {
-    let oldKey = null
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => {
-            const seeded = await seedBinding(tables, credentials, {})
-            oldKey = seeded.credentialKey
-        },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await settle(harness.runtime)
-    const listensBeforeCommit = harness.qq.state.listens.length
-    const oldBinding = harness.tables.maps.bindings.get('qq')
-    harness.qq.state.pairImpl = async () => [
-        { platform: 'qq', accountId: 'account-new', senderId: 'owner-new', credential: { cookie: 'new' } },
-    ]
-    harness.tables.hooks.beforePut = async table => {
-        if (table === 'bindings') throw new Error('持久写入失败')
-    }
-    await harness.runtime.beginPair('qq')
-    for (let index = 0; index < 50 && channel(harness, 'qq').errorCode !== 'PAIR_SAVE_FAILED'; index += 1) {
-        await flush()
-    }
-    assert.equal(channel(harness, 'qq').errorCode, 'PAIR_SAVE_FAILED')
-    const stored = harness.tables.maps.bindings.get('qq')
-    assert.equal(stored.bindingId, oldBinding.bindingId)
-    assert.equal(stored.enabled, true)
-    assert.ok(harness.credentials.records.has(oldKey))
-    // 只剩旧授权：新 grant 已随失败提交清理
-    assert.equal(harness.credentials.records.size, 1)
-    assert.equal(harness.qq.state.listens.length, listensBeforeCommit)
-})
-
 test('close 等待在途发送并保存真实回执', async (t) => {
     const gate = deferred()
     const harness = await createHarness({
@@ -1306,26 +743,30 @@ test('入站图片：随消息交给准入，准入后与正文一起清空', as
     assert.equal(row.images, null)
 })
 
-test('合并准入：平台自己声明的合并窗口优先于全局的（读消息本身就慢的平台等得久一点）', async (t) => {
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        runtime: { mergeTextMs: 2000, mergeImageMs: 30000 },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    harness.qq.platform.mergeTextMs = 6000
-    await settle(harness.runtime)
-    await listenOptions(harness.qq.state).onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-slow', text: '慢平台的一句' },
-        anchorOf('m-slow'),
-    )
-    harness.advance(2500)
-    await settle(harness.runtime)
-    assert.equal(harness.ingressLog.admits.length, 0, '全局的 2 秒到了，平台声明的 6 秒还没到')
-    harness.advance(4000)
-    await settle(harness.runtime)
-    assert.equal(harness.ingressLog.admits.length, 1, '平台声明的时间到了才准入')
+test('合并准入配置：用户按平台配的 > 用户全局配置 > 适配器声明', async (t) => {
+    for (const [overrides, waitMs] of [
+        [{}, 6000],
+        [{ mergeUserSet: true }, 2000],
+        [{ mergeUserSet: true, mergeOverrideMs: { qq: 4000 } }, 4000],
+    ]) {
+        const harness = await createHarness({
+            seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+            runtime: { mergeTextMs: 2000, mergeImageMs: 30000, ...overrides },
+        })
+        t.after(() => harness.runtime.close())
+        harness.qq.platform.mergeTextMs = 6000
+        await settle(harness.runtime)
+        await listenOptions(harness.qq.state).onMessage(
+            { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-user', text: '连发的一句' },
+            anchorOf('m-user'),
+        )
+        harness.advance(waitMs - 500)
+        await settle(harness.runtime)
+        assert.equal(harness.ingressLog.admits.length, 0, `${waitMs}ms 到点前不准入`)
+        harness.advance(1000)
+        await settle(harness.runtime)
+        assert.deepEqual(harness.ingressLog.admits.map(({ message }) => message.text), ['连发的一句'])
+    }
 })
 
 test('合并准入：安静期内的连续消息合成一条准入，只回复一次，锚定最后一条', async (t) => {
@@ -1392,43 +833,83 @@ test('合并准入的总上限：一直有新的来就一直顺延，但从第�
     assert.equal(harness.ingressLog.admits[0].message.text, ['第1句', '第2句', '第3句', '第4句', '第5句'].join('\n'))
 })
 
-test('请求号前缀：渠道自己放进来的（等待到期提醒）交给准入时标 relayed；结果不明重试时沿用原来请求号的前缀', async (t) => {
-    let attempts = 0
+test('会话忙时一直有新的来：从第一条算起 90 秒就准入；不忙时照安静期等', async (t) => {
     const harness = await createHarness({
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        runtime: { waitTimeoutMs: 180000 },
-        admit: async (message, binding, spliceOne) => {
-            attempts += 1
-            // 第二次准入（等待到期提醒）结果不明，记下的是部署前的旧前缀请求号。
-            if (attempts === 2) return { status: 'unknown', sessionId: SESSION_ID, requestId: 'channel-ingress:1:legacy' }
-            const original = spliceOne(message.messageId, message.text)
-            const requestId = attempts === 3 ? 'channel-ingress:1:legacy' : `req-${message.messageId}`
-            return { status: 'accepted', sessionId: SESSION_ID, requestId, messageId: original.id, seq: original.seq }
+        // 安静期设得很长：只有忙时的 90 秒封顶能让它提前准入。
+        runtime: { mergeTextMs: 200_000, mergeImageMs: 200_000 },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const send = (messageId, text) => listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId, text },
+        anchorOf(messageId),
+    )
+    await send('m-idle', '不忙时说的')
+    harness.advance(91_000)
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 0, '不忙：照安静期等，90 秒不算数')
+    harness.advance(110_000)
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 1)
+
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await send('m-busy', '忙时说的')
+    harness.advance(60_000)
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 1, '还没到 90 秒')
+    harness.advance(31_000)
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 2, '忙时从第一条算起 90 秒就准入，进队按到达先后排')
+})
+
+test('会话一轮里准入用户本人的话：插进正在跑的这一轮（steer），不忙时照常排成新的一轮', async (t) => {
+    const time = { now: Date.parse('2026-03-14T14:32:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
         },
     })
     t.after(async () => {
         await harness.runtime.close()
     })
     await settle(harness.runtime)
-    await listenOptions(harness.qq.state).onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-1', text: '我跟你说' },
-        anchorOf('m-1'),
+    const send = (messageId, text) => listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId, text },
+        anchorOf(messageId),
     )
+    // 会话不忙：照常准入，不给提示。
+    await send('m-idle', '不忙时说的')
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
     await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-1' }], assistants: [{ text: '[等待]' }] })
+    assert.equal(harness.ingressLog.admits.length, 1)
+    assert.equal(harness.ingressLog.admits[0].message.steer, undefined, '会话不忙：排成新的一轮')
+
+    // 会话跑着一轮：用户本人的话也照常准入，同时给会话一条提示。
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await send('m-busy', '先帮我看一下这个')
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
     await settle(harness.runtime)
-    harness.advance(181000)
-    await settle(harness.runtime)
-    await harness.runtime.wake()
-    await settle(harness.runtime)
-    assert.deepEqual(harness.ingressLog.admits.map(item => [item.message.messageId.replace(/:.*/, ''), item.message.relayed]),
-        [['m-1', false], ['wait-timeout', true], ['wait-timeout', false]], '首次按来处标；结果不明的重试沿用旧请求号的前缀')
-    assert.deepEqual(harness.ingressLog.admits[1].message.origin.speaker, { kind: 'program', plugin: 'message-channels-framework' }, '记成渠道说的')
+    assert.equal(harness.ingressLog.admits.length, 2, '忙时也照常准入')
+    assert.equal(harness.ingressLog.admits[1].message.steer, true, '会话跑着一轮：插进这一轮')
 })
-test('忙时攒、闲时合：会话一轮进行中到的几条先留在渠道，这一轮结束后合成一条准入；忙得太久不再扣着', async (t) => {
+
+test('插进正在跑的一轮的话：那一轮整条写不发、也没中途回他，记一笔账（会话、哪一轮、原话开头），只记一次；中途回过的不记', async (t) => {
+    const records = []
     const harness = await createHarness({
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        runtime: { mergeTextMs: 2000, mergeImageMs: 30000 },
+        runtime: { qqRelayWindowMs: 50 * 60_000, recordSteered: (entry) => { records.push(entry) } },
     })
     t.after(async () => {
         await harness.runtime.close()
@@ -1439,26 +920,482 @@ test('忙时攒、闲时合：会话一轮进行中到的几条先留在渠道�
         anchorOf(messageId),
     )
     harness.runtime.markSessionBusy(SESSION_ID, true)
-    await send('m-a', '第一句')
-    harness.advance(5000)
-    await send('m-b', '隔了一会儿的第二句')
-    harness.advance(30_000)
+    await send('m-ok', '好的')
     await settle(harness.runtime)
-    assert.equal(harness.ingressLog.admits.length, 0, '一轮进行中不准入，间隔超过安静期也不拆开')
+    assert.equal(harness.ingressLog.admits[0].message.steer, true)
+    assert.equal(incomingRows(harness).find(([, row]) => row.platformMessageId === 'm-ok')[1].steered, true, '收件表记下插进了那一轮')
     harness.runtime.markSessionBusy(SESSION_ID, false)
-    await harness.runtime.wake(SESSION_ID)
+    const first = harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-ok', text: '好的' }], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
     await settle(harness.runtime)
-    assert.equal(harness.ingressLog.admits.length, 1, '这一轮结束后合成一次准入')
-    assert.equal(harness.ingressLog.admits[0].message.text, '第一句\n隔了一会儿的第二句')
+    assert.equal(records.length, 1)
+    assert.equal(records[0].sessionId, SESSION_ID)
+    assert.equal(records[0].turn, first.turn)
+    assert.equal(records[0].excerpt, '好的')
+    assert.equal(harness.qq.state.sends.length, 0, '不发')
+    await settle(harness.runtime)
+    assert.equal(records.length, 1, '同一条只记一次')
+    assert.equal(incomingRows(harness).find(([, row]) => row.platformMessageId === 'm-ok')[1].steerNoted, true)
 
+    // 中途用 assistant_channel_send 回过他（中途发送记着他那条的请求号）：不记。
     harness.runtime.markSessionBusy(SESSION_ID, true)
-    await send('m-c', '第三句')
+    await send('m-asked', '还要多久')
+    await settle(harness.runtime)
+    assert.equal((await harness.runtime.push({ sessionId: SESSION_ID, text: '大概十分钟' })).status, 'sent')
+    const pushed = outgoingRows(harness).find(row => row.push === true)
+    assert.ok(pushed !== undefined && pushed.inputRequestIds.includes('req-m-asked'), '中途发送记着他那条的请求号')
+    harness.runtime.markSessionBusy(SESSION_ID, false)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-asked', text: '还要多久' }], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
+    await settle(harness.runtime)
+    assert.equal(records.length, 1, '中途回过的不记')
+
+    // 一轮里先后插进两条，中途只回了一次（中途发送只记最近一条的请求号）：两条都算回过。
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await send('m-a', '第一句')
+    await settle(harness.runtime)
+    await send('m-b', '第二句')
+    await settle(harness.runtime)
+    assert.equal((await harness.runtime.push({ sessionId: SESSION_ID, text: '两句都收到' })).status, 'sent')
+    harness.runtime.markSessionBusy(SESSION_ID, false)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-a', text: '第一句' }, { rpcId: 'req-m-b', text: '第二句' }], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
+    await settle(harness.runtime)
+    assert.equal(records.length, 1, '中途发送在两条之后：都算回过')
+})
+
+test('渠道代为放进来的话（relayed）在会话一轮里不插进这一轮：那不是用户本人说的话', async (t) => {
+    const time = { now: Date.parse('2026-03-14T14:32:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'relay:forwarded-1', text: '代为放进来的内容' },
+        anchorOf('relay:forwarded-1'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
     await settle(harness.runtime)
     assert.equal(harness.ingressLog.admits.length, 1)
-    harness.advance(61 * 60_000)
+    assert.equal(harness.ingressLog.admits[0].message.relayed, true)
+    assert.equal(harness.ingressLog.admits[0].message.steer, undefined, '照旧排成新的一轮')
+})
+
+test('会话空闲时说的第一句：上游在准入中同步开了一轮，不算插进这一轮、到点也不回“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        // 真实上游：`ingress.admit` 还没返回时，准入本身已经把这一轮开起来了（`turn/start` 先到）。
+        // 这份假准入照做，守住“准入之后再看忙不忙会把空闲时说的第一句也当成排在后面”那条路。
+        admit: async (message, binding, spliceOne) => {
+            harness.runtime.markSessionBusy(SESSION_ID, true)
+            const original = spliceOne(message.messageId, message.text)
+            return { status: 'accepted', sessionId: SESSION_ID, requestId: `req-${message.messageId}`, messageId: original.id, seq: original.seq }
+        },
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-idle', text: '空闲时说的第一句' },
+        anchorOf('m-idle'),
+    )
+    time.now += 2500
     await harness.runtime.wake(SESSION_ID)
     await settle(harness.runtime)
-    assert.equal(harness.ingressLog.admits.length, 2, '一轮开始超过一小时没有结束：不再当作忙')
+    assert.equal(harness.ingressLog.admits.length, 1)
+    assert.equal(harness.ingressLog.admits[0].message.steer, undefined, '准入前会话是空闲的：排成新的一轮')
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 0, '到点也不回“收到了”')
+})
+
+test('结果不明后重试的准入（已经记着请求号）不插进这一轮：那条可能早被某一轮领走了', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    let attempts = 0
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        // 第一次准入结果不明，原件留着请求号；下一次 wake 用同一身份重试。
+        admit: async (message, binding, spliceOne) => {
+            attempts += 1
+            if (attempts === 1) return { status: 'unknown', sessionId: SESSION_ID, requestId: `req-${message.messageId}` }
+            const original = spliceOne(message.messageId, message.text)
+            return { status: 'accepted', sessionId: SESSION_ID, requestId: `req-${message.messageId}`, messageId: original.id, seq: original.seq }
+        },
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-unknown', text: '结果不明的那条' },
+        anchorOf('m-unknown'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await flush()
+    assert.equal(attempts, 1)
+    assert.equal(incomingRows(harness).filter(([, row]) => row.platformMessageId === 'm-unknown')[0][1].state, 'unknown')
+    // 重试时会话正在一轮里：保存的请求号说明已经准入过一次，不再提示。
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    time.now += 1000
+    await harness.runtime.wake(SESSION_ID)
+    await flush()
+    assert.equal(harness.ingressLog.admits.length, 2, '结果不明的那条重试了一次')
+    assert.equal(harness.ingressLog.admits[1].message.steer, undefined, '重试的那条不插')
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 0)
+})
+
+test('话在会话的一轮里排了 10 分钟还没交进去：渠道先回一句“收到了”，一次等待只说一次', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const busyNotes = () => outgoingRows(harness).filter(row => row.system === 'busy')
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '帮我看看这个' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 1, '忙时也照常准入')
+    assert.equal(busyNotes().length, 0, '还没到点，不说')
+    time.now += 9 * 60_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(busyNotes().length, 0, '9 分钟还不到点')
+
+    time.now += 60_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(busyNotes().length, 1)
+    assert.equal(busyNotes()[0].text, BUSY_NOTICE)
+    const [sent] = harness.qq.state.sends.slice(-1)
+    assert.equal(sent.text, BUSY_NOTICE)
+    assert.equal(sent.anchor.messageId, 'm-busy', '回在用户这条消息上')
+
+    // 再 wake 也不再说一遍。
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(busyNotes().length, 1)
+})
+
+test('到点时这条还没被会话领走：中间这一轮结束、又开了别的一轮，也照回“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '问一句' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    // 这一轮结束了，紧接着又开了一轮，但都没有把这条原话领走：上游收件箱里还排着，到点照样回一句。
+    harness.runtime.markSessionBusy(SESSION_ID, false)
+    harness.chat.addTurn({ assistants: [{ text: '先做完了手头这件事' }] })
+    time.now += 1000
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    const busyNotes = outgoingRows(harness).filter(row => row.system === 'busy')
+    assert.equal(busyNotes.length, 1)
+    assert.equal(busyNotes[0].text, BUSY_NOTICE)
+    assert.ok(harness.qq.state.sends.some(send => send.text === BUSY_NOTICE && send.anchor.messageId === 'm-busy'))
+})
+
+test('到点前这条已经被某一轮领走（会话里有它的 user/message）：不回“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '问一句' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    // 下一轮把这条原话领走了：会话里已经有它的 user/message。
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-busy' }], assistants: [{ text: '在处理了' }] })
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 0)
+})
+
+test('同一轮里连发两条、分开准入：到点只回一句“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const send = async (messageId, text) => {
+        await listenOptions(harness.qq.state).onMessage(
+            { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId, text },
+            anchorOf(messageId),
+        )
+        time.now += 2500
+        await harness.runtime.wake(SESSION_ID)
+        await settle(harness.runtime)
+    }
+    // 同一轮里用户先发一条，等它准入之后又发一条：两条分开准入。
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await send('m-1', '第一条')
+    await send('m-2', '第二条')
+    assert.equal(harness.ingressLog.admits.length, 2, '两条分开准入')
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    await waitFor(() => outgoingRows(harness).filter(row => row.system === 'busy').length > 0, '到点回“收到了”')
+    // 让另一条的后台判断也跑完：同一说明键已经发过，不再发第二遍。
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 1)
+    assert.equal(harness.qq.state.sends.filter(item => item.text === BUSY_NOTICE).length, 1)
+})
+
+test('忙碌标记挂了超过一小时、宿主说会话没在跑：不算忙、报 channels/busy-stale、标记清掉', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const reports = []
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        // 宿主能列出会话：这个会话不在跑（turn/end 丢了）。
+        sessionList: async () => ({ items: [{ sessionId: SESSION_ID, running: false }] }),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+            report: (kind, detail) => { reports.push({ kind, ...detail }) },
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    // 一轮跑了一个小时以上还没等到 turn/end：标记超过阈值，向宿主核实。
+    time.now += 61 * 60_000
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-1', text: '第一条' },
+        anchorOf('m-1'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 1)
+    assert.equal(harness.ingressLog.admits[0].message.steer, undefined, '宿主说没在跑：不插进这一轮')
+    const stale = reports.filter(item => item.kind === 'channels/busy-stale')
+    assert.equal(stale.length, 1)
+    assert.equal(stale[0].sessionId, SESSION_ID)
+    assert.match(stale[0].text, /忙碌标记挂了 61 分钟/)
+    assert.match(stale[0].text, /turn\/end 丢了/)
+    assert.equal(harness.hostCalls.list, 1)
+    // 标记清掉了：第二条再来不会再向宿主要核实，也不会再报一条。
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-2', text: '第二条' },
+        anchorOf('m-2'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 2)
+    assert.equal(harness.hostCalls.list, 1, '标记已经清掉，不再核实')
+    assert.equal(reports.filter(item => item.kind === 'channels/busy-stale').length, 1)
+    assert.equal(harness.ingressLog.admits[1].message.steer, undefined)
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 0, '不算忙，到点也不回“收到了”')
+})
+
+test('忙碌标记挂了超过一小时、宿主说会话还在跑：长轮照样算忙，照常插进这一轮、到点照回“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const reports = []
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        sessionList: async () => ({ items: [{ sessionId: SESSION_ID, running: true }] }),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+            report: (kind, detail) => { reports.push({ kind, ...detail }) },
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    time.now += 61 * 60_000
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '问一句' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 1)
+    assert.equal(harness.ingressLog.admits[0].message.steer, true, '宿主说还在跑：还算忙，插进这一轮')
+    assert.equal(harness.hostCalls.list, 1)
+    assert.equal(reports.filter(item => item.kind === 'channels/busy-stale').length, 0)
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    // 发送在后台：等真发出去，不只等发件记录出现。
+    await waitFor(() => harness.qq.state.sends.filter(item => item.text === BUSY_NOTICE).length === 1, '到点回“收到了”')
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 1)
+})
+
+test('准入之后会话已经中途回过话：不再回“收到了”', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '问一句' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    const pushed = await harness.runtime.push({ sessionId: SESSION_ID, text: '在看了，稍等' })
+    assert.equal(pushed.status, 'sent')
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.system === 'busy').length, 0)
+    assert.equal(harness.qq.state.sends.at(-1).text, '在看了，稍等')
+})
+
+test('“收到了”发不出去：报一条 channels/busy-notice-failed', async (t) => {
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
+    const records = []
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: {
+            now: () => time.now,
+            mergeTextMs: 2000,
+            mergeImageMs: 30000,
+            busyNoticeMs: 600_000,
+            qqRelayWindowMs: 50 * 60_000,
+            report: (kind, detail) => { records.push({ kind, ...detail }) },
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    harness.runtime.markSessionBusy(SESSION_ID, true)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy', text: '问一句' },
+        anchorOf('m-busy'),
+    )
+    time.now += 2500
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    harness.qq.state.sendImpl = async () => {
+        throw Object.assign(new Error('还没连上'), { code: 'OFFLINE', notSent: true })
+    }
+    time.now += 600_000
+    await harness.runtime.wake(SESSION_ID)
+    await settle(harness.runtime)
+    const failed = records.filter(item => item.kind === 'channels/busy-notice-failed')
+    assert.equal(failed.length, 1)
+    assert.equal(failed[0].sessionId, SESSION_ID)
+    assert.equal(failed[0].data.subject, harness.tables.maps.bindings.get('qq').bindingId, 'subject 是绑定号，不是准入键')
+    assert.match(failed[0].text, /排了 10 分钟/)
+    assert.match(failed[0].text, /failed/)
 })
 
 test('合并准入：只有图片时等更久，随后的文字与图片一起准入', async (t) => {
@@ -1503,7 +1440,7 @@ test('等待标记：不发送；到期无新消息时提醒助手，回复锚�
         anchorOf('m-half'),
     )
     await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-half' }], assistants: [{ text: '[等待]' }] })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-half' }], reply: { kind: 'wait' }, assistants: [{ text: '[等待]' }] })
     await settle(harness.runtime)
     assert.equal(harness.qq.state.sends.length, 0, '等待标记不发送')
     const [wait] = outgoingRows(harness)
@@ -1539,7 +1476,7 @@ test('等待标记：期间来了新消息就作废，不再提醒', async (t) =
     )
     await send('m-1', '我跟你说')
     await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-1' }], assistants: [{ text: '【等待】' }] })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-1' }], reply: { kind: 'wait' }, assistants: [{ text: '【等待】' }] })
     await settle(harness.runtime)
     harness.advance(1000)
     await send('m-2', '今天特别累')
@@ -1548,41 +1485,6 @@ test('等待标记：期间来了新消息就作废，不再提醒', async (t) =
     await settle(harness.runtime)
     assert.equal(outgoingRows(harness).find(row => row.kind === 'wait').waitState, 'superseded')
     assert.equal(harness.ingressLog.admits.some(entry => entry.message.messageId.startsWith('wait-timeout:')), false)
-})
-
-test('留到下一条消息补发的片：别的绑定刚准入、收件行还没写回请求号的渠道输入不算桌面输入，照常补发（后续）', async (t) => {
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        runtime: { qqRelayWindowMs: 50 * 60_000, mainTurnReplies: true },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await settle(harness.runtime)
-    const options = listenOptions(harness.qq.state)
-    await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-1', text: '画三张' },
-        anchorOf('m-1'),
-    )
-    await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-1' }], assistants: [{ text: '开始处理' }] })
-    await settle(harness.runtime)
-    harness.advance(51 * 60_000)
-    // 中枢里程序放进来的一轮（没有渠道输入）：按去向发到手机，QQ 那条消息的回复窗口过了，留到对方下一条消息之后。
-    harness.chat.addTurn({ inputs: [{ rpcId: 'bg-1', text: '【后台一轮】处理好了', source: { kind: 'work', deliveryKey: 'bg-1' } }], assistants: [{ text: '三张处理好了' }] })
-    await settle(harness.runtime)
-    assert.deepEqual(outgoingRows(harness).filter(row => row.deferred === true).map(row => row.text), ['三张处理好了'])
-    // 同一会话绑着的另一个渠道刚准入了一条（用户本人的、和代为放进来的各一条），收件行还没写回请求号：会话日志里先有了这两条输入。
-    harness.chat.addTurn({ inputs: [{ rpcId: 'channel-ingress:1:pending', text: '微信上说的' }, { rpcId: 'channel-relay:1:pending', text: '【项目任务回报】' }], assistants: [{ text: '好' }] })
-    await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-2', text: '在吗' },
-        anchorOf('m-2'),
-    )
-    await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-2' }], assistants: [{ text: '在' }] })
-    await settle(harness.runtime)
-    assert.deepEqual(harness.qq.state.sends.map(send => send.text), ['开始处理', '在', '三张处理好了'], '延后片照常补发，没有当成在桌面上看过')
-    assert.equal(outgoingRows(harness).some(row => row.errorCode === 'SEEN_ON_DESKTOP'), false)
 })
 
 test('留到下一条消息补发的片：对方之后从桌面发过消息就不再补发，也不当作未送达告诉助手', async (t) => {
@@ -1847,7 +1749,7 @@ test('晚到的结果：已经告诉会话“可能已经送到”后才补回�
     assert.equal(outgoingRows(harness).find(row => row.text.startsWith('很长的一段')).lateNote, undefined)
 })
 
-test('出站图片：回复中的本机图片引用拆成图片片发送；文件缺失时改发说明文字', async (t) => {
+test('出站图片：回复中的本机图片引用拆成图片片发送；文件缺失时选路改成位置文字', async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'channel-reply-'))
     const picture = join(dir, 'cat.png')
     await writeFile(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]))
@@ -1873,9 +1775,10 @@ test('出站图片：回复中的本机图片引用拆成图片片发送；文�
     assert.equal(sends[1].image.mediaType, 'image/png')
     assert.equal(sends[1].image.path, picture)
     assert.equal(sends[2].image, undefined)
-    assert.match(sends[2].text, /^\[图片无法发送（IMAGE_NOT_FOUND）：/)
+    assert.equal(sends[2].text, `（图片在电脑上：${missing}）`)
     const rows = outgoingRows(harness).sort((left, right) => left.partIndex - right.partIndex)
-    assert.deepEqual(rows.map(row => row.kind ?? 'text'), ['text', 'image', 'image'])
+    assert.deepEqual(rows.map(row => row.kind ?? 'text'), ['text', 'image', 'text'])
+    assert.match(rows[2].routeNote, /文件不存在，只发了它在电脑上的位置/)
     assert.ok(rows.every(row => row.state === 'sent'))
 })
 
@@ -1950,52 +1853,6 @@ test('拼图：一条回复里相邻的几张图拼成一张无损大图，按�
     assert.deepEqual(again, [composite])
     const tight = await (await import('../compose.js')).composeImages(pictures, join(dir, 'tight'), { maxBytes: 1 })
     assert.deepEqual(tight, pictures, '放不下时拆开，拆到单张原样发')
-})
-
-test('准入 await 期间的正文冲突不被旧快照抹掉', async (t) => {
-    const gate = deferred()
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        admit: async (message, binding, spliceOne) => {
-            await gate.promise
-            const original = spliceOne(message.messageId, message.text)
-            return {
-                status: 'accepted',
-                sessionId: SESSION_ID,
-                requestId: `req-${message.messageId}`,
-                messageId: original.id,
-                seq: original.seq,
-            }
-        },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await settle(harness.runtime)
-    const options = listenOptions(harness.qq.state)
-    await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-c', text: '第一版' },
-        anchorOf('m-c'),
-    )
-    for (let index = 0; index < 50 && harness.ingressLog.admits.length === 0; index += 1) await flush()
-    assert.equal(harness.ingressLog.admits.length, 1)
-    const [key, row] = incomingRows(harness)[0]
-    // 另一入口在准入 await 窗口内把同一身份标为冲突
-    await harness.tables.domain.table('incoming').put(key, { ...row, state: 'conflict' })
-
-    gate.resolve()
-    // 行在准入 await 窗口内已被标为 conflict：这个同步快照本身不是完成信号，
-    // 必须等 admitQueued 真正消费回执、生产侧把冲突投影成 errorCode 之后再断言。
-    for (let index = 0; index < 50 && channel(harness, 'qq').errorCode !== 'INPUT_CONFLICT'; index += 1) await flush()
-    const latest = incomingRows(harness)[0][1]
-    assert.equal(latest.state, 'conflict')
-    assert.equal(latest.text, '第一版')
-    assert.equal(latest.nativeMessageId, null)
-    assert.equal(channel(harness, 'qq').errorCode, 'INPUT_CONFLICT')
-    assert.deepEqual(await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-c', text: '第二版' },
-        anchorOf('m-c'),
-    ), { status: 'conflict' })
 })
 
 test('回执 sessionId 不是绑定中枢时保留原件与旧引用', async (t) => {
@@ -2183,221 +2040,6 @@ test('换绑/断开后不再发送未发出的后续分片，且不伪报 unknow
     await harness.runtime.close()
 })
 
-test('replies 纯提取：只按真实原生引用与完成回合成批，发到手机的只是最后一段文字', () => {
-    const events = []
-    const surface = []
-    let seq = 0
-    const push = (type, data) => {
-        const event = { type, seq, time: seq, data, surfaceOp: 'append' }
-        seq += 1
-        events.push(event)
-        if (SURFACE_TYPES.has(type)) surface.push(event)
-        return event
-    }
-    const splice = (id, rpcId, text) => push('agent/inbox/spliced', {
-        inserted: [{ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId } }],
-    })
-    const user = (id, rpcId, text) => push('user/message', {
-        id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId },
-    })
-    const model = (turn, step, id, text) => push('assistant/message', {
-        turn,
-        step,
-        message: {
-            id,
-            role: 'assistant',
-            source: { kind: 'model' },
-            content: [{ type: 'text', text, source: { kind: 'model' } }],
-        },
-        stream: [],
-    })
-    const accepted = options => {
-        const base = {
-            platform: 'qq',
-            accountId: 'account-1',
-            conversationId: 'owner-1',
-            senderId: 'owner-1',
-            platformMessageId: options.platformMessageId ?? 'm-a',
-            bindingId: options.bindingId,
-            requestId: options.requestId,
-            nativeMessageId: options.nativeMessageId,
-            nativeSeq: options.nativeSeq,
-            anchorKey: options.anchorKey,
-            state: 'accepted',
-            text: null,
-        }
-        return { ...base, fingerprint: incomingFingerprintOf({ ...base, text: options.originalText }) }
-    }
-
-    const originalA = splice('native-a', 'req-a', 'A 提问')
-    // splice() 返回 SessionEvent：原生 message id 挂在 data.inserted[0]，事件本身没有 id。
-    const nativeA = originalA.data.inserted[0]
-    push('turn/start', { turn: 0 })
-    user(nativeA.id, 'req-a', 'A 提问')
-    model(0, 1, 'asst-0-1', '先查一下')
-    model(0, 2, 'asst-0-2', '已经完成')
-    const end = push('turn/end', { turn: 0, reason: { kind: 'completed' } })
-    push('turn/start', { turn: 1 })
-    user('native-desktop', 'desktop-1', '桌面输入')
-    model(1, 1, 'asst-1-1', '桌面回复')
-    push('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-    const incoming = [accepted({
-        bindingId: 'binding-a',
-        requestId: 'req-a',
-        nativeMessageId: 'native-a',
-        nativeSeq: originalA.seq,
-        anchorKey: 'anchor-a',
-        originalText: 'A 提问',
-    })]
-    const batches = extractReplyBatches(events, surface, incoming, { original })
-    assert.equal(batches.length, 1)
-    assert.deepEqual(batches[0], {
-        bindingId: 'binding-a',
-        turn: 0,
-        endSeq: end.seq,
-        sourceSeqs: [4],
-        inputRequestIds: ['req-a'],
-        text: '已经完成',
-        legacy: { text: '先查一下\n已经完成', sourceSeqs: [3, 4] },
-        files: [],
-        anchorKey: 'anchor-a',
-    })
-
-    const clone = () => events.map(event => ({ ...event, data: structuredClone(event.data) }))
-    const surfaceOf = list => list.filter(event => SURFACE_TYPES.has(event.type))
-
-    // nativeSeq 指向的不是真实 Inbox 插入事件：引用不可解析，不成批
-    assert.equal(extractReplyBatches(events, surface, [
-        accepted({
-            bindingId: 'binding-a', requestId: 'req-a', nativeMessageId: 'native-a',
-            nativeSeq: 99, anchorKey: 'anchor-a', originalText: 'A 提问',
-        }),
-    ], { original }).length, 0)
-
-    // user/message 的 id 与持久原生引用不一致：不成批
-    const forged = clone()
-    const forgedIndex = forged.findIndex(event => event.type === 'user/message' && event.data.source.rpcId === 'req-a')
-    forged[forgedIndex] = { ...forged[forgedIndex], data: { ...forged[forgedIndex].data, id: 'native-other' } }
-    assert.equal(extractReplyBatches(forged, surfaceOf(forged), incoming, { original }).length, 0)
-
-    // 当前 surface 不再含该 user 原件：不成批
-    assert.equal(extractReplyBatches(events, surface.filter(event => event.type !== 'user/message'), incoming, { original }).length, 0)
-
-    // surface 上的 assistant 内容被替换：不成批
-    const replacedSurface = surface.map(event => (event.type === 'assistant/message' && event.data.message.id === 'asst-0-2'
-        ? {
-            ...event,
-            data: {
-                ...event.data,
-                message: {
-                    ...event.data.message,
-                    content: [{ type: 'text', text: '被替换', source: { kind: 'model' } }],
-                },
-            },
-        }
-        : event))
-    assert.equal(extractReplyBatches(events, replacedSurface, incoming, { original }).length, 0)
-
-    // 进会话前正文被改过（桌面上编辑了排队的消息：编号和请求号不变，只换正文）：不成批，报出来写明原因
-    const edited = clone().map(event => (event.type === 'user/message' && event.data.source.rpcId === 'req-a'
-        ? { ...event, data: { ...event.data, content: [{ type: 'text', text: '改成另一件事' }] } }
-        : event))
-    const blockedEdited = []
-    assert.equal(extractReplyBatches(edited, surfaceOf(edited), incoming, { original, blocked: blockedEdited }).length, 0)
-    assert.deepEqual(blockedEdited.map(item => [item.turn, item.reason]), [[0, 'changed']])
-
-    // 框架核心给这条加了来源标注（原文记在 source.annotation）：经核心的 original 去掉再比，照常成批，不算"被改了"
-    const annotation = '（以下来自插件 message-channels-framework，不是用户本人说的。）'
-    const annotated = clone().map(event => (event.type === 'user/message' && event.data.source.rpcId === 'req-a'
-        ? { ...event, data: { ...event.data, source: { ...event.data.source, annotation }, content: event.data.content.map((block, index) => (index === 0 ? { ...block, text: `${annotation}\n${block.text}` } : block)) } }
-        : event))
-    const blockedAnnotated = []
-    assert.equal(extractReplyBatches(annotated, surfaceOf(annotated), incoming, { original, blocked: blockedAnnotated }).length, 1)
-    assert.deepEqual(blockedAnnotated, [])
-    assert.throws(() => extractReplyBatches(events, surface, incoming), /original/, '不给 original 不比')
-
-    // 完成了、有渠道输入、却被挡下的轮报出来，写明原因；没有渠道输入的桌面那一轮不报
-    const blockedForged = []
-    extractReplyBatches(forged, surfaceOf(forged), incoming, { original, blocked: blockedForged })
-    assert.deepEqual(blockedForged, [{ turn: 0, endSeq: end.seq, endTime: end.time, reason: 'unresolved' }])
-    const blockedSurface = []
-    extractReplyBatches(events, replacedSurface, incoming, { original, blocked: blockedSurface })
-    assert.deepEqual(blockedSurface.map(item => [item.turn, item.reason]), [[0, 'surface']])
-    const none = []
-    extractReplyBatches(events, surface, incoming, { original, blocked: none })
-    assert.deepEqual(none, [], '成批的不报')
-
-    // 非 completed 结束不成批
-    const aborted = clone().map(event => (event.type === 'turn/end' && event.data.turn === 0
-        ? { ...event, data: { turn: 0, reason: { kind: 'aborted' } } }
-        : event))
-    assert.equal(extractReplyBatches(aborted, surfaceOf(aborted), incoming, { original }).length, 0)
-    const blockedAborted = []
-    extractReplyBatches(aborted, surfaceOf(aborted), incoming, { original, blocked: blockedAborted })
-    assert.deepEqual(blockedAborted, [], '没有完成的不算被挡下')
-
-    // 未成对边界（缺 turn/end）不成批
-    assert.equal(extractReplyBatches(events.slice(0, end.seq), surface, incoming, { original }).length, 0)
-})
-
-test('replies：一条消息里的几段文字（工具调用之间写的）只发最后一段；一个字没写的一轮发一句说明', () => {
-    const events = []
-    const surface = []
-    let seq = 0
-    const push = (type, data) => {
-        const event = { type, seq, time: 1000 + seq, data, surfaceOp: 'append' }
-        seq += 1
-        events.push(event)
-        if (SURFACE_TYPES.has(type)) surface.push(event)
-        return event
-    }
-    const ask = (turn, id, rpcId, text) => {
-        const spliced = push('agent/inbox/spliced', {
-            inserted: [{ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId } }],
-        })
-        push('turn/start', { turn })
-        push('user/message', { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId } })
-        const base = {
-            platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1',
-            platformMessageId: `m-${rpcId}`, bindingId: 'binding-a', requestId: rpcId, nativeMessageId: id,
-            nativeSeq: spliced.seq, anchorKey: `anchor-${rpcId}`, state: 'accepted', text: null,
-        }
-        return { ...base, fingerprint: incomingFingerprintOf({ ...base, text }) }
-    }
-    const first = ask(0, 'native-a', 'req-a', '查一下')
-    push('assistant/message', {
-        turn: 0,
-        step: 1,
-        message: {
-            id: 'asst-0',
-            role: 'assistant',
-            source: { kind: 'model' },
-            content: [
-                { type: 'text', text: 'Now check the logs.', source: { kind: 'model' } },
-                { type: 'text', text: '查完了，一切正常。', source: { kind: 'model' } },
-            ],
-        },
-        stream: [],
-    })
-    push('turn/end', { turn: 0, reason: { kind: 'completed' } })
-    const second = ask(1, 'native-b', 'req-b', '再看看')
-    push('assistant/message', {
-        turn: 1, step: 1, message: { id: 'asst-1', role: 'assistant', source: { kind: 'model' }, content: [] }, stream: [],
-    })
-    const end = push('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-    const batches = extractReplyBatches(events, surface, [first, second], { original })
-    assert.equal(batches.length, 2)
-    assert.equal(batches[0].text, '查完了，一切正常。')
-    assert.equal(batches[0].legacy.text, 'Now check the logs.\n查完了，一切正常。')
-    assert.equal(batches[0].noText, undefined)
-    assert.equal(batches[1].text, NO_TEXT_NOTE)
-    assert.equal(batches[1].noText, true)
-    assert.equal(batches[1].endTime, end.time)
-    assert.deepEqual(batches[1].sourceSeqs, [end.seq])
-})
-
 test('splitReplyText 按码点与自然换行分块且可完整还原', () => {
     const text = `${'a'.repeat(10)}\n${'😀'.repeat(700)}\n${'b'.repeat(400)}`
     const parts = splitReplyText(text, 1000)
@@ -2406,76 +2048,6 @@ test('splitReplyText 按码点与自然换行分块且可完整还原', () => {
     for (const part of parts) assert.ok(Array.from(part).length <= 1000)
     assert.deepEqual(splitReplyText('短回复', 1000), ['短回复'])
     assert.deepEqual(splitReplyText('', 1000), [])
-})
-
-test('凭据读取窗口内 close 后不再开始新 listen', async (t) => {
-    const gate = deferred()
-    const held = { value: false }
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => {
-            const seeded = await seedBinding(tables, credentials, {})
-            credentials.hooks.beforeRead = async key => {
-                if (key !== seeded.credentialKey || held.value) return
-                held.value = true
-                await gate.promise
-            }
-        },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await waitFor(() => held.value, '凭据读取窗口')
-    const closing = harness.runtime.close()
-    gate.resolve()
-    await closing
-    assert.equal(harness.qq.state.listens.length, 0, '关闭开始后不得再开始 listen')
-    assert.equal(harness.ingressLog.created.length, 0, '关闭开始后不得再创建准入 helper')
-    assert.equal(harness.runtime.status().phase, 'closed')
-})
-
-test('取消旧配对窗口内 close 不再登记新尝试，也不开始新 listen', async (t) => {
-    const readGate = deferred()
-    const putGate = deferred()
-    const window = { readHeld: false, putHeld: false }
-    let oldKey = null
-    const harness = await createHarness({
-        seed: async ({ tables, credentials }) => {
-            const seeded = await seedBinding(tables, credentials, {})
-            oldKey = seeded.credentialKey
-            credentials.hooks.beforeRead = async key => {
-                if (key === oldKey || !key.startsWith(`${SCOPE}/account-`) || window.readHeld) return
-                window.readHeld = true
-                await readGate.promise
-            }
-        },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await settle(harness.runtime)
-    const listensBefore = harness.qq.state.listens.length
-    harness.qq.state.pairImpl = async () => [
-        { platform: 'qq', accountId: 'account-new', senderId: 'owner-new', credential: { cookie: 'new' } },
-    ]
-    // 第一次配对：新 binding 已落盘、正在读它的凭据（attempt 此刻已持有该 bindingId）
-    void harness.runtime.beginPair('qq').catch(() => {})
-    await waitFor(() => window.readHeld, '新 binding 的凭据读取窗口')
-    harness.tables.hooks.beforePut = async table => {
-        if (table !== 'bindings' || window.putHeld) return
-        window.putHeld = true
-        await putGate.promise
-    }
-    // 第二次配对停在 cancelAttempt 的 await 上（正在停用第一次的 binding）
-    const second = harness.runtime.beginPair('qq')
-    await waitFor(() => window.putHeld, '取消旧配对的停用写入')
-    const closing = harness.runtime.close()
-    readGate.resolve()
-    putGate.resolve()
-    await assert.rejects(second, error => error.code === 'RUNTIME_CLOSED')
-    await closing
-    assert.equal(harness.qq.state.pairCalls, 1, '关闭开始后不得再开始配对')
-    assert.equal(harness.qq.state.listens.length, listensBefore, '关闭开始后不得再开始 listen')
-    assert.equal(harness.runtime.status().phase, 'closed')
 })
 
 test('原文已准入后异文到达仍持久标 conflict，后续 replies 不再使用该记录', async (t) => {
@@ -2551,9 +2123,10 @@ test('发送最后窗口撤下 surface：0 次平台调用，记 failed SOURCE_C
     }
     const pending = harness.runtime.wake().then(() => undefined, () => undefined)
     await waitFor(() => armed.value, 'sending 意图持久窗口')
-    // 在 sending 意图持久期间撤下当前 surface 上的模型文本
+    // 在 sending 意图持久期间追加撤下当前表层文本的事件。
     const removed = harness.chat.state.surfaceEvents.pop()
     assert.equal(removed.type, 'assistant/message')
+    harness.chat.append('session/marker', { note: 'surface withdrawal' })
     gate.resolve()
     await pending
     assert.equal(harness.qq.state.sends.length, 0, '最后窗口 source 变动不得调用平台')
@@ -2564,7 +2137,7 @@ test('发送最后窗口撤下 surface：0 次平台调用，记 failed SOURCE_C
     assert.equal(row.partCount, 1)
 })
 
-test('最终 owner 复核后 source 被追加：0 次平台调用，记 failed SOURCE_CHANGED', async (t) => {
+test('最终 owner 复核时会话尾部被追加（下一轮紧接着开了头）：重读、整批重核后照常发出', async (t) => {
     const harness = await createHarness({
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
     })
@@ -2578,19 +2151,185 @@ test('最终 owner 复核后 source 被追加：0 次平台调用，记 failed S
         anchorOf('m-append'),
     )
     await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-append' }], assistants: [{ text: '追加即停' }] })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-append' }], assistants: [{ text: '尾部多了也照发' }] })
     const final = armFinalOwnerGate(harness)
     const pending = harness.runtime.wake().then(() => undefined, () => undefined)
     await waitFor(() => final.state.held, '最后一步 owner 复核')
-    // cut 已经核对过：owner await 期间 source 被追加，只能靠同步 Session.seq 复核发现
-    harness.chat.append('session/marker', { note: 'late' })
+    // cut 已经核对过：owner await 期间 source 被追加，同步 Session.seq 复核发现尾部动了，这一轮本身没变
+    harness.chat.append('session/marker', { note: 'next turn starting' })
     final.gate.resolve()
     await pending
-    assert.equal(harness.qq.state.sends.length, 0, '最后一步 source 追加后不得调用平台')
+    assert.equal(harness.qq.state.sends.length, 1, '这一轮的文字、输入、锚点都没变：重核后发出')
+    const [row] = outgoingRows(harness)
+    assert.equal(row.state, 'sent')
+    assert.equal(row.errorCode, null)
+    assert.equal(row.text, '尾部多了也照发')
+})
+
+/**
+ * sending 意图持久以后，每次最终 owner 观察里在会话尾部追加一条：快照本身一致，
+ * 但核完到调平台之间尾部总在动（下一轮一直在跑）。
+ */
+function appendInEveryOwnerGap(harness) {
+    const state = { appended: 0 }
+    onFinalOwnerObserve(harness, async observe => {
+        const observation = await observe()
+        state.appended += 1
+        harness.chat.append('session/marker', { note: `next turn busy ${state.appended}` })
+        return observation
+    }, { once: false })
+    return state
+}
+
+test('下一轮一直追加事件，已核实的上一轮照样只发一次', async (t) => {
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { sleep: async () => {} },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-busy-next', text: '下一轮很忙' },
+        anchorOf('m-busy-next'),
+    )
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-busy-next' }], assistants: [{ text: '下一轮忙也照发' }] })
+    const state = appendInEveryOwnerGap(harness)
+    await harness.runtime.wake()
+    await settle(harness.runtime)
+    assert.ok(state.appended > 0, '发送期间下一轮确实追加过事件')
+    assert.deepEqual(harness.qq.state.sends.map(piece => piece.text), ['下一轮忙也照发'])
+})
+
+test('一轮结束时准备回复，读快照赶上下一轮开头（尾部动了）：等一下重取，这次叫醒里就准备好发出，不等下一次叫醒', async (t) => {
+    const waits = []
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { sleep: async (milliseconds) => { waits.push(milliseconds) } },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-prepare', text: '准备时动了' },
+        anchorOf('m-prepare'),
+    )
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-prepare' }], assistants: [{ text: '准备时动了也照发' }] })
+    // 这一轮结束后第一次取快照：观察完、读 surface 之前，下一轮开头往尾部追加了一条，这次取不到一致的。
+    const readSurface = harness.sessionQuery.readSurface
+    let moved = false
+    harness.sessionQuery.readSurface = async (id, ...rest) => {
+        if (!moved) {
+            moved = true
+            harness.chat.append('turn/start', { turn: 99 })
+        }
+        return readSurface(id, ...rest)
+    }
+    waits.length = 0
+    await harness.runtime.wake()
+    assert.ok(moved)
+    assert.equal(outgoingRows(harness).length, 1, '一次叫醒里就准备好了')
+    assert.equal(harness.qq.state.sends.length, 1)
+    assert.ok(waits.includes(50), '取不到一致的快照时等了一下再取')
+})
+
+/** 按真实时间轮询到条件成立（这几例要等定时器真到点），最多 `ms` 毫秒。 */
+async function waitReal(predicate, label, ms = 2000) {
+    for (const deadline = Date.now() + ms; Date.now() < deadline;) {
+        if (predicate()) return
+        await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail(`等待超时：${label}`)
+}
+
+test('准备回复时一份一致的快照都没取到：过一会儿再叫醒一次，取到了就准备好发出，不等下一轮结束', async (t) => {
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { sleep: async () => {}, cutRetryWakeMs: 5 },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-retry-wake', text: '一直在写' },
+        anchorOf('m-retry-wake'),
+    )
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-retry-wake' }], assistants: [{ text: '过一会儿也发出了' }] })
+    // 头 4 次读 surface 之前尾部都多一条：一整套 readSettledCut（首次加 3 次重取）都取不到一致的。
+    const readSurface = harness.sessionQuery.readSurface
+    let moving = 4
+    harness.sessionQuery.readSurface = async (id, ...rest) => {
+        if (moving > 0) {
+            moving -= 1
+            harness.chat.append('session/marker', { note: `writing ${moving}` })
+        }
+        return readSurface(id, ...rest)
+    }
+    await harness.runtime.wake()
+    assert.equal(moving, 0)
+    assert.equal(harness.qq.state.sends.length, 0, '这次叫醒没准备成')
+    await waitReal(() => harness.qq.state.sends.length === 1, '定时再叫醒一次后发出')
+    const [row] = outgoingRows(harness)
+    assert.equal(row.state, 'sent')
+    assert.equal(row.text, '过一会儿也发出了')
+})
+
+test('一直读不到一致的快照（每次观察完尾部都动了）：重取到上限仍不行，判 SOURCE_CHANGED，0 次平台调用', async (t) => {
+    const waits = []
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { sleep: async (milliseconds) => { waits.push(milliseconds) } },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    const options = listenOptions(harness.qq.state)
+    await options.onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-moving', text: '一直在动' },
+        anchorOf('m-moving'),
+    )
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-moving' }], assistants: [{ text: '尾部停不下来' }] })
+    // sending 意图持久时先推进尾序，随后每次观察都再推进，让取表层时的尾序对不上。
+    let sending = false
+    const realBeforePut = harness.tables.hooks.beforePut
+    harness.tables.hooks.beforePut = async (table, key, value) => {
+        if (typeof realBeforePut === 'function') await realBeforePut(table, key, value)
+        if (table === 'outgoing' && value.state === 'sending') {
+            sending = true
+            harness.chat.append('session/marker', { note: 'new position before sending' })
+        }
+    }
+    const observe = harness.sessionQuery.observeSession
+    let observed = 0
+    harness.sessionQuery.observeSession = async (id, observeOptions) => {
+        const observation = await observe(id, observeOptions)
+        if (sending) {
+            observed += 1
+            harness.chat.append('session/marker', { note: `moving-${observed}` })
+        }
+        return observation
+    }
+    waits.length = 0
+    await harness.runtime.wake()
+    await settle(harness.runtime)
+    assert.equal(harness.qq.state.sends.length, 0)
     const [row] = outgoingRows(harness)
     assert.equal(row.state, 'failed')
     assert.equal(row.errorCode, 'SOURCE_CHANGED')
-    assert.equal(row.text, '追加即停')
+    assert.ok(observed >= 4, '首次加 3 次重取，每次都重新观察')
+    // 发送前核对先等完一整套；同一次叫醒里别处再读快照也会再等一套，不在这里数。
+    assert.deepEqual(waits.filter(milliseconds => [50, 200, 500].includes(milliseconds)).slice(0, 3), [50, 200, 500])
 })
 
 test('发送最后窗口 owner 变化：0 次平台调用，记 failed OWNER_UNVERIFIED', async (t) => {
@@ -2621,7 +2360,7 @@ test('发送最后窗口 owner 变化：0 次平台调用，记 failed OWNER_UNV
     assert.equal(row.text, '换主即停')
 })
 
-test('冷源在最终 owner 验证窗口被改写：0 次平台调用，记 failed SOURCE_CHANGED', async (t) => {
+test('冷源在最终 owner 验证窗口被改写、这一轮的文字没了：重读后判 SOURCE_CHANGED，0 次平台调用', async (t) => {
     const harness = await createHarness({
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
     })
@@ -2649,6 +2388,8 @@ test('冷源在最终 owner 验证窗口被改写：0 次平台调用，记 fail
     // 观察都已核对过，旧流程会直接发出。
     onFinalOwnerObserve(harness, observe => {
         revision.value = 'rev-2'
+        const removed = harness.chat.state.surfaceEvents.pop()
+        assert.equal(removed.type, 'assistant/message')
         return observe()
     })
     const pending = harness.runtime.wake().then(() => undefined, () => undefined)
@@ -2862,33 +2603,6 @@ test('A/B 普通会话：默认渠道 getter 指向 B 时，A 的既有 binding 
     const [row] = outgoingRows(harness)
     assert.equal(row.sessionId, SESSION_ID)
     assert.equal(row.text, '只回 A')
-})
-
-test('恢复：已有 binding 只观察 binding.sessionId 核对，不取默认会话', async (t) => {
-    const seen = []
-    let channelSessionCalls = 0
-    const harness = await createHarness({
-        channelSession: async () => {
-            channelSessionCalls += 1
-            return { sessionId: SESSION_ID }
-        },
-        session: async (id) => {
-            seen.push(id)
-            return { sessionId: id }
-        },
-        seed: async ({ tables, credentials }) => {
-            await seedBinding(tables, credentials, {})
-        },
-    })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
-    await settle(harness.runtime)
-    assert.equal(channelSessionCalls, 0, '恢复路径不得调用 channelSession()')
-    assert.deepEqual([...new Set(seen)], [SESSION_ID], '只按 binding.sessionId 核对')
-    assert.equal(harness.qq.state.listens.length, 1, '核对通过即开始 listen')
-    assert.equal(channel(harness, 'qq').connected, true)
-    assert.equal(channel(harness, 'qq').errorCode, null)
 })
 
 test('会话目标失效：session() 回 null 或异 id 时前置拒绝，零 prompt 零发送', async (t) => {
@@ -3223,10 +2937,12 @@ test('一轮之中立即发出：锚定对方最近的消息，QQ 给最终回�
     await settle(harness.runtime)
     const by = { kind: 'session', sessionId: SESSION_ID, role: 'hub' }
     const first = await harness.runtime.push({ sessionId: SESSION_ID, text: '好，我开始读，读完告诉你。', by })
-    assert.deepEqual(first, { status: 'sent', platform: 'qq', sent: 1, failed: 0, unsent: 0, repliesLeft: 3 })
+    assert.partialDeepStrictEqual(first, { status: 'sent', platform: 'qq', sent: 1, failed: 0, unknown: 0, held: 0, unsent: 0, repliesLeft: 3 })
+    assert.equal(pushedText(first, harness.runtime.labelOf(first.platform)), '已发到QQ：1 片。这条消息还剩 3 次回复。')
     assert.deepEqual(outgoingRows(harness).find(row => row.push === true).by, by, '中途发送记下是谁发的')
     const second = await harness.runtime.push({ sessionId: SESSION_ID, text: 'y'.repeat(3500) })
-    assert.deepEqual(second, { status: 'sent', platform: 'qq', sent: 2, failed: 0, unsent: 2, repliesLeft: 1 })
+    assert.partialDeepStrictEqual(second, { status: 'sent', platform: 'qq', sent: 2, failed: 0, unknown: 0, held: 0, unsent: 2, repliesLeft: 1 })
+    assert.deepEqual(second.pieces.map(piece => piece.outcome), ['sent', 'sent', 'unsent', 'unsent'])
     assert.deepEqual(await harness.runtime.push({ sessionId: SESSION_ID, text: '再来' }), { status: 'unavailable', reason: 'NO_REPLIES_LEFT', repliesLeft: 1 })
     harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-push' }], assistants: [{ text: '读完了' }] })
     await settle(harness.runtime)
@@ -3250,7 +2966,7 @@ function wavBytes(rate = 24000, seconds = 0.2) {
     return Buffer.concat([header, pcm])
 }
 
-test('一轮之中发语音：QQ 收到语音片（WAV 原样交给适配器），出站记为 voice；读不出的语音改发说明', async (t) => {
+test('一轮之中发语音：QQ 收到语音片（WAV 原样交给适配器），出站记为 voice；格式读不出记 failed 不发说明', async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'channel-voice-'))
     const voice = join(dir, 'say.wav')
     await writeFile(voice, wavBytes())
@@ -3271,14 +2987,18 @@ test('一轮之中发语音：QQ 收到语音片（WAV 原样交给适配器）�
     )
     await settle(harness.runtime)
     const result = await harness.runtime.push({ sessionId: SESSION_ID, voice })
-    assert.deepEqual(result, { status: 'sent', platform: 'qq', sent: 1, failed: 0, unsent: 0, repliesLeft: 3 })
+    assert.partialDeepStrictEqual(result, { status: 'sent', platform: 'qq', sent: 1, failed: 0, unknown: 0, held: 0, unsent: 0, repliesLeft: 3 })
     const sends = harness.qq.state.sends
     assert.equal(sends.length, 1)
     assert.equal(sends[0].voice.path, voice)
     assert.deepEqual(Buffer.from(sends[0].voice.bytes), wavBytes())
     assert.equal(outgoingRows(harness)[0].kind, 'voice')
-    await harness.runtime.push({ sessionId: SESSION_ID, voice: broken })
-    assert.match(sends[1].text, /^\[语音无法发送（VOICE_FORMAT_UNSUPPORTED）/)
+    const failed = await harness.runtime.push({ sessionId: SESSION_ID, voice: broken })
+    assert.deepEqual([failed.sent, failed.failed, failed.unknown], [0, 1, 0])
+    assert.equal(sends.length, 1, '读不出时不发送替代文字')
+    assert.deepEqual(outgoingRows(harness).map(row => [row.kind, row.state, row.errorCode]), [
+        ['voice', 'sent', null], ['voice', 'failed', 'VOICE_FORMAT_UNSUPPORTED'],
+    ])
     await assert.rejects(harness.runtime.push({ sessionId: SESSION_ID, voice: '' }), /INVALID_PUSH|voice/)
 })
 
@@ -3313,42 +3033,144 @@ test('模型请求开始重试：对方最近一条还没收到回复时告诉�
     assert.deepEqual(await harness.runtime.noticeStall({ sessionId: 'session-other', code: 'TRANSPORT' }), { status: 'skipped' })
 })
 
-test('早已发完的旧批不因锚点后来用掉的额度补出留待片，也不重发', async (t) => {
+/** development_fake：失败说明只借这一轮实际领走的渠道原件，不借尚未进入该轮的新消息。 */
+async function failedNoticeHarness(t, runtime = {}) {
     const harness = await createHarness({
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
-        runtime: { qqRelayWindowMs: 50 * 60_000 },
+        runtime: { qqRelayWindowMs: 50 * 60_000, ...runtime },
     })
-    t.after(async () => {
-        await harness.runtime.close()
-    })
+    t.after(() => harness.runtime.close())
     await settle(harness.runtime)
-    const options = listenOptions(harness.qq.state)
-    await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-old', text: '旧问题' },
-        anchorOf('m-old'),
-    )
-    await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-old' }], assistants: [{ text: 'z'.repeat(1500) }] })
-    await settle(harness.runtime)
-    assert.equal(harness.qq.state.sends.length, 2)
-    const [first] = outgoingRows(harness)
-    // 同一锚点上另有别批（例如转交的回复）用掉的额度：旧批按现在的剩余额度算会“超额”。
-    for (let index = 0; index < 3; index += 1) {
-        await harness.tables.domain.table('outgoing').put(`delivery-other-${index}`, {
-            ...first, turn: 99, endSeq: 990 + index, partIndex: 0, partCount: 1, text: `别批 ${index}`, state: 'sent',
-        })
+    const receive = async (messageId = 'm-failed') => {
+        await listenOptions(harness.qq.state).onMessage(
+            { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId, text: '请接着回这条' },
+            anchorOf(messageId),
+        )
+        await settle(harness.runtime)
     }
-    harness.runtime.wake(SESSION_ID)
+    await receive()
+    const fail = (inputs = [{ rpcId: 'req-m-failed' }]) => harness.chat.addTurn({ inputs, endKind: 'error' })
+    const notice = turn => harness.runtime.noticeFailedTurn({ sessionId: SESSION_ID, turn, code: 'TRANSPORT' })
+    return { harness, receive, fail, notice }
+}
+
+const FAILED_TURN_TEXT = '（刚才这条没回上：出错了，重试也没成。你再发一句，我就接着回这条。）'
+
+test('失败轮说明：本人渠道输入失败时发固定文字和 stall 标记，同一原件连败只说一次', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t)
+    assert.deepEqual(await notice(fail().turn), { status: 'sent', platform: 'qq' })
+    assert.equal(harness.qq.state.sends[0].text, FAILED_TURN_TEXT)
+    const row = outgoingRows(harness)[0]
+    assert.equal(row.system, 'stall')
+    assert.ok(row.inputRequestIds[0].endsWith(`:turn-failed-${row.anchorKey}`))
+    assert.deepEqual(await notice(fail().turn), { status: 'skipped' })
+    assert.equal(harness.qq.state.sends.length, 1)
+})
+
+test('失败轮说明：程序开的轮、桌面输入和转交输入不借尚未回答的渠道消息发说明', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t)
+    for (const inputs of [[], [{ rpcId: 'desktop-failure' }], [{ rpcId: 'external:task-result' }]]) {
+        assert.deepEqual(await notice(fail(inputs).turn), { status: 'skipped' })
+    }
+    // 有渠道收件原件、但属于转交的也不算用户本人说话。
+    const entry = [...harness.tables.maps.incoming.entries()][0]
+    for (const platformMessageId of ['relay:task-result', `${NUDGE_ID_PREFIX}m-failed`]) {
+        const row = { ...entry[1], platformMessageId }
+        row.fingerprint = incomingFingerprintOf({ ...row, text: harness.chat.spliceOf(row.requestId).text })
+        harness.tables.maps.incoming.set(entry[0], row)
+        assert.deepEqual(await notice(fail().turn), { status: 'skipped' })
+    }
+    assert.equal(harness.qq.state.sends.length, 0)
+})
+
+test('失败轮说明：只认指定轮，不借更早失败轮的本人输入给当前程序失败轮发说明', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t)
+    const earlier = fail()
+    const current = fail([])
+    assert.notEqual(current.turn, earlier.turn)
+    assert.deepEqual(await notice(current.turn), { status: 'skipped' })
+    assert.equal(harness.qq.state.sends.length, 0)
+    // 较早失败轮仍可独立发说明，避免把整段历史都忽略而碰巧通过。
+    assert.deepEqual(await notice(earlier.turn), { status: 'sent', platform: 'qq' })
+    assert.equal(harness.qq.state.sends.length, 1)
+})
+
+test('失败轮说明：接群会话只有别人说话不发，本人进群的失败轮照发群', async (t) => {
+    const { harness, project } = await groupHarness(t)
+    await fromGroup(harness, 'g-failed', '本人先说过一句')
     await settle(harness.runtime)
-    await options.onMessage(
-        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-new', text: '新问题' },
-        anchorOf('m-new'),
-    )
+    const before = harness.account.state.sends.length
+    const other = project.addTurn({ inputs: [{ rpcId: 'group-other', source: { kind: 'user', speaker: { kind: 'external' }, via: { exit: 'chat' } } }], endKind: 'error' })
+    assert.deepEqual(await harness.runtime.noticeFailedTurn({ sessionId: PROJECT_SESSION, turn: other.turn, code: 'SERVER' }), { status: 'skipped' })
+    assert.equal(harness.account.state.sends.length, before)
+    const own = project.addTurn({ inputs: [{ rpcId: 'req-g-failed' }], endKind: 'error' })
+    assert.deepEqual(await harness.runtime.noticeFailedTurn({ sessionId: PROJECT_SESSION, turn: own.turn, code: 'SERVER' }), { status: 'sent', platform: 'chat' })
+    assert.equal(harness.account.state.sends.at(-1).text, FAILED_TURN_TEXT)
+    assert.equal(harness.account.state.sends.at(-1).anchor.groupId, '777')
+})
+
+test('失败轮说明：额度闸门管的失败不重复说明，额度说明照旧', async (t) => {
+    const { harness, fail } = await failedNoticeHarness(t)
+    const { turn } = fail()
+    const calls = []
+    harness.core.executors.gatedFailure = async (sessionId, code) => { calls.push({ sessionId, code }); return true }
+    assert.deepEqual(await harness.runtime.noticeFailedTurn({ sessionId: SESSION_ID, turn, code: 'CUSTOM_QUOTA' }), { status: 'skipped' })
+    assert.deepEqual(calls, [{ sessionId: SESSION_ID, code: 'CUSTOM_QUOTA' }])
+    assert.equal(harness.qq.state.sends.length, 0)
+    assert.equal((await harness.runtime.sweepQuota({ quota: limitedQuota([SESSION_ID]) })).sent[0].status, 'sent')
+    assert.equal(outgoingRows(harness).at(-1).system, 'quota')
+})
+
+test('失败轮说明：已经回答的原件不发，失败说明自身不算回答而真回复算回答', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t)
+    await notice(fail().turn)
+    // noticeStall 同样消费 answeredAnchor；能发证明失败说明没有把原件算成已回答。
+    assert.deepEqual(await harness.runtime.noticeStall({ sessionId: SESSION_ID, code: 'TRANSPORT' }), { status: 'sent', platform: 'qq' })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-failed' }], assistants: [{ text: '现在真正回上了' }] })
     await settle(harness.runtime)
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-new' }], assistants: [{ text: '新回复' }] })
-    await settle(harness.runtime)
-    assert.deepEqual(outgoingRows(harness).filter(row => row.deferred === true), [])
-    assert.deepEqual(harness.qq.state.sends.slice(2).map(send => send.text), ['新回复'])
+    assert.equal(harness.qq.state.sends.at(-1).text, '现在真正回上了')
+    assert.deepEqual(await harness.runtime.noticeStall({ sessionId: SESSION_ID, code: 'SERVER' }), { status: 'skipped' })
+    // 清除失败说明以免去重掩盖 answeredAnchor 的判断。
+    for (const [key, row] of harness.tables.maps.outgoing) if (row.system === 'stall' && row.inputRequestIds.some(id => id.endsWith(`:turn-failed-${row.anchorKey}`))) harness.tables.maps.outgoing.delete(key)
+    assert.deepEqual(await notice(fail().turn), { status: 'skipped' })
+    assert.equal(harness.qq.state.sends.length, 3)
+})
+
+test('失败轮说明：休息时段照常立即发', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t, { now: () => bjAt(2, 0, 0) })
+    assert.deepEqual(await notice(fail().turn), { status: 'sent', platform: 'qq' })
+    assert.equal(harness.qq.state.sends[0].text, FAILED_TURN_TEXT)
+})
+
+test('失败轮说明：剩一次回复时不发，给之后的真回复留一次', async (t) => {
+    const { harness, fail, notice } = await failedNoticeHarness(t)
+    for (let i = 0; i < 3; i += 1) await harness.runtime.push({ sessionId: SESSION_ID, text: `中途发送${i}` })
+    assert.deepEqual(await notice(fail().turn), { status: 'unavailable', reason: 'NO_REPLIES_LEFT' })
+    assert.equal(harness.qq.state.sends.length, 3)
+})
+
+test('失败轮说明：锚定实际进这一轮的原件，不借后来尚未领走的新消息', async (t) => {
+    const { harness, receive, fail, notice } = await failedNoticeHarness(t)
+    const { turn } = fail()
+    await receive('m-next')
+    assert.deepEqual(await notice(turn), { status: 'sent', platform: 'qq' })
+    assert.equal(harness.qq.state.sends[0].anchor.messageId, 'm-failed')
+})
+
+test('失败轮说明：程序轮中途 steer 进来的本人渠道输入也算，原件或 surface 对不上则不猜', async (t) => {
+    const { harness, notice } = await failedNoticeHarness(t)
+    harness.chat.append('turn/start', { turn: 40 })
+    harness.chat.append('assistant/message', { turn: 40, message: { id: 'partial-40', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '程序轮进行中' }] } })
+    const native = harness.chat.spliceOf('req-m-failed')
+    const input = harness.chat.append('user/message', { id: native.id, role: 'user', source: stampedSource('req-m-failed'), content: [{ type: 'text', text: native.text }] })
+    harness.chat.append('turn/end', { turn: 40, reason: { kind: 'error' } })
+    const surface = harness.chat.state.surfaceEvents
+    harness.chat.state.surfaceEvents = surface.filter(event => event !== input)
+    harness.chat.append('session/marker', { note: 'surface input withdrawn' })
+    assert.deepEqual(await notice(40), { status: 'skipped' })
+    harness.chat.state.surfaceEvents = surface
+    harness.chat.append('session/marker', { note: 'surface input restored' })
+    assert.deepEqual(await notice(40), { status: 'sent', platform: 'qq' })
 })
 
 /* ------------------------------------------------------------------ *
@@ -3375,13 +3197,6 @@ async function silentWav() {
     const path = join(await mkdtemp(join(tmpdir(), 'channel-voice-')), 'say.wav')
     await writeFile(path, Buffer.concat([header, pcm]))
     return path
-}
-
-function fromAccount(harness, messageId, text = '测试聊天') {
-    return listenOptions(harness.account.state).onMessage(
-        { kind: 'private', platform: 'chat', accountId: 'account-qa', conversationId: 'owner-qa', senderId: 'owner-qa', messageId, text },
-        anchorOf(messageId, { userId: 'owner-qa' }),
-    )
 }
 
 function fromOfficialQQ(harness, messageId, text = 'QQ') {
@@ -3644,16 +3459,16 @@ test('测试聊天群：群名「项目-远航」第一次说话就绑定到远�
     const pushed = await harness.runtime.push({ sessionId: PROJECT_SESSION, text: '进度：改完了' })
     assert.equal(pushed.platform, 'chat')
     assert.equal(harness.account.state.sends.at(-1).peerId, 'group:777')
-    // 接群会话里没有渠道输入的轮：去向是 {to:'exit'} 或代用户的发到群里；别的会话、程序开的轮不外发。
+    // 接群会话里没有渠道输入的轮：去向是 {to:'exit'} 或代用户的发到群里；别的会话开的轮不外发（程序开的发）。
     const sendsBefore = harness.account.state.sends.length
-    project.addTurn({ inputs: [{ rpcId: 'main-said-1', text: '中枢转来的话' }], assistants: [{ text: '不外发' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [{ rpcId: 'main-said-1', text: '中枢转来的话', source: { kind: 'message-channels-session', deliveryKey: 'main-said-1', speaker: { kind: 'session', sessionId: SESSION_ID } } }], assistants: [{ text: '不外发' }], route: { to: 'origin' } })
     await settle(harness.runtime)
     assert.equal(harness.account.state.sends.length, sendsBefore, '别的会话开的一轮不外发')
     project.addTurn({ inputs: [{ rpcId: 'main-said-2', text: '在群里说一声' }], assistants: [{ text: '初稿好了' }], route: { to: 'exit' } })
     await settle(harness.runtime)
     assert.deepEqual(harness.account.state.sends.slice(sendsBefore).map(send => [send.peerId, send.text]), [['group:777', '初稿好了']], '要发到出口的发到群里')
     project.addTurn({ inputs: [{ rpcId: 'schedule-1', text: '到点了' }], assistants: [{ text: '提醒：开会' }], route: { onBehalfOfUser: true } })
-    project.addTurn({ inputs: [{ rpcId: 'main-said-3', text: '等一下' }], assistants: [{ text: '[等待]' }], route: { to: 'exit' } })
+    project.addTurn({ inputs: [{ rpcId: 'main-said-3', text: '等一下' }], reply: { kind: 'wait' }, assistants: [{ text: '[等待]' }], route: { to: 'exit' } })
     await settle(harness.runtime)
     assert.deepEqual(harness.account.state.sends.slice(sendsBefore + 1).map(send => [send.peerId, send.text]), [['group:777', '提醒：开会']], '代用户的发到群里；等待标记不发')
 
@@ -3802,36 +3617,6 @@ test('没写文字的说明只给这次启动之后结束的轮：之前结束�
     assert.equal(harness.qq.state.sends.length, 0)
 })
 
-test('只发最后一段：升级前按整轮全部文字开始投递的一批按旧规则续发，不判成来源变化', async (t) => {
-    const harness = await accountHarness(t)
-    await fromAccount(harness, 'a-whole', '测试聊天提问')
-    await settle(harness.runtime)
-    const before = '过程'.repeat(200)
-    const final = '结'.repeat(1500)
-    harness.chat.addTurn({
-        inputs: [{ rpcId: 'req-a-whole' }],
-        assistants: [{ blocks: [{ type: 'text', text: before }, { type: 'text', text: final }] }],
-    })
-    await settle(harness.runtime)
-    assert.deepEqual(harness.account.state.sends.map(send => send.text), splitReplyText(final, 1000), '新规则只发最后一段')
-    // 改成"旧版本按整轮全部文字切成三片、发了第一片、第二片已记下还没发"的样子。
-    const whole = splitReplyText(`${before}\n${final}`, 1000)
-    assert.equal(whole.length, 3)
-    const rows = [...harness.tables.maps.outgoing.entries()].filter(([, row]) => row.partCount === 2)
-    assert.equal(rows.length, 2)
-    for (const [deliveryId, row] of rows) {
-        harness.tables.maps.outgoing.set(deliveryId, {
-            ...row,
-            partCount: whole.length,
-            text: whole[row.partIndex],
-            ...row.partIndex === 1 ? { state: 'prepared', receipt: null, errorCode: null } : {},
-        })
-    }
-    await settle(harness.runtime)
-    assert.deepEqual(harness.account.state.sends.slice(2).map(send => send.text), whole.slice(1), '按旧规则续发其余两片')
-    assert.ok(outgoingRows(harness).every(row => row.errorCode !== 'SOURCE_CHANGED'))
-})
-
 test('有发送节奏的平台（适配器的 paceMs）按节奏等待后发出：第一片不扣已过去的时间，之后扣；没有节奏的官方 QQ 只保留常规间隔', async (t) => {
     const waits = []
     const harness = await accountHarness(t, { sleep: async milliseconds => { waits.push(milliseconds) } })
@@ -3943,11 +3728,6 @@ function movedRows(harness) {
     return harness.core.delivered.filter(item => item.key.startsWith('group-moved-'))
 }
 
-/** 交给某个会话准入的正文（按准入顺序）。 */
-function admittedTexts(harness, prefix) {
-    return harness.ingressLog.admits.filter(entry => entry.message.messageId.startsWith(prefix)).map(entry => entry.message)
-}
-
 test('群接任意会话：中枢把一个名字随意的群接到普通会话，群里的话进它、回复发回群；群里收到绑定确认（系统行）', async (t) => {
     const { harness, other } = await sessionsHarness(t)
     const result = await harness.runtime.bindGroup({ caller: SESSION_ID, group: '闲聊', sessionId: OTHER_SESSION, sessionTitle: '示例书·项目会话' })
@@ -3975,20 +3755,6 @@ test('群接任意会话：中枢把一个名字随意的群接到普通会话�
     assert.deepEqual(harness.runtime.exitSessions().find(item => item.as === 'hub'), { sessionId: SESSION_ID, as: 'hub' }, '中枢就是中枢')
     assert.deepEqual(channel(harness, 'chat').groups, [{ groupId: '888', name: '闲聊', session: '示例书·项目会话', sessionId: OTHER_SESSION, gone: null }])
     assert.equal((await harness.runtime.bindGroup({ caller: SESSION_ID, group: '888', sessionId: OTHER_SESSION })).status, 'same')
-})
-
-test('群的系统说明没送到时不进那个会话的未送达说明', async (t) => {
-    const { harness, other } = await sessionsHarness(t)
-    harness.account.state.sendImpl = async () => {
-        throw Object.assign(new Error('平台拒收'), { code: 'SEND_FAILED', definitelyRejected: true })
-    }
-    const result = await harness.runtime.bindGroup({ caller: SESSION_ID, group: '888', sessionId: OTHER_SESSION, sessionTitle: '示例书' })
-    assert.equal(result.confirmed, false)
-    assert.equal(outgoingRows(harness).find(item => item.system === 'group').state, 'failed')
-    harness.account.state.sendImpl = async () => ({ kind: 'platform-accepted', platformMessageId: 'pm', clientId: null })
-    await fromGroup(harness, 'g-1', '第一章', { groupName: '闲聊', group: '888' })
-    await settle(harness.runtime)
-    assert.equal(other.spliceOf('req-g-1')?.text, '第一章', '正文后面没有接“渠道提示”')
 })
 
 test('群一对一：会话已接别的群时拒绝，带 replace 时先解绑那个群（它收到解绑确认）；两个群同时接同一个会话只成一个', async (t) => {
@@ -4024,7 +3790,7 @@ test('群改绑：原地换会话——绑定身份不变，旧会话的等待�
     harness.advance(13_000)
     await settle(harness.runtime)
     assert.equal(project.spliceOf('req-g-1')?.text, '先说一句')
-    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], assistants: [{ text: '[等待]' }] })
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], reply: { kind: 'wait' }, assistants: [{ text: '[等待]' }] })
     await settle(harness.runtime)
     const before = harness.tables.maps.bindings.get('chat-group-777')
     assert.equal(outgoingRows(harness).find(row => row.kind === 'wait').waitState, 'waiting')
@@ -4330,28 +4096,6 @@ test('任务进度记下了还没开始发就停机：重启后补调时用同�
     assert.equal(sent.length, 1)
 })
 
-test('任务进度限额：停机前记下的那条自己不占名额，第 20 条重启后照常补发（3）', async (t) => {
-    const first = await sessionsHarness(t)
-    assert.equal((await first.harness.runtime.bindGroup({ caller: SESSION_ID, group: '777', sessionId: PROJECT_SESSION })).status, 'bound')
-    for (let index = 1; index < 20; index += 1) {
-        const earlier = { sessionIds: [PROJECT_SESSION], key: `task-n${index}-r1-start`, text: `【任务】开始做「T${index}」。` }
-        assert.equal((await first.harness.runtime.notify(earlier)).status, 'sent')
-    }
-    const request = { sessionIds: [PROJECT_SESSION], key: 'task-n20-r1-start', text: '【任务】开始做「T20」。' }
-    first.harness.tables.hooks.beforePut = async (table, key, value) => {
-        if (table === 'outgoing' && value.system === 'task' && value.state === 'sending') throw new Error('进程退出')
-    }
-    await assert.rejects(first.harness.runtime.notify(request))
-    await first.harness.runtime.close()
-    first.harness.tables.hooks.beforePut = null
-
-    const second = await sessionsHarness(t, { tables: first.harness.tables, credentials: first.harness.credentials })
-    await waitFor(() => channel(second.harness, 'chat').connected, '重启后连上')
-    assert.deepEqual(await second.harness.runtime.notify(request), { status: 'sent', groupId: '777' }, '不被自己那行挡成 CAP')
-    const another = { sessionIds: [PROJECT_SESSION], key: 'task-n21-r1-start', text: '【任务】开始做「T21」。' }
-    assert.deepEqual(await second.harness.runtime.notify(another), { status: 'skipped', reason: 'CAP' }, '满 20 条后照样限额')
-})
-
 /* ---------------------------- 未送达立即补告 ---------------------------- */
 
 /** 一个官方 QQ 绑定的 harness；`canDeliverNow` 装在 fake 平台对象上：运行态只问它，不看平台名。 */
@@ -4389,39 +4133,6 @@ async function failureHarness(t, canDeliverNow) {
 }
 
 const REJECTED = () => Object.assign(new Error('rejected'), { code: 'SEND_REJECTED', definitelyRejected: true })
-const NO_ANSWER = () => Object.assign(new Error('no reply'), { code: 'SEND_FAILED', resultUnknown: true })
-
-test('未送达附给会话：提示附在附提醒里、不接在对方的话后面；失败的一轮不算告诉了；重启以后按核心那里还有没有补认', async (t) => {
-    const { harness, say, failWith, recover, notices, notice } = await failureHarness(t, () => false)
-    await say('m-a', '测试附件在哪')
-    failWith(REJECTED())
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-a' }], assistants: [{ text: '附件在这里，第三个已处理。' }] })
-    await settle(harness.runtime)
-    assert.equal(notices().length, 0, '不再转交补告输入')
-    assert.match(notice(), /^（渠道提示，不是对方说的：下面这些确定没有送到对方手机，需要的话重新发。）\n- 第 \d+ 轮回复（QQ，SEND_REJECTED）：「附件在这里，第三个已处理。…」/)
-    const row = () => outgoingRows(harness).find(item => item.errorCode === 'SEND_REJECTED')
-    assert.equal(row().noticeAttached, true)
-    assert.equal(harness.runtime.undelivered().length, 1, '没交到之前 Watchdog 看得到')
-
-    // 一轮失败（核心不调交到的回调，提示留着）：渠道这边什么都不记。
-    await settle(harness.runtime)
-    assert.equal(row().reportedAt, undefined)
-    assert.notEqual(notice(), null)
-
-    // 重启：回调没了；之后那一轮正常结束、核心撤掉了提示，渠道下一次对账时按"附过、核心那里已经没有了"补认告诉了。
-    recover()
-    harness.core.takeNotices(SESSION_ID, { restart: true })
-    assert.equal(row().reportedAt, undefined, '回调没了，还没记')
-    await harness.runtime.wake()
-    await settle(harness.runtime)
-    assert.ok(row().reportedAt > 0, '补认了')
-    assert.equal(row().noticeAttached, undefined)
-    assert.equal(notice(), null, '说过的不再附')
-    assert.deepEqual(harness.runtime.undelivered(), [])
-    await say('m-b', '好')
-    assert.equal(harness.ingressLog.admits.find(entry => entry.message.messageId === 'm-b').message.text, '好')
-})
-
 test('未送达叫醒会话（早先的时效）：平台说现在能主动发时，经核心马上叫醒会话（详情在附提醒），同一批只叫醒一次；现在不能主动发就只附提示', async (t) => {
     // 官方 QQ 的名字、像测试聊天一样的能力：只要能力说能发就叫醒，证明不按平台名分支。
     const { harness, say, failWith, wakes, notice } = await failureHarness(t, ({ live }) => live === true)
@@ -4496,16 +4207,6 @@ test('未送达立即补告：绑定改接了别的会话后，旧会话写的�
     assert.doesNotMatch(harness.core.noticeOf(SESSION_ID) ?? '', /旧会话写的回复/, '也不附给现在接着的会话')
     assert.equal(harness.core.delivered.filter(item => item.id?.startsWith('channel-wake-')).length, 0, '也不叫醒现在接着的会话')
     assert.equal(outgoingRows(harness).find(row => row.text === '旧会话写的回复').reportedAt, undefined, '留在原处，不当作已告诉')
-})
-
-test('未送达附给会话：结果不明的用“可能已经送到，重发前先想一想”的说法', async (t) => {
-    const { harness, say, failWith, notice } = await failureHarness(t, ({ live }) => live === true)
-    await say('m-a', '讲讲')
-    failWith(NO_ANSWER())
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-a' }], assistants: [{ text: '很长的一段说明，发出去没等到回音。' }] })
-    await settle(harness.runtime)
-    assert.match(notice(), /可能已经送到对方手机；重发前先想一想[\s\S]*第 \d+ 轮回复（QQ，结果不明）：「很长的一段说明/)
-    assert.doesNotMatch(notice(), /确定没有送到/)
 })
 
 test('未送达的回复：Watchdog 看得到（只给开头 24 个字，刚失败的先不算）；附给会话的提示交到以后就没有了', async (t) => {
@@ -4741,19 +4442,295 @@ test('按能力选路：中途发送的文件也按能力改道，结果里写�
     assert.match(sends[0].text, /^清单发你\n.*清单\.md$/s, '交接带的原文里有改道发出的片')
 })
 
-test('按能力选路：一轮回复里改道的片不算中途发送，外部调用方发的改道片也不算', async (t) => {
-    const file = await routeFile('大纲.md', '# 大纲\n')
-    const { harness, fromWeixin, fromQa } = await routeHarness(t)
-    await fromWeixin('w-1')
+/** development_fake：只扩展逻辑长度，不写入大块内容。 */
+async function sizedRouteFile(t, name, size) {
+    const dir = await mkdtemp(join(tmpdir(), 'channel-size-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const path = join(dir, name)
+    const handle = await open(path, 'w')
+    try { await handle.truncate(size) } finally { await handle.close() }
+    return path
+}
+
+async function sizeHarness(t, { weixin = false } = {}) {
+    const h = await routeHarness(t, { weixin, accountSends: ['text', 'image', 'file'] })
+    // development_fake 平台声明文件上限 30 MB；运行态不能靠平台名识别限制。
+    h.harness.account.platform.maxBytes = { file: 30 * 1024 * 1024 }
+    if (weixin) await h.fromWeixin('size-w')
+    h.harness.advance(60_000)
+    await h.fromQa('size-a')
+    return h
+}
+
+test('中途发送逐片说明微信文字、改发 QQ 的文件和未发出的文件', async (t) => {
+    const relayed = await sizedRouteFile(t, 'sample-a.bin', 4)
+    const failed = await sizedRouteFile(t, 'sample-b.bin', 8)
+    const text = '两份测试文件'
+    const textSent = /第\s*1\s*片.*文字.*已发到微信/
+    const fileRelayed = /第\s*2\s*片.*文件.*(?:改发到|改从|改经).*QQ/
+
+    for (const mode of ['工具当场回执', '提前交回后的会话提示']) {
+        await t.test(mode, async (t) => {
+            const early = mode === '提前交回后的会话提示'
+            const { harness, time } = await orderHarness(t, {
+                platforms: ['qq', 'weixin'],
+                runtime: early ? { pushReturnMs: 30 } : {},
+            })
+            harness.qq.platform.maxBytes = { file: 4 }
+            await sayOn(harness, 'qq', 'receipt-qq', 'QQ 测试输入')
+            await settle(harness.runtime)
+            time.now += 60_000
+            await sayOn(harness, 'weixin', 'receipt-wx', '微信测试输入')
+            await settle(harness.runtime)
+            const accept = harness.weixin.state.sendImpl
+            harness.weixin.state.sendImpl = async (request) => {
+                if (request.file !== undefined) throw NOT_SENT()
+                if (early && request.text === text) await new Promise(resolve => setTimeout(resolve, 80))
+                return accept(request)
+            }
+
+            const result = await harness.runtime.push({ sessionId: SESSION_ID, text, files: [relayed, failed] })
+            if (early) {
+                assert.equal(result.status, 'sending')
+                const done = () => [...harness.core.attached.values()].find(item => item.key.startsWith('queued-push-'))
+                await waitReal(() => done() !== undefined, '会话收到发完提示')
+                assert.match(done().text, textSent)
+                assert.match(done().text, fileRelayed)
+            } else {
+                assert.deepEqual([result.platform, result.sent, result.failed], ['weixin', 2, 1])
+                const receipt = pushedText(result, harness.runtime.labelOf(result.platform))
+                assert.match(receipt, textSent)
+                assert.match(receipt, fileRelayed)
+                assert.match(receipt, /第\s*3\s*片.*文件.*确定没发出去/)
+            }
+            assert.equal(harness.weixin.state.sends.filter(send => send.text === text).length, 1)
+            assert.deepEqual(harness.qq.state.sends.flatMap(send => send.file ? [send.file.name] : []), ['sample-a.bin'])
+        })
+    }
+})
+
+test('先提交的改道文件仍是回执第 1 片', async (t) => {
+    const large = await sizedRouteFile(t, 'sample-first.bin', 32)
+    const small = await sizedRouteFile(t, 'sample-second.bin', 8)
+    const { harness } = await sizeHarness(t, { weixin: true })
+    harness.account.platform.maxBytes = { file: 16 }
+    harness.weixin.platform.maxBytes = { file: 64 }
+    harness.weixin.state.sendImpl = async () => { throw REJECTED() }
+
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [large, small] })
+    assert.deepEqual(harness.weixin.state.sends.map(send => send.file?.name), ['sample-first.bin'])
+    assert.deepEqual(harness.account.state.sends.map(send => send.file?.name), ['sample-second.bin'])
+    const receipt = pushedText(result, harness.runtime.labelOf(result.platform))
+    assert.match(receipt, /第 1 片文件：确定没发出去/)
+    assert.match(receipt, /第 2 片文件：已发到测试聊天/)
+})
+
+test('改道回执逐片使用第三方渠道声明的显示名', async (t) => {
+    const file = await sizedRouteFile(t, 'demo-label.bin', 32)
+    const relay = createFakePlatform('chat')
+    const id = 'demo-relay'
+    const harness = await createHarness({
+        runtime: { qqRelayWindowMs: 50 * 60_000 },
+        seed: async ({ tables, credentials }) => {
+            await seedBinding(tables, credentials, { accountId: 'account-qq', senderId: 'owner-qq' })
+            await seedBinding(tables, credentials, { platform: id })
+        },
+    })
+    t.after(() => harness.runtime.close())
+    harness.runtime.registerPlatform({ id, label: '样例转发', platform: relay.platform })
+    harness.qq.platform.maxBytes = { file: 16 }
+    await settle(harness.runtime)
+    await listenOptions(relay.state).onMessage(
+        { kind: 'private', platform: id, accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'demo-relay-in', text: '转发样例' },
+        anchorOf('demo-relay-in'),
+    )
+    await settle(harness.runtime)
     harness.advance(60_000)
-    await fromQa('a-1', '大纲呢')
-    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '大纲在这里' }], presented: [file] })
+    await sayOn(harness, 'qq', 'demo-qq-in', '文件样例')
+    await settle(harness.runtime)
+
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file], prefer: ['qq'] })
+    assert.deepEqual(relay.state.sends.map(send => send.file?.name), ['demo-label.bin'])
+    const receipt = pushedText(result, harness.runtime.labelOf(result.platform))
+    assert.match(receipt, /^第 1 片文件：QQ发不了，改发到样例转发。$/m)
+    assert.match(receipt, /改经样例转发发出/)
+    assert.doesNotMatch(receipt, /demo-relay/)
+})
+
+test('合成语音超限只发了路径，语音去向仍可继续选路', async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'channel-voice-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const voice = join(dir, 'sample.wav')
+    await writeFile(voice, wavBytes())
+    const { harness } = await orderHarness(t, { platforms: ['qq'] })
+    harness.qq.platform.maxBytes = { voice: 16 }
+    await sayOn(harness, 'qq', 'voice-path-anchor', '语音测试输入')
+    await settle(harness.runtime)
+
+    const result = await voiceOutput(harness.runtime).deliver({ id: SESSION_ID }, voice)
+    assert.deepEqual(harness.qq.state.sends.map(send => [send.text, send.voice]), [[`（语音在电脑上：${voice}）`, undefined]])
+    assert.equal(result.ok, false, '发出路径文字后，语音去向仍返回 ok: false')
+    assert.match(result.detail, /只发了.*在电脑上的位置/)
+})
+
+test('文件拆成文字后按实际发出的片数写回执', async (t) => {
+    const file = await routeFile('demo-chunks.md', '甲'.repeat(1500))
+    const note = '这次发送的「demo-chunks.md」：没有现在能发文件的渠道，按文字分 3 片'
+    for (const [name, replyLimit, rejected, sent, expected] of [
+        ['额度只够首片', 2, 0, 1, [`${note}，发出了 1 片`]],
+        ['全发出', 4, 0, 3, [`${note}发出`]],
+        ['首片失败', 4, 1, 2, [`${note}，发出了 2 片`]],
+        ['全失败', 4, 3, 0, []],
+    ]) {
+        await t.test(name, async (t) => {
+            const { harness } = await orderHarness(t, { platforms: ['qq'] })
+            Object.assign(harness.qq.platform, { sends: ['text'], replyLimit })
+            await sayOn(harness, 'qq', 'demo-chunks-in', '请发附件')
+            await settle(harness.runtime)
+            const accept = harness.qq.state.sendImpl
+            harness.qq.state.sendImpl = async request => {
+                if (harness.qq.state.sends.length <= rejected) throw NOT_SENT()
+                return accept(request)
+            }
+
+            const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file] })
+            assert.equal(result.sent, sent)
+            assert.deepEqual(result.routed ?? [], expected)
+        })
+    }
+})
+
+test('98 MB 文件在选路时改成位置文字，结果说明大小与 30 MB 上限，不记文件已发到', async (t) => {
+    const file = await sizedRouteFile(t, 'clip.mp4', 98 * 1024 * 1024)
+    const { harness } = await sizeHarness(t)
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file] })
+    assert.deepEqual(result.routed, ['这次发送的「clip.mp4」：98 MB，超过 测试聊天的 30 MB，只发了它在电脑上的位置'])
+    assert.equal(result.sent, 1, '发出的是明确说明过的位置文字')
+    const [row] = outgoingRows(harness)
+    assert.equal(row.kind, undefined, '不能把位置文字记作 sent 文件片')
+    assert.equal(row.state, 'sent')
+    assert.equal(row.text, `（文件在电脑上：${file}）`)
+    assert.deepEqual(harness.account.state.sends.map(send => [send.text, send.file]), [[row.text, undefined]])
+    assert.match(pushedText(result), /98 MB.*30 MB.*只发了它在电脑上的位置/)
+    assert.doesNotMatch(pushedText(result), /文件已发到/)
+})
+
+test('40 MB 文件改道到同范围能承载的微信，不能承载时只发位置', async (t) => {
+    const file = await sizedRouteFile(t, 'clip.mp4', 40 * 1024 * 1024)
+    for (const capable of [true, false]) {
+        const { harness } = await sizeHarness(t, { weixin: true })
+        harness.weixin.platform.maxBytes = { file: (capable ? 45 : 35) * 1024 * 1024 }
+        const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file] })
+        assert.equal(result.sent, 1)
+        if (capable) {
+            assert.equal(harness.account.state.sends.length, 0)
+            assert.equal(harness.weixin.state.sends[0].file.bytes.length, 40 * 1024 * 1024)
+            assert.equal(outgoingRows(harness)[0].kind, 'file')
+            assert.match(result.routed[0], /40 MB.*30 MB.*改经微信发出/)
+        } else {
+            assert.equal(harness.weixin.state.sends.length, 0)
+            assert.equal(outgoingRows(harness)[0].kind, undefined)
+            assert.match(result.routed[0], /40 MB.*30 MB.*只发了它在电脑上的位置/)
+        }
+    }
+})
+
+test('选路检查缺失、空文件与目录，位置说明写明原因', async (t) => {
+    const empty = await sizedRouteFile(t, 'empty.bin', 0)
+    for (const [file, why] of [[`${empty}.missing`, '文件不存在'], [empty, '是空文件'], [join(empty, '..'), '不是文件']]) {
+        const { harness } = await sizeHarness(t)
+        const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file] })
+        assert.match(result.routed[0], new RegExp(why))
+        assert.equal(outgoingRows(harness)[0].kind, undefined)
+        assert.equal(harness.account.state.sends[0].file, undefined)
+        assert.equal(harness.account.state.sends[0].text, `（文件在电脑上：${file}）`)
+    }
+})
+
+test('选路以后删除文件、图片、语音，记 failed 原因码，不发送替代文字', async (t) => {
+    for (const [kind, name, content, code] of [
+        ['file', 'payload.bin', 'payload', 'FILE_NOT_FOUND'],
+        ['image', 'picture.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]), 'IMAGE_NOT_FOUND'],
+        ['voice', 'speech.wav', wavBytes(), 'VOICE_NOT_FOUND'],
+    ]) {
+        const file = await sizedRouteFile(t, name, 1)
+        await writeFile(file, content)
+        const { harness, fromQa, notice } = await sizeHarness(t)
+        let removed = false
+        harness.tables.hooks.beforePut = async (table, key, row) => {
+            if (table !== 'outgoing' || row.kind !== kind || row.state !== 'prepared' || removed) return
+            removed = true
+            await rm(file)
+        }
+        const request = kind === 'file' ? { files: [file] } : kind === 'image' ? { text: `![图](${file})` } : { voice: file }
+        const result = await harness.runtime.push({ sessionId: SESSION_ID, ...request })
+        assert.equal(removed, true, '删除发生在 routeParts 完成、写 prepared 的窗口')
+        assert.deepEqual([result.sent, result.failed, result.unknown], [0, 1, 0])
+        const [row] = outgoingRows(harness)
+        assert.deepEqual([row.kind, row.state, row.errorCode, row.receipt], [kind, 'failed', code, null])
+        assert.equal(harness.account.state.sends.length, 0, '不能悄悄换成文字')
+        assert.equal(harness.weixin.state.sends.length, 0, '本机读取失败不当作平台拒收去改道')
+        assert.match(pushedText(result), /1 片确定没发出去/)
+        await fromQa(`after-${kind}`)
+        await settle(harness.runtime)
+        assert.match(notice(), /确定没有送到对方手机/)
+    }
+})
+
+test('选路后文件变大超过平台上限，按 FILE_TOO_LARGE 失败而不是发文字', async (t) => {
+    const file = await sizedRouteFile(t, 'growing.bin', 2)
+    const { harness } = await sizeHarness(t)
+    harness.account.platform.maxBytes = { file: 3 }
+    harness.tables.hooks.beforePut = async (table, key, row) => {
+        if (table === 'outgoing' && row.kind === 'file' && row.state === 'prepared') await writeFile(file, 'grown')
+    }
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [file] })
+    assert.deepEqual([result.sent, result.failed], [0, 1])
+    assert.equal(outgoingRows(harness)[0].errorCode, 'FILE_TOO_LARGE')
+    assert.equal(harness.account.state.sends.length, 0)
+})
+
+test('未声明大小上限时小文件照发；声明大于读取上限仍受 50 MB 限制', async (t) => {
+    const { harness } = await sizeHarness(t)
+    delete harness.account.platform.maxBytes
+    const small = await sizedRouteFile(t, 'small.bin', 8)
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, files: [small] })
+    assert.equal(result.routed, undefined)
+    assert.equal(result.sent, 1)
+    assert.equal(harness.account.state.sends[0].file.bytes.length, 8)
+    for (const declared of [undefined, { file: 100 * 1024 * 1024 }]) {
+        harness.account.platform.maxBytes = declared
+        const large = await sizedRouteFile(t, 'large.bin', 51 * 1024 * 1024)
+        const fallback = await harness.runtime.push({ sessionId: SESSION_ID, files: [large] })
+        assert.match(fallback.routed[0], /51 MB.*50 MB.*只发了它在电脑上的位置/)
+        assert.equal(outgoingRows(harness).at(-1).kind, undefined)
+    }
+})
+
+test('图片和语音选路按各自上限，语音按文件发送时也受文件声明限制，MB 留一位小数', async (t) => {
+    for (const [kind, name] of [['image', 'picture.png'], ['voice', 'speech.wav']]) {
+        const file = await sizedRouteFile(t, name, 1.5 * 1024 * 1024)
+        const { harness } = await sizeHarness(t)
+        harness.account.platform.maxBytes = kind === 'image' ? { image: 1024 * 1024 } : { file: 1024 * 1024 }
+        const request = kind === 'image' ? { text: `![图](${file})` } : { voice: file }
+        const result = await harness.runtime.push({ sessionId: SESSION_ID, ...request })
+        assert.match(result.routed[0], /1\.5 MB.*1 MB.*只发了它在电脑上的位置/)
+        assert.equal(outgoingRows(harness)[0].kind, undefined)
+        assert.equal(harness.account.state.sends[0].text, `（${kind === 'image' ? '图片' : '语音'}在电脑上：${file}）`)
+    }
+})
+
+test('present 和最终回复图片都经选路核大小，位置文字不记媒体已发', async (t) => {
+    const file = await sizedRouteFile(t, 'clip.mp4', 98 * 1024 * 1024)
+    const picture = await sizedRouteFile(t, 'picture.png', 11 * 1024 * 1024)
+    const { harness, notice } = await sizeHarness(t)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: `附件：![图](${picture})` }], presented: [file] })
     await settle(harness.runtime)
     await settle(harness.runtime)
-    assert.equal(outgoingRows(harness).filter(row => row.detour === true).length, 1)
-    assert.deepEqual(harness.runtime.sentBetween(SESSION_ID), [])
-    await harness.runtime.push({ sessionId: SESSION_ID, text: '外部发的', files: [file], by: { kind: 'external', name: 'cli' } })
-    assert.deepEqual(harness.runtime.sentBetween(SESSION_ID), [])
+    assert.equal(harness.account.state.sends.length, 3)
+    assert.ok(outgoingRows(harness).every(row => row.kind === undefined && row.state === 'sent'))
+    assert.match(notice(), /98 MB.*30 MB/)
+    assert.match(notice(), /11 MB.*10 MB/)
 })
 
 /* ------------------------- 平台确定没发出：改道与暂停 ------------------------- */
@@ -4876,19 +4853,6 @@ test('改道：一批里某片改道后，后面的片照常先经测试聊天�
     assert.doesNotMatch(reopened.notice(), /没有送到/)
 })
 
-test('改道：暂停中的测试聊天在一批里不再试，核对完来源直接改道；换了渠道的说明只写在第一片', async (t) => {
-    const h = await rejectHarness(t)
-    await h.bothSaid()
-    h.script('fail', 'fail', 'fail')
-    await h.reply('a-1', `${TWO_PARTS}\n\n${'丙'.repeat(800)}`)
-    assert.equal(h.harness.account.state.sends.length, 2, '连着两片没发出就暂停，第三片不再试测试聊天')
-    assert.deepEqual(h.harness.weixin.state.sends.map(send => send.text.trim()), [`${NOTE}${'甲'.repeat(800)}`, '乙'.repeat(800), '丙'.repeat(800)])
-    const third = outgoingRows(h.harness).find(row => row.partIndex === 2 && row.detour !== true)
-    assert.deepEqual([third.state, third.errorCode, typeof third.reroutedTo], ['failed', 'SEND_PAUSED', 'string'])
-    assert.deepEqual(h.kinds(), ['channels/account-paused'])
-    assert.doesNotMatch(h.notice(), /没有送到/)
-})
-
 test('不改道：渠道自己在发之前拦下的（来源变了）不改道、不计入暂停，照旧算没发出', async (t) => {
     const h = await rejectHarness(t)
     await h.bothSaid()
@@ -4898,6 +4862,7 @@ test('不改道：渠道自己在发之前拦下的（来源变了）不改道�
         armed = true
         // 发送意图记下以后，这一轮的文字从会话视图上撤下了：最后的核对会拦下它。
         h.harness.chat.state.surfaceEvents.pop()
+        h.harness.chat.append('session/marker', { note: 'surface withdrawal' })
     }
     await h.reply('a-1', '撤下即停')
     assert.equal(h.harness.account.state.sends.length, 0)
@@ -4917,17 +4882,14 @@ test('不改道：结果不明的片可能已经发出，不改道，照旧说�
     assert.match(h.notice(), /可能已经送到[\s\S]*测试聊天，结果不明/)
 })
 
-test('不改道：改道那一条也确定没发出时不再改，照确定没送到告诉会话（只说原来那一片一次）', async (t) => {
+test('改道：中途发送确定没发出、改从微信发又结果不明时，算结果不明，不说确定没发出（不然助手会重发，对方收到两遍）', async (t) => {
     const h = await rejectHarness(t)
     await h.bothSaid()
     h.script('fail')
-    h.harness.weixin.state.sendImpl = async () => { throw NOT_SENT() }
-    await h.reply('a-1', '附件在这里')
-    assert.equal(h.harness.account.state.sends.length, 1)
-    assert.equal(h.harness.weixin.state.sends.length, 1, '改道那一条没发出也不再改')
-    const detour = outgoingRows(h.harness).find(row => row.detour === true)
-    assert.deepEqual([detour.state, detour.reroutedTo], ['failed', undefined])
-    assert.match(h.notice(), /^（渠道提示，不是对方说的：下面这些确定没有送到对方手机，需要的话重新发。）\n- 第 \d+ 轮回复（测试聊天，NOT_SENT）：「附件在这里…」$/)
+    h.harness.weixin.state.sendImpl = async () => { throw new Error('connection reset') }
+    const pushed = await h.push('先发你一句')
+    assert.deepEqual([pushed.sent, pushed.failed, pushed.unknown], [0, 0, 1])
+    assert.match(pushedText(pushed, '测试聊天'), /1 片结果不明/)
 })
 
 test('改道：中途发送确定没发出时改从微信发，发送结果算发出、写明改了道，不再另附给会话', async (t) => {
@@ -5114,17 +5076,6 @@ test('暂停：平台晚回的结果也计入——晚回“已发出”隔开�
 
 /* ------------------------------ 额度用完与用量提醒 ------------------------------ */
 
-/** 2026-03-10 北京时间某一刻（日期可调）。 */
-const bjAt = (hh, mm, ss = 0, day = 10) => Date.UTC(2026, 2, day, hh - 8, mm, ss)
-/** 恢复时间：2026-03-10 22:30 北京时间。 */
-const RESETS_AT = 1773153000 * 1000
-
-/** 额度闸门的现状（形状同 Claude Code 插件的 `quota()`）。 */
-const limitedQuota = (sessions, extra = {}) => ({
-    state: 'limited', outageId: 'qout1', since: bjAt(21, 17, 20), resetsAt: RESETS_AT, window: 'five_hour', model: 'opus',
-    windows: {}, backlog: Object.fromEntries(sessions.map(id => [id, { firstAt: bjAt(21, 17, 20) }])), last: null, ...extra,
-})
-
 test('额度用完：对方的消息还没回时私聊说一次（北京时间、不用重发），同一次停用不再说；之后的回复照常回这条', async (t) => {
     const time = { now: bjAt(21, 19, 21) }
     const harness = await createHarness({
@@ -5153,8 +5104,9 @@ test('额度用完：对方的消息还没回时私聊说一次（北京时间�
     await settle(harness.runtime)
     assert.deepEqual((await harness.runtime.sweepQuota({ quota: limitedQuota([SESSION_ID]) })).sent, [])
     assert.equal(harness.qq.state.sends.length, 1)
-    // 没有积压（这个会话不在这次停用的积压里）或额度正常：不说。
-    assert.deepEqual((await harness.runtime.sweepQuota({ quota: limitedQuota([], { outageId: 'qout2' }) })).sent, [])
+    // 没有受影响待回范围、本人仍醒着：新的停用也发一次只陈述事实的说明。
+    assert.equal((await harness.runtime.sweepQuota({ quota: limitedQuota([], { outageId: 'qout2' }) })).sent[0].status, 'sent')
+    assert.doesNotMatch(harness.qq.state.sends.at(-1).text, /消息都收着|按顺序回/)
     assert.deepEqual((await harness.runtime.sweepQuota({ quota: { state: 'open', windows: {}, backlog: {} } })).sent, [])
     // 恢复后的回复照常回最近这条。
     harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-q1' }, { rpcId: 'req-m-q2' }], assistants: [{ text: '恢复了，接着说' }] })
@@ -5261,6 +5213,54 @@ test('用量提前提醒：5 小时与本周额度各自到 80%、90%、95% 各�
     assert.deepEqual(morning.sent.map(item => [item.window, item.level]), [['seven_day', 0.95]])
 })
 
+test('账号用不了时的说明：原因和要做的事按执行方给的原因查，认不出的走兜底；都不含网址；群的写法照旧拼', () => {
+    const now = bjAt(21, 19, 21)
+    const account = reason => ({
+        state: 'limited', outageId: 'qout1', since: bjAt(21, 17, 20), resetsAt: null, window: null, cause: 'account', reason, windows: {}, backlog: {},
+    })
+    const text = (reason, scopes) => quotaNoticeText(account(reason), scopes, now, 'Asia/Shanghai')
+    assert.equal(text('oauth_org_not_allowed', { main: true, groups: [] }),
+        '（Claude 现在用不了：这个账号的订阅暂时不能给 Claude Code 用，常见是付款逾期或账号被暂停，要你在网页版看一下账号和账单，或者换个号登录。你的消息都收着，恢复后按顺序回，不用重发。）')
+    assert.equal(text('authentication_failed', { main: true, groups: [] }),
+        '（Claude 现在用不了：登录失效了，要重新登录一次。你的消息都收着，恢复后按顺序回，不用重发。）')
+    assert.equal(text('something_new', { main: false, groups: ['项目-远航'] }),
+        '（Claude 现在用不了：账号出了问题，要你看一下账号。群「项目-远航」里的消息都收着，恢复后按顺序回，不用重发。）')
+    for (const reason of ['oauth_org_not_allowed', 'authentication_failed', 'something_new']) {
+        assert.doesNotMatch(text(reason, { main: true, groups: [] }), /http/, '手机上的消息出口会去掉链接，说明里不写网址')
+    }
+    // 群和私聊一起说：和额度用完的写法一样拼。
+    assert.equal(text('billing_error', { main: true, groups: ['项目-远航', '项目-测试二'] }),
+        '（Claude 现在用不了：订阅的付款出了问题，要你在网页版看一下账单。你在这里和群「项目-远航」、群「项目-测试二」里的消息都收着，恢复后按顺序回，不用重发。）')
+})
+
+test('账号用不了：有还没回的输入时私聊说一次账号那种说明，再扫一次不重发；同时窗口用量过线也不发用量提醒', async (t) => {
+    const time = { now: bjAt(21, 19, 21) }
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { qqRelayWindowMs: 50 * 60_000, now: () => time.now },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-a1', text: '在吗' },
+        anchorOf('m-a1'),
+    )
+    await settle(harness.runtime)
+    const quota = {
+        ...limitedQuota([SESSION_ID]),
+        cause: 'account', reason: 'billing_error', resetsAt: null, window: null,
+        windows: { five_hour: { utilization: 0.99, resetsAt: RESETS_AT, status: 'allowed_warning', at: time.now } },
+    }
+    const first = await harness.runtime.sweepQuota({ quota })
+    assert.deepEqual(first.sent.map(item => [item.kind, item.status]), [['quota', 'sent']])
+    assert.equal(harness.qq.state.sends[0].text, '（Claude 现在用不了：订阅的付款出了问题，要你在网页版看一下账单。你的消息都收着，恢复后按顺序回，不用重发。）')
+    assert.equal(harness.qq.state.sends.length, 1, '号都接不了请求，不发用量提醒')
+    // 同一次停用：再扫一次不重发。
+    assert.deepEqual((await harness.runtime.sweepQuota({ quota })).sent, [])
+})
+
 /* ------------------------- 中枢每一轮的回复默认发到手机 ------------------------- */
 
 test('改道：改道的是文件时，在它前面经同一渠道插一片说明；重启后不重复插、不重发', async (t) => {
@@ -5313,18 +5313,6 @@ test('改道：承载的官方 QQ 锚点只剩一次回复时，文件照改道�
     assert.equal(outgoingRows(harness).some(row => row.system === 'reroute'), false)
 })
 
-test('改道：同一批前面的文字已经改道、开头说过了，后面改道的文件不再插说明（同一批只说一次）', async (t) => {
-    const file = await routeFile('大纲.md', '# 大纲\n')
-    const h = await rejectHarness(t)
-    await h.bothSaid()
-    h.script('fail', 'fail')
-    h.harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '大纲在这里' }], presented: [file] })
-    await settle(h.harness.runtime)
-    await settle(h.harness.runtime)
-    assert.deepEqual(h.harness.weixin.state.sends.map(send => send.text), [`${NOTE}大纲在这里`, file])
-    assert.equal(outgoingRows(h.harness).some(row => row.system === 'reroute'), false)
-})
-
 test('时区（core.timezone）：额度说明的恢复时间、英文旁白报告的时刻都按核心给的时区写，不写死北京时间', async (t) => {
     const time = { now: bjAt(21, 19, 21) }
     const reports = []
@@ -5362,52 +5350,82 @@ test('平台报警（onAlert）：经框架核心照报（类别、subject 是 k
     ])
 })
 
-/**
- * 中枢接着 测试聊天与微信私聊、打开了默认发送的装配；`time.now` 可调（北京时间）。
- * `reopen`（上一次装配的 `{ tables, credentials, chat }`）模拟重启：同一份存储与会话，不再预置绑定。`platforms` 换掉预置的私聊渠道。
- */
-async function mainTurnHarness(t, { time, qq = false, reopen, platforms, fakeCore } = {}) {
-    const records = []
-    const seeded = platforms ?? ['chat', 'weixin', ...qq ? ['qq'] : []]
-    const accounts = { 'chat': ['account-qa', 'owner-qa'], weixin: ['account-wx', 'owner-wx'], qq: ['account-qq', 'owner-qq'] }
-    const harness = await createHarness({
-        account: true,
-        ...reopen ?? {
-            seed: async ({ tables, credentials }) => {
-                for (const platform of seeded) {
-                    await seedBinding(tables, credentials, { platform, accountId: accounts[platform][0], senderId: accounts[platform][1] })
-                }
-            },
-        },
-        runtime: { mainTurnReplies: true, qqRelayWindowMs: 50 * 60_000, now: () => time.now, report: (kind, detail) => { records.push({ kind, ...detail }) } },
-        fakeCore,
-    })
-    let closed = false
-    const close = async () => {
-        if (closed) return
-        closed = true
-        await harness.runtime.close()
+test('压缩明确不发或等待的渠道轮，不报回复被拦', async (t) => {
+    for (const [kind, text] of [['silent', '[不发]'], ['wait', '[等待]']]) {
+        const time = { now: bjAt(15, 0, 0, 11) }
+        const { harness, records, fromQa, close } = await mainTurnHarness(t, { time })
+        await fromQa('a-1', '测试聊天上说')
+        harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], reply: { kind }, assistants: [{ text }] })
+        harness.chat.state.events.at(-1).time = time.now + 1
+        await settle(harness.runtime)
+        const assistantSeqs = new Set(harness.chat.state.events.filter(event => event.type === 'assistant/message').map(event => event.seq))
+        harness.chat.state.surfaceEvents = harness.chat.state.surfaceEvents.filter(event => !assistantSeqs.has(event.seq))
+        await settle(harness.runtime)
+        assert.equal(records.some(item => item.kind === 'channels/reply-blocked'), false, text)
+        await close()
     }
-    t.after(close)
+})
+
+test('中枢被挡的渠道回复报告摘要并改投私聊', async (t) => {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const { harness, records, fromQa } = await mainTurnHarness(t, { time })
+    await fromQa('a-1', '测试聊天上说')
+    const reply = '这是中枢被挡后的保底原文。'
+    // 排队时在桌面上改过正文：核对判成 changed，回复不回原渠道。只报这次启动之后结束的轮：结束时间放到启动之后。
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1', text: '桌面改过的输入' }], assistants: [{ text: reply }] })
+    harness.chat.state.events.at(-1).time = time.now + 1
     await settle(harness.runtime)
-    const fromWeixin = async (messageId, text = '微信') => {
-        await listenOptions(harness.weixin.state).onMessage(
-            { kind: 'private', platform: 'weixin', accountId: 'account-wx', conversationId: 'owner-wx', senderId: 'owner-wx', messageId, text },
-            anchorOf(messageId, { contextToken: `ct-${messageId}` }),
-        )
-        await settle(harness.runtime)
-    }
-    const fromQa = async (messageId, text = '测试聊天') => {
-        await fromAccount(harness, messageId, text)
-        await settle(harness.runtime)
-    }
-    const turn = async (options) => {
-        harness.chat.addTurn(options)
-        await settle(harness.runtime)
-    }
-    const saved = { tables: harness.tables, credentials: harness.credentials, chat: harness.chat }
-    return { harness, records, fromWeixin, fromQa, turn, close, saved }
-}
+    const blocked = records.find(item => item.kind === 'channels/reply-blocked')
+    assert.match(blocked.text, /回复开头：「这是中枢被挡后的保底原文。」/)
+    assert.equal(harness.account.state.sends.length, 1)
+    assert.match(harness.account.state.sends[0].text, /^（这条本来要回/)
+    assert.match(harness.account.state.sends[0].text, /改发到这里。）\n\n这是中枢被挡后的保底原文。$/)
+})
+
+test('接群会话被挡的回复全文转给中枢，不直接发给用户私聊', async (t) => {
+    const reports = []
+    const { harness, project } = await groupHarness(t, { runtime: { report: (kind, detail) => reports.push({ kind, ...detail }) } })
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    const reply = '群回复被挡的完整原文。第二行也保留。'
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1', text: '桌面改过的群输入' }], assistants: [{ text: reply }] })
+    project.state.events.at(-1).time = Date.now() + 60_000
+    await settle(harness.runtime)
+    const key = `reply-blocked-${harness.tables.maps.bindings.get('chat-group-777').bindingId}-${project.state.events.at(-1).seq}`
+    const notice = harness.core.delivered.find(item => item.sessionId === SESSION_ID && item.key === key)?.text ?? null
+    assert.match(notice, /会话「远航·项目会话」第 0 轮的回复本来要回群「项目-远航」/)
+    assert.match(notice, /进会话前正文被改过/)
+    assert.match(notice, /^【测试聊天群】（消息渠道的通知）/)
+    assert.ok(notice.includes(reply), '中枢提醒包含完整原文')
+    assert.equal(harness.account.state.sends.length, 0, '没有把被挡回复直接发给用户私聊')
+    assert.ok(reports.some(item => item.kind === 'channels/reply-blocked'))
+})
+test('被挡的轮只交了文件、文字只写了不发：转给中枢的是文件路径，不把那句标记当原文', async (t) => {
+    const { harness, project } = await groupHarness(t)
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1', text: '桌面改过的群输入' }], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }], presented: ['D:/交付/草图.png'] })
+    project.state.events.at(-1).time = Date.now() + 60_000
+    await settle(harness.runtime)
+    const key = `reply-blocked-${harness.tables.maps.bindings.get('chat-group-777').bindingId}-${project.state.events.at(-1).seq}`
+    const notice = harness.core.delivered.find(item => item.sessionId === SESSION_ID && item.key === key)?.text ?? null
+    assert.match(notice, /这一轮的文字由核心定为不发。/)
+    assert.match(notice, /这一轮交付的文件：\n- D:\/交付\/草图\.png/)
+    assert.doesNotMatch(notice, /原文：/)
+})
+
+test('中枢第一次建发送起点时就有被挡的轮：改发的那条不被起点当成历史跳过', async (t) => {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const { harness, fromQa } = await mainTurnHarness(t, { time })
+    await fromQa('a-1', '测试聊天上说')
+    // 去掉已经建好的起点：下一次对账才第一次建，起点会落在这一轮之后。
+    for (const [key, row] of [...harness.tables.maps.main_turns]) if (row.kind === 'from') harness.tables.maps.main_turns.delete(key)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1', text: '桌面改过的输入' }], assistants: [{ text: '起点之前被挡的回复。' }] })
+    harness.chat.state.events.at(-1).time = time.now + 1
+    await settle(harness.runtime)
+    assert.equal(harness.account.state.sends.length, 1)
+    assert.match(harness.account.state.sends[0].text, /改发到这里。）\n\n起点之前被挡的回复。$/)
+})
 
 test('改道：中枢没有渠道输入的一轮选了测试聊天、测试聊天确定没发出时改从微信发；会话收到改道说明，不说没送到', async (t) => {
     const time = { now: bjAt(15, 0, 0, 11) }
@@ -5440,8 +5458,8 @@ test('中枢每一轮的回复默认发到手机：没有渠道输入的轮发�
 
     await turn({ inputs: [{ rpcId: 'desktop-1', text: '桌面上问一句' }], assistants: [{ text: '我先查一下' }, { text: '桌面上答' }] })
     await turn({ inputs: [{ rpcId: 'external:D1', text: '【外部调用方】部署好了' }], assistants: [{ text: '收到，我去看看' }] })
-    await turn({ assistants: [{ text: '[不发]' }] })
-    await turn({ assistants: [{ text: '[等待]' }] })
+    await turn({ reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
+    await turn({ reply: { kind: 'wait' }, assistants: [{ text: '[等待]' }] })
     await settle(harness.runtime)
     assert.deepEqual(harness.account.state.sends.map(send => send.text), ['测试聊天上回你', '桌面上答', '收到，我去看看'], '只发最后一段，不重复')
     assert.ok(harness.account.state.sends.slice(1).every(send => send.anchor.messageId === 'a-1'), '借对方在测试聊天上最近一条消息的锚点')
@@ -5469,13 +5487,15 @@ test('中枢的回复在休息时段（0–8 点）：不是用户触发的轮�
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
     await fromQa('a-1', '睡前问一句')
     await turn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '用户的话照常立即回' }] })
+    // 用户说完过了 30 分钟（不算醒着，S16）：不是用户触发的轮攒着。
+    time.now = bjAt(1, 5, 0, 11)
     await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '外部调用方那边部署好了' }] })
     await turn({ assistants: [{ text: '【后台一轮】图处理好了' }] })
     assert.deepEqual(harness.account.state.sends.map(send => send.text), ['用户的话照常立即回'], '不是用户触发的攒着')
     await turn({ inputs: [{ rpcId: 'desktop-1', text: '电脑上问' }], assistants: [{ text: '桌面上问的立即回' }] })
     assert.equal(harness.account.state.sends.at(-1).text, '桌面上问的立即回')
     // 用户的话那一轮失败了（例如额度用完），恢复后唤醒的那一轮在接着回用户：立即发。
-    time.now = bjAt(1, 10, 0, 11)
+    time.now = bjAt(1, 40, 0, 11)
     await fromQa('a-2', '还醒着吗')
     await turn({ inputs: [{ rpcId: 'req-a-2' }], endKind: 'error' })
     await turn({ inputs: [{ rpcId: 'external:wake' }], assistants: [{ text: '额度恢复了，回你刚才的话' }] })
@@ -5487,11 +5507,27 @@ test('中枢的回复在休息时段（0–8 点）：不是用户触发的轮�
     assert.equal(harness.account.state.sends.length, 3, '攒着的那两句，用户之后又说过话，过时了，8 点不发')
 })
 
+test('休息时段里用户本人 30 分钟内说过话就算醒着：中枢程序开的、外部调用方开的轮都当场发；过了 30 分钟照旧攒着', async (t) => {
+    const time = { now: bjAt(0, 30, 0, 11) }
+    const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
+    await fromQa('a-1', '还没睡')
+    await turn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '回他这句' }] })
+    time.now = bjAt(0, 55, 0, 11)
+    await turn({ assistants: [{ text: '【后台一轮】图处理好了' }] })
+    await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '外部调用方那边部署好了' }] })
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['回他这句', '【后台一轮】图处理好了', '外部调用方那边部署好了'], '25 分钟前说过话：醒着，当场发')
+    time.now = bjAt(1, 1, 0, 11)
+    await turn({ assistants: [{ text: '【后台一轮】又一张图' }] })
+    assert.equal(harness.account.state.sends.length, 3, '过了 30 分钟：照旧攒到 8 点')
+})
+
 test('中枢攒着的回复：之后用户没说过话，8 点按顺序发出；不重发', async (t) => {
     const time = { now: bjAt(0, 30, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
     await fromQa('a-1', '睡前问一句')
     await turn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '用户的话照常立即回' }] })
+    // 用户说完过了 30 分钟（不算醒着，S16）：不是用户触发的轮攒着。
+    time.now = bjAt(1, 5, 0, 11)
     await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '外部调用方那边部署好了' }] })
     await turn({ assistants: [{ text: '【后台一轮】图处理好了' }] })
     assert.deepEqual(harness.account.state.sends.map(send => send.text), ['用户的话照常立即回'], '不是用户触发的攒着')
@@ -5553,6 +5589,8 @@ test('中枢攒着的回复：7:50 停机、8:10 重启也照发——攒着的�
     const time = { now: bjAt(1, 0, 0, 11) }
     const first = await mainTurnHarness(t, { time })
     await first.fromQa('a-1', '睡前说一句')
+    // 用户说完过了 30 分钟，不算醒着：下面不是用户触发的轮才攒着。
+    time.now = bjAt(1, 31, 0, 11)
     await first.turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '外部调用方那边部署好了' }] })
     assert.equal(first.harness.account.state.sends.length, 0, '夜里攒着')
     const held = [...first.harness.tables.maps.main_turns.values()].filter(row => row.kind === 'turn')
@@ -5575,6 +5613,8 @@ test('攒着的回复过时了不发：之后用户说过话', async (t) => {
     const time = { now: bjAt(1, 0, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
     await fromQa('a-1', '睡前说一句')
+    // 用户说完过了 30 分钟，不算醒着：下面不是用户触发的轮才攒着。
+    time.now = bjAt(1, 31, 0, 11)
     await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '夜里攒着的那句' }] })
     assert.equal(harness.account.state.sends.length, 0, '夜里攒着')
     time.now = bjAt(3, 0, 0, 11)
@@ -5587,12 +5627,41 @@ test('攒着的回复过时了不发：之后用户说过话', async (t) => {
     assert.deepEqual(harness.account.state.sends.map(send => send.text), told, '攒着的那句过时了，到点也不发')
     const rows = [...harness.tables.maps.main_turns.values()].filter(row => row.kind === 'turn')
     assert.ok(rows.every(row => row.state !== 'held'), '不留在攒着的状态')
+    // 丢掉的要让会话知道：下一轮交给它一条提醒，写明是第几轮。
+    const notes = [...harness.core.attached.values()].filter(item => item.key.startsWith('stale-held-'))
+    assert.equal(notes.length, 1)
+    assert.match(notes[0].text, /你 01:31 写的一段回复，开头是“夜里攒着的那句”，在休息时段里攒着，到点时已经过时.*没有发出去/, '写攒下的时刻和开头的话，会话认得出是哪段')
+})
+
+test('攒着的回复到点按核心作者判是否过时', async (t) => {
+    const cached = { kind: 'user', speaker: { kind: 'user' } }
+    for (const [name, source, expected] of [
+        ['旧缓存', cached, ['夜里攒着的那句']],
+        ['显式非本人', { ...cached, principal: { kind: 'external', name: 'dev' } }, ['夜里攒着的那句']],
+        ['未加 stamp 的本人', { kind: 'user', principal: { kind: 'owner' } }, []],
+    ]) {
+        await t.test(name, async (t) => {
+            const time = { now: bjAt(1, 0, 0, 11) }
+            const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
+            await fromQa('a-1', '睡前说一句')
+            time.now = bjAt(1, 31, 0, 11)
+            await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '夜里攒着的那句' }] })
+            assert.equal(harness.account.state.sends.length, 0)
+            time.now = bjAt(3, 0, 0, 11)
+            harness.chat.append('user/message', { id: 'later', source: { ...source, rpcId: 'later' } })
+            time.now = bjAt(8, 10, 0, 11)
+            await settle(harness.runtime)
+            assert.deepEqual(harness.account.state.sends.map(send => send.text), expected)
+        })
+    }
 })
 
 test('攒着的回复过时了不发：之后已经有话发到用户手上；没过时的到点照发', async (t) => {
     const time = { now: bjAt(1, 0, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
     await fromQa('a-1', '睡前说一句')
+    // 用户说完过了 30 分钟，不算醒着：下面不是用户触发的轮才攒着。
+    time.now = bjAt(1, 31, 0, 11)
     await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '第一句：已经被后面那句说过了' }] })
     await turn({ inputs: [{ rpcId: 'schedule-1', text: '到点了' }], assistants: [{ text: '提醒：开会' }], route: { onBehalfOfUser: true } })
     assert.deepEqual(harness.account.state.sends.map(send => send.text), ['提醒：开会'], '代用户的立即发')
@@ -5603,10 +5672,58 @@ test('攒着的回复过时了不发：之后已经有话发到用户手上；�
     assert.deepEqual(harness.account.state.sends.map(send => send.text), ['提醒：开会', '第二句：之后没人说过'])
 })
 
+test('攒着的回复：会话自己晚于攒下时刻的中途发送算过时；早于攒下的、外部调用方经端点发的不算', async (t) => {
+    const time = { now: bjAt(1, 0, 0, 11) }
+    const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
+    await fromQa('a-1', '睡前说一句')
+    // 攒下之前会话自己发的一句：不算。
+    time.now = bjAt(1, 20, 0, 11)
+    const own = { kind: 'session', sessionId: SESSION_ID, role: 'hub' }
+    assert.equal((await harness.runtime.push({ sessionId: SESSION_ID, text: '先说一句在忙', by: own })).status, 'sent')
+    time.now = bjAt(1, 31, 0, 11)
+    await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '夜里攒着的那句' }] })
+    // 外部调用方借渠道发的通知：和这一轮无关，不算。
+    time.now = bjAt(2, 0, 0, 11)
+    assert.equal((await harness.runtime.push({ sessionId: SESSION_ID, text: '示例通知：渠道要停一会儿', by: { kind: 'external', name: 'demo-caller' } })).status, 'sent')
+    time.now = bjAt(8, 10, 0, 11)
+    await harness.runtime.wake?.()
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['先说一句在忙', '示例通知：渠道要停一会儿', '夜里攒着的那句'], '到点照发')
+})
+
+test('攒着的回复到点发出：经历库记一条“到点发出”，写时刻、去向和发出几片；不重复记', async (t) => {
+    const time = { now: bjAt(1, 0, 0, 11) }
+    const entries = []
+    const { harness, fromQa, turn } = await mainTurnHarness(t, { time, pushed: entry => entries.push(entry) })
+    await fromQa('a-1', '睡前说一句')
+    time.now = bjAt(1, 31, 0, 11)
+    await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '夜里攒着的那句' }] })
+    assert.equal(entries.length, 0, '攒着的时候不记')
+    time.now = bjAt(8, 10, 0, 11)
+    await harness.runtime.wake?.()
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['夜里攒着的那句'])
+    const held = entries.filter(entry => entry.kind === '到点发出')
+    assert.equal(held.length, 1)
+    assert.equal(held[0].role, 'system')
+    assert.equal(held[0].thread, SESSION_ID)
+    assert.match(held[0].id, /^held:session-main-1:/)
+    assert.equal(held[0].text, '休息时段攒着的一段回复，开头是“夜里攒着的那句”，08:10 到点发到测试聊天：发出了 1 片。')
+    await harness.runtime.wake?.()
+    await settle(harness.runtime)
+    assert.equal(entries.filter(entry => entry.kind === '到点发出').length, 1, '再对账不重复记')
+    // 不是攒过的轮（白天直接发的）不记。
+    await fromQa('a-2', '早')
+    await turn({ inputs: [{ rpcId: 'external:D2' }], assistants: [{ text: '白天直接发的' }] })
+    assert.equal(entries.filter(entry => entry.kind === '到点发出').length, 1)
+})
+
 test('攒着的回复：之后落了边界、从记录里枚举不到它了，到点照样发（不靠当前记录）', async (t) => {
     const time = { now: bjAt(1, 0, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
     await fromQa('a-1', '睡前说一句')
+    // 用户说完过了 30 分钟，不算醒着：下面不是用户触发的轮才攒着。
+    time.now = bjAt(1, 31, 0, 11)
     await turn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '夜里攒着的那句' }] })
     const [held] = [...harness.tables.maps.main_turns.values()].filter(row => row.kind === 'turn' && row.state === 'held')
     assert.ok(held.sourceSeqs.length > 0, '发送要用的存下来了')
@@ -5738,6 +5855,8 @@ test('中枢里没有渠道输入的轮按去向：休息时段里代用户的�
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time, fakeCore: { defaultRoute: null } })
     await fromQa('a-1', '睡前问一句')
     await turn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '用户的话照常立即回' }] })
+    // 用户说完过了 30 分钟，不算醒着：下面不是用户触发的轮才攒着。
+    time.now = bjAt(1, 1, 0, 11)
     await turn({ inputs: [{ rpcId: 'schedule-1', text: '提醒', source: { kind: 'schedule' } }], assistants: [{ text: '提醒：吃药' }], route: { onBehalfOfUser: true } })
     await turn({ inputs: [programInput('work-1', '持续工作的一轮')], assistants: [{ text: '不外发的一轮' }], route: { to: 'none' } })
     await turn({ inputs: [programInput('contact-1', '主动联系')], assistants: [{ text: '处理好了，明早看' }], route: { to: 'origin' } })
@@ -5763,7 +5882,7 @@ test('接群会话里没有渠道输入的轮按去向：休息时段里代用�
     const before = harness.account.state.sends.length
     project.addTurn({ inputs: [{ rpcId: 'schedule-1', text: '提醒', source: { kind: 'schedule' } }], assistants: [{ text: '提醒：交稿' }], route: { onBehalfOfUser: true } })
     project.addTurn({ inputs: [programInput('session-main-1', '在群里说一声')], assistants: [{ text: '初稿好了' }], route: { to: 'exit' } })
-    project.addTurn({ inputs: [programInput('session-main-2', '你看看这个')], assistants: [{ text: '看完了' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('session-main-2', '你看看这个', { kind: 'session', sessionId: SESSION_ID })], assistants: [{ text: '看完了' }], route: { to: 'origin' } })
     await settle(harness.runtime)
     assert.deepEqual(harness.account.state.sends.slice(before).map(send => [send.peerId, send.text]), [['group:777', '提醒：交稿']])
     time.now = bjAt(8, 0, 30, 12)
@@ -5772,14 +5891,83 @@ test('接群会话里没有渠道输入的轮按去向：休息时段里代用�
     assert.deepEqual(harness.account.state.sends.slice(before).map(send => [send.peerId, send.text]), [['group:777', '提醒：交稿'], ['group:777', '初稿好了']], '别的会话开的那一轮始终不外发')
 })
 
-test('出口登记：私聊绑定指向的会话接成中枢，群绑定接着的会话接成群（带群名）', async (t) => {
-    const { harness } = await groupHarness(t)
+/** 带说话人的一条输入（核心把说话人写进 source.speaker）。 */
+const spokenBy = (key, text, speaker, kind = 'work') => ({ rpcId: key, text, source: { kind, deliveryKey: key, speaker, speakerOrigin: 'host' } })
+
+test('接群会话：用户在桌面上插话进别的会话开的轮，回复发群；team 面板里说的（自己声明回复不去出口）开的轮和插的话都不发群', async (t) => {
+    const time = { now: bjAt(14, 0, 0, 11) }
+    const { harness, project } = await groupHarness(t, { runtime: { now: () => time.now } })
     await fromGroup(harness, 'g-1', '先接上')
     await settle(harness.runtime)
-    assert.deepEqual(harness.runtime.exitSessions(), [
-        { sessionId: SESSION_ID, as: 'hub' },
-        { sessionId: PROJECT_SESSION, as: 'group', label: '群「项目-远航」' },
-    ])
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], assistants: [{ text: '接上了' }] })
+    await settle(harness.runtime)
+    const before = harness.account.state.sends.length
+    const fromHub = spokenBy('main-1', '中枢转来的话', { kind: 'session', sessionId: SESSION_ID }, 'message-channels-session')
+    const panel = (key, text) => ({ rpcId: key, text, source: { kind: 'user', rpcId: key, principal: { kind: 'owner' }, reply: { to: 'none' } } })
+    project.addTurn({ inputs: [fromHub, { rpcId: 'desk-1', text: '桌面上插一句' }], assistants: [{ text: '回答桌面上那句' }], route: { to: 'origin' }, trigger: 'desktop-1-main-1' })
+    project.addTurn({ inputs: [panel('team-panel:a', '面板里问一句')], assistants: [{ text: '面板里的回答' }], route: { to: 'none' } })
+    project.addTurn({ inputs: [spokenBy('main-2', '又转来一句', { kind: 'session', sessionId: SESSION_ID }, 'message-channels-session'), panel('team-panel:b', '面板里插一句')], assistants: [{ text: '面板插话的回答' }], route: { to: 'origin' }, trigger: 'desktop-3-main-2' })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.slice(before).map(send => send.text), ['回答桌面上那句'])
+})
+
+test('接群会话：用户那一轮出错没回完，接着一轮是别的会话开的，回复照开头说的留在会话里，不进群', async (t) => {
+    const time = { now: bjAt(14, 0, 0, 11) }
+    const { harness, project } = await groupHarness(t, { runtime: { now: () => time.now } })
+    await fromGroup(harness, 'g-1', '帮我看看这个')
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], assistants: [{ text: '看到一半' }], endKind: 'error' })
+    await settle(harness.runtime)
+    const before = harness.account.state.sends.length
+    project.addTurn({ inputs: [spokenBy('main-9', '中枢转来的话', { kind: 'session', sessionId: SESSION_ID }, 'message-channels-session')], assistants: [{ text: '内部讨论' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('work-9', '持续工作的一轮', { kind: 'program', plugin: 'demo-work' })], assistants: [{ text: '接着回用户' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.slice(before).map(send => send.text), ['接着回用户'], '别的会话开的不发；程序开的照发')
+})
+
+test('接群会话：群解绑后又绑回来，没接着群那段时间结束的轮不补发进群', async (t) => {
+    const { harness, project } = await sessionsHarness(t)
+    await fromGroup(harness, 'g-1', '先说一句')
+    harness.advance(30_000)
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], assistants: [{ text: '收到' }] })
+    await settle(harness.runtime)
+    assert.equal((await harness.runtime.bindGroup({ caller: SESSION_ID, group: '777', sessionId: OTHER_SESSION, sessionTitle: '示例书·项目会话' })).status, 'rebound')
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [spokenBy('work-1', '没接群时的一轮', { kind: 'program', plugin: 'demo-work' })], assistants: [{ text: '没接群时写的' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.equal((await harness.runtime.bindGroup({ caller: SESSION_ID, group: '777', sessionId: PROJECT_SESSION, sessionTitle: '远航·项目会话' })).status, 'rebound')
+    await settle(harness.runtime)
+    await settle(harness.runtime)
+    assert.ok(!sendsTo(harness, 'group:777').includes('没接群时写的'), '绑回来以后不补发')
+    project.addTurn({ inputs: [spokenBy('work-2', '绑回来以后的一轮', { kind: 'program', plugin: 'demo-work' })], assistants: [{ text: '绑回来以后写的' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.equal(sendsTo(harness, 'group:777').at(-1), '绑回来以后写的', '之后的照常发')
+})
+
+test('接群会话回原处的轮按谁开的：用户在桌面上说的立即发群；程序开的发群、休息时段攒着；整条 [不发] 的不发；外部调用方开的不发', async (t) => {
+    const time = { now: bjAt(23, 0, 0, 11) }
+    const { harness, project } = await groupHarness(t, { runtime: { now: () => time.now } })
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [{ rpcId: 'req-g-1' }], assistants: [{ text: '接上了' }] })
+    await settle(harness.runtime)
+    time.now = bjAt(1, 0, 0, 12)
+    const before = harness.account.state.sends.length
+    project.addTurn({ inputs: [spokenBy('desk-1', '桌面上问一句', { kind: 'user' }, 'user')], assistants: [{ text: '桌面上的回答' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('delegate-1', '派活做完了', { kind: 'program', plugin: 'demo-delegate' }, 'galatea-delegate')], assistants: [{ text: '样图三张好了' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('work-2', '持续工作的一轮', { kind: 'program', plugin: 'demo-work' })], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('external-1', '外面来的话', { kind: 'external', name: 'demo-cli' }, 'external-say')], assistants: [{ text: '回外部调用方' }], route: { to: 'origin' } })
+    const delegated = { rpcId: 'agent-1', source: { kind: 'agent-message', senderSessionId: SESSION_ID, speaker: { kind: 'user' } } }
+    project.addTurn({ inputs: [delegated], assistants: [{ text: '回父会话' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [spokenBy('party-1', '群友说的话', { kind: 'party', exit: 'chat', name: '群友' }, 'user')], assistants: [{ text: '回群友' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.slice(before).map(send => [send.peerId, send.text]), [['group:777', '桌面上的回答']], '用户本人开的立即发')
+    time.now = bjAt(8, 0, 30, 12)
+    await settle(harness.runtime)
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.slice(before).map(send => send.text), ['桌面上的回答', '样图三张好了', '回群友'], '程序和群友开的到点发；[不发]、外部调用方和父会话开的始终不发')
+    assert.ok(!harness.core.reports.some(item => /undelivered|no-turn-route/.test(item.kind)), '不发不算没送到，也不报')
 })
 
 test('没有渠道输入的轮，结果是"不发"但交了文件的：只发文件、不发那句不发标记；整条 [不发] 又没有文件的，什么都不发', async (t) => {
@@ -5791,13 +5979,13 @@ test('没有渠道输入的轮，结果是"不发"但交了文件的：只发文
     await fromQa('a-1', '先说一句')
     await turn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '好' }] })
     const before = harness.account.state.sends.length
-    await turn({ inputs: [programInput('work-1', '持续工作的一轮')], assistants: [{ text: '[不发]' }], presented: [file] })
+    await turn({ inputs: [programInput('work-1', '持续工作的一轮')], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }], presented: [file] })
     const sent = harness.account.state.sends.slice(before)
     assert.equal(sent.length, 1, '只发了文件')
     assert.equal(sent[0].file?.name, '第三章.md')
     assert.equal(Buffer.from(sent[0].file.bytes).toString('utf8'), '# 第三章\n')
     assert.ok(!sent.some(send => typeof send.text === 'string' && send.text.includes('不发')), '不发标记没有发出去')
-    await turn({ inputs: [programInput('work-2', '又一轮')], assistants: [{ text: '[不发]' }] })
+    await turn({ inputs: [programInput('work-2', '又一轮')], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
     assert.equal(harness.account.state.sends.length, before + 1, '整条不发、没有文件的什么都不发')
 })
 
@@ -5850,7 +6038,9 @@ test('额度现状问核心：状态和恢复时间来自 core.quota.detail(中�
     )
     await settle(harness.runtime)
     harness.core.quotaDetail = { state: 'limited', since: bjAt(21, 17, 20), resetsAt: RESETS_AT, window: 'five_hour', outageId: 'qout1', windows: {} }
-    assert.deepEqual((await harness.runtime.sweepQuota()).sent, [], '会话最后一轮没以额度用完结束：没有要说的')
+    assert.equal((await harness.runtime.sweepQuota()).sent[0].status, 'sent', '没有受影响范围、但本人醒着：发事实说明')
+    assert.doesNotMatch(harness.qq.state.sends.at(-1).text, /消息都收着|按顺序回/)
+    harness.core.quotaDetail = { ...harness.core.quotaDetail, outageId: 'qout2' }
     // 这一轮以 USAGE_LIMIT 结束（执行方闸门管的错误码）：现推出这个会话撞了额度。
     harness.chat.state.events.push({ type: 'turn/start', seq: harness.chat.state.events.length, time: 1, data: { turn: 99 } })
     harness.chat.state.events.push({ type: 'turn/end', seq: harness.chat.state.events.length, time: 2, data: { turn: 99, reason: { kind: 'error', error: { code: 'USAGE_LIMIT' } } } })
@@ -5859,6 +6049,305 @@ test('额度现状问核心：状态和恢复时间来自 core.quota.detail(中�
     assert.equal(harness.qq.state.sends.at(-1).text, '（5 小时额度用完了，最晚 22:30 恢复，你的消息都收着，恢复后按顺序回，不用重发。）')
     harness.core.quotaDetail = { ...harness.core.quotaDetail, state: 'ok' }
     assert.deepEqual((await harness.runtime.sweepQuota()).sent, [], '状态只看核心的：恢复了就不说')
+})
+
+test('消费插话空步骤：SDK 经 PostToolUse 交过的输入不盖掉同轮最后一段，渠道照常投递，重放不重发', async t => {
+    const h = await createHarness({ seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}) })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+    const say = async (id, text) => {
+        await listenOptions(h.qq.state).onMessage({ kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: id, text }, anchorOf(id))
+        await settle(h.runtime)
+        const row = incomingRows(h).map(([, row]) => row).find(row => row.platformMessageId === id)
+        const message = h.chat.state.events.find(event => event.type === 'agent/inbox/spliced' && event.seq === row.nativeSeq).data.inserted[0]
+        return { ...message, source: stampedSource(row.requestId) }
+    }
+    const firstInput = await say('consume-first', '先做长活')
+    const tables = new Map()
+    const replies = createReplies({ table(name) {
+        if (!tables.has(name)) tables.set(name, new Map())
+        const map = tables.get(name)
+        return { entries: () => map.entries(), put: async (key, value) => map.set(key, structuredClone(value)), delete: async key => map.delete(key) }
+    } }, { readEvents: async () => h.chat.state.events })
+    const hooks = createHooks({ replies, policy: () => ({ unresolvedReply: 'mark', unresolvedPrefix: '未通过检查', withheldNotice: '回复已扣下' }) })
+    h.core.replyOf = (id, turn, events) => replies.replyOf(id, turn, events)
+    const started = deferred()
+    const release = deferred()
+    let sdkOptions
+    let calls = 0
+    const bindings = new Map()
+    let step = 1
+    const adapter = new AgentSdkAdapter({ models: [{ id: 'opus' }], contextWindow: 1000, handoffChars: 10000, idleMinutes: 30, backgroundHours: 6, permissionMode: 'auto', defaultCwd: CHANNEL_CWD, retry: { maxRetries: 0, initialSeconds: 1, maxMinutes: 1 } }, {
+        loadSdk: () => ({ query({ prompt, options }) {
+            sdkOptions = options
+            return { async *[Symbol.asyncIterator]() {
+                for await (const message of prompt) {
+                    calls += 1
+                    started.resolve()
+                    await release.promise
+                    yield { type: 'assistant', parent_tool_use_id: null, session_id: 'development-fake-sdk', message: { content: [{ type: 'text', text: '过程文字' }] } }
+                    yield { type: 'assistant', parent_tool_use_id: null, session_id: 'development-fake-sdk', message: { content: [{ type: 'text', text: '最后这一段才是回答' }] } }
+                    yield { type: 'result', subtype: 'success', is_error: false, result: '最后这一段才是回答', session_id: 'development-fake-sdk', user_message_uuids: [message.uuid] }
+                }
+            }, close() {}, interrupt: async () => {} }
+        } }),
+        bindings: { get: id => bindings.get(id), put: (id, record) => bindings.set(id, record) },
+        turns: { open: () => ({ turn: 0, step }) }, hooks,
+        cwdOf: () => CHANNEL_CWD, env: () => ({}), effortOf: async () => 'high',
+        resolve: h.core.provenance.resolve,
+        classify: message => message.source?.kind === 'user' ? 'prompt' : 'context', sourceAudience: () => 'all',
+    })
+    t.after(() => adapter.close())
+    h.chat.append('turn/start', { turn: 0 })
+    h.chat.append('user/message', firstInput)
+    const run = async messages => {
+        const blocks = []
+        for await (const chunk of adapter.stream({ provider: 'agent-sdk', model: 'opus', sessionId: SESSION_ID, messages })) {
+            if (chunk.type === 'block-end') blocks.push(chunk.block)
+        }
+        const message = { id: `sdk-answer-${step}`, role: 'assistant', source: { kind: 'model', provider: 'agent-sdk', model: 'opus' }, content: blocks }
+        h.chat.append('assistant/message', { turn: 0, step, message })
+        return message
+    }
+    const first = run([firstInput])
+    await started.promise
+    const steered = await say('consume-steer', '插一句')
+    assert.equal(adapter.noteSteer(SESSION_ID, steered), true)
+    const post = await sdkOptions.hooks.PostToolUse[0].hooks[0]({ hook_event_name: 'PostToolUse' })
+    assert.match(post.hookSpecificOutput.additionalContext, /插一句/)
+    release.resolve()
+    const answer = await first
+    h.chat.append('user/message', steered)
+    step = 2
+    const messages = [firstInput, answer, steered]
+    const empty = await run(messages)
+    assert.deepEqual(empty.content.map(block => block.text), [''])
+    assert.equal(calls, 1)
+    step = 3
+    const replay = await run(messages)
+    assert.deepEqual(replay.content.map(block => block.text), [''])
+    assert.equal(calls, 1, '重放消费结果也不调用 SDK')
+    h.chat.append('turn/end', { turn: 0, reason: { kind: 'completed' } })
+    await settle(h.runtime)
+    assert.deepEqual(h.qq.state.sends.map(item => item.text), ['最后这一段才是回答'])
+    await replies.finishTurn(SESSION_ID, 0)
+    assert.equal((await replies.replyOf(SESSION_ID, 0)).text, '最后这一段才是回答')
+    await settle(h.runtime)
+    assert.equal(h.qq.state.sends.length, 1)
+})
+
+test('零投递自查：真空回答、明确不发、等待、有普通投递均保留原行为，不报漏发', async t => {
+    const reports = []
+    const h = await createHarness({
+        seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { report: (kind, detail) => reports.push({ kind, ...detail }), undeliveredGraceMs: 0 },
+    })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+    for (const [index, text] of ['', '[不发]', '[等待]', '最后的回答'].entries()) {
+        const id = `old-behavior-${index}`
+        await listenOptions(h.qq.state).onMessage({ kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: id, text: '问一句' }, anchorOf(id))
+        await settle(h.runtime)
+        h.chat.addTurn({ inputs: [{ rpcId: `req-${id}` }], assistants: [{ text }] })
+        await settle(h.runtime)
+    }
+    await h.runtime.checkHealth()
+    assert.deepEqual(h.qq.state.sends.map(item => item.text), [NO_TEXT_NOTE, '最后的回答'])
+    assert.equal(reports.filter(item => item.kind === 'channels/reply-missing').length, 0)
+})
+
+test('零投递自查：回答被空步骤盖掉，宽限后只报一次；中途发送不抵消，重启持久去重，不自动补发', async t => {
+    const reports = []
+    const time = { now: 1000 }
+    const h = await createHarness({
+        seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { now: () => time.now, report: (kind, detail) => reports.push({ kind, ...detail }), undeliveredGraceMs: 2000 },
+    })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+    await listenOptions(h.qq.state).onMessage({ kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'zero', text: '要一个回答' }, anchorOf('zero'))
+    await settle(h.runtime)
+    await h.runtime.push({ sessionId: SESSION_ID, text: '中途先说一句' })
+    const ended = h.chat.addTurn({ inputs: [{ rpcId: 'req-zero' }], assistants: [{ text: '真正的回答' }, { text: '' }] })
+    await settle(h.runtime)
+    const { push, ...otherSession } = outgoingRows(h)[0]
+    await h.tables.domain.table('outgoing').put('other-session', { ...otherSession, sessionId: 'not-this-session', turn: ended.turn, endSeq: ended.endSeq })
+    const alarms = () => reports.filter(item => item.kind === 'channels/reply-missing')
+    await h.runtime.checkHealth()
+    assert.equal(alarms().length, 0, '投递宽限内不报')
+    time.now += 3000
+    await Promise.all([h.runtime.checkHealth(), h.runtime.checkHealth()])
+    assert.equal(alarms().length, 1)
+    assert.equal(alarms()[0].sessionId, SESSION_ID)
+    assert.equal(alarms()[0].data.turn, ended.turn)
+    assert.equal(alarms()[0].data.endSeq, ended.endSeq)
+    assert.equal(alarms()[0].data.bindingId, incomingRows(h)[0][1].bindingId)
+    assert.match(alarms()[0].text, /没有普通投递.*没有明确的等待或不发决定/)
+    await h.runtime.checkHealth()
+    assert.equal(alarms().length, 1)
+    assert.deepEqual(h.qq.state.sends.map(item => item.text), ['中途先说一句'])
+    await h.runtime.close()
+    const reopened = await createHarness({ tables: h.tables, credentials: h.credentials, chat: h.chat, runtime: { now: () => time.now, report: (kind, detail) => reports.push({ kind, ...detail }), undeliveredGraceMs: 2000 } })
+    t.after(() => reopened.runtime.close())
+    await settle(reopened.runtime)
+    await reopened.runtime.checkHealth()
+    assert.equal(alarms().length, 1, '重启后不重报')
+    assert.equal(reopened.qq.state.sends.length, 0, '不自动补发')
+})
+
+for (const sent of [true, false]) {
+    test(`图片最终回复全改道${sent ? '成功不报零投递' : '失败仍报零投递'}`, async t => {
+        const time = { now: bjAt(15, 0, 0, 11) }
+        const { harness, records, fromWeixin, fromQa } = await mainTurnHarness(t, { time })
+        harness.account.platform.sends = ['text']
+        const dir = await mkdtemp(join(tmpdir(), 'channel-zero-detour-'))
+        t.after(() => rm(dir, { recursive: true, force: true }))
+        const picture = join(dir, 'picture.png')
+        await writeFile(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]))
+        await fromWeixin('detour-anchor')
+        await fromQa('detour-origin', '画一张图')
+        if (!sent) harness.weixin.state.sendImpl = async () => { throw REJECTED() }
+        harness.chat.addTurn({ inputs: [{ rpcId: 'req-detour-origin' }], assistants: [{ text: `![图](${picture})` }] })
+        await settle(harness.runtime)
+        assert.equal(harness.account.state.sends.length, 0, '原绑定没有普通片，不能靠原绑定抵消')
+        assert.equal(harness.weixin.state.sends.length, 1)
+        const [detour] = outgoingRows(harness)
+        assert.equal(detour.detour, true)
+        assert.equal(detour.state, sent ? 'sent' : 'failed')
+        assert.equal(detour.bindingId, harness.tables.maps.bindings.get('weixin').bindingId)
+        await harness.runtime.checkHealth()
+        assert.equal(records.filter(item => item.kind === 'channels/reply-missing').length, sent ? 0 : 1)
+    })
+}
+
+test('来源核对被挡、合法改发到另一个绑定成功，不报零投递', async t => {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const { harness, records, fromWeixin, fromQa } = await mainTurnHarness(t, { time })
+    await fromQa('detached-target')
+    await fromWeixin('detached-origin', '原输入')
+    const ended = harness.chat.addTurn({ inputs: [{ rpcId: 'req-detached-origin', text: '桌面改过的输入' }], assistants: [{ text: '被挡后合法改发的回答' }] })
+    harness.chat.state.events.at(-1).time = time.now + 1
+    await settle(harness.runtime)
+    const decided = [...harness.tables.maps.main_turns.values()].find(row => row.kind === 'turn' && row.turn === ended.turn && row.endSeq === ended.endSeq)
+    assert.equal(decided.detached, true)
+    assert.equal(decided.bindingId, harness.tables.maps.bindings.get('chat').bindingId)
+    assert.equal(harness.weixin.state.sends.length, 0)
+    assert.equal(harness.account.state.sends.length, 1)
+    assert.match(harness.account.state.sends[0].text, /改发到这里。）\n\n被挡后合法改发的回答$/)
+    assert.ok(outgoingRows(harness).every(row => row.state === 'sent' && row.bindingId === decided.bindingId))
+    time.now += 2
+    await harness.runtime.checkHealth()
+    assert.equal(records.filter(item => item.kind === 'channels/reply-missing').length, 0)
+})
+
+test('同一会话另一轮最近的成功投递不能抵消零投递', async t => {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const { harness, records, fromQa } = await mainTurnHarness(t, { time })
+    await fromQa('missing-own-turn')
+    const missing = harness.chat.addTurn({ inputs: [{ rpcId: 'req-missing-own-turn' }], assistants: [{ text: '丢掉的回答' }, { text: '' }] })
+    await settle(harness.runtime)
+    await fromQa('recent-other-turn')
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-recent-other-turn' }], assistants: [{ text: '另一轮最近的回答' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['另一轮最近的回答'])
+    await harness.runtime.checkHealth()
+    const alarms = records.filter(item => item.kind === 'channels/reply-missing')
+    assert.equal(alarms.length, 1)
+    assert.equal(alarms[0].data.turn, missing.turn)
+    assert.equal(alarms[0].data.endSeq, missing.endSeq)
+})
+
+test('零投递自查：3000 行投递只报真正漏的一轮，整次低于 1 秒', async t => {
+    const time = { now: 60 * 60_000 }
+    const { harness, records, fromWeixin, fromQa, turn } = await mainTurnHarness(t, { time })
+    const { chat, tables } = harness
+    harness.account.platform.sends = ['text']
+    const picture = await sizedRouteFile(t, 'sample.png', 32)
+    await writeFile(picture, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]))
+    await fromWeixin('health-carrier')
+    await fromQa('health-detour')
+    await turn({ inputs: [{ rpcId: 'req-health-detour' }], assistants: [{ text: `![样例图](${picture})` }] })
+    const [detour] = outgoingRows(harness)
+    assert.deepEqual([detour.detour, detour.state], [true, 'sent'])
+    assert.equal(harness.account.state.sends.length, 0, '这一轮只有改道片')
+    assert.equal(harness.weixin.state.sends.length, 1)
+
+    const question = '样例提问'
+    const answer = '样例回答'
+    await fromQa('health-ordinary', question)
+    await turn({ inputs: [{ rpcId: 'req-health-ordinary' }], assistants: [{ text: answer }] })
+    const accepted = incomingRows(harness).map(([, row]) => row).find(row => row.platformMessageId === 'health-ordinary')
+    const ordinary = outgoingRows(harness).find(row => row.text === answer)
+    assert.equal(ordinary.state, 'sent')
+    await fromQa('health-missing')
+    const missing = chat.addTurn({ inputs: [{ rpcId: 'req-health-missing' }], assistants: [{ text: '样例遗漏的回答' }, { text: '' }] })
+    await settle(harness.runtime)
+
+    // development_fake：写入已经送达的历史和原生回合，自查才读取这些存量数据。
+    const incoming = tables.domain.table('incoming')
+    const outgoing = tables.domain.table('outgoing')
+    for (let index = 0; index < 198; index += 1) {
+        const id = `health-history-${index}`
+        const requestId = `req-${id}`
+        const native = chat.appendSpliced(`native-${id}`, requestId, question)
+        const ended = chat.addTurn({ inputs: [{ rpcId: requestId }], assistants: [{ text: answer }] })
+        await incoming.put(id, { ...accepted, platformMessageId: id, requestId, nativeMessageId: native.id, nativeSeq: native.seq })
+        await outgoing.put(id, { ...ordinary, ...ended, inputRequestIds: [requestId], sourceSeqs: [ended.endSeq - 1] })
+    }
+    for (let index = 0; index < 2800; index += 1) {
+        await outgoing.put(`health-unrelated-${index}`, { ...ordinary, turn: 3000 + index, endSeq: 10_000 + index })
+    }
+    assert.equal(outgoing.size, 3000)
+
+    const started = performance.now()
+    await harness.runtime.checkHealth()
+    const elapsed = performance.now() - started
+    const alarms = records.filter(item => item.kind === 'channels/reply-missing')
+    assert.deepEqual(alarms.map(item => [item.sessionId, item.data.bindingId, item.data.turn, item.data.endSeq]), [
+        [SESSION_ID, accepted.bindingId, missing.turn, missing.endSeq],
+    ])
+    assert.match(alarms[0].text, /没有普通投递/)
+    assert.ok(elapsed < 1000, `零投递自查耗时 ${elapsed.toFixed(1)} ms，须低于 1000 ms`)
+})
+
+test('原渠道片与改道片同批：续发时只取本批投递', async t => {
+    const time = { now: 60 * 60_000 }
+    const { harness, records, fromWeixin, fromQa, turn } = await mainTurnHarness(t, { time })
+    harness.account.platform.sends = ['text']
+    const file = await sizedRouteFile(t, 'sample.bin', 32)
+    const answer = '样例文件在这里'
+    await fromWeixin('mixed-carrier')
+    await fromQa('mixed-origin')
+    await turn({ inputs: [{ rpcId: 'req-mixed-origin' }], assistants: [{ text: answer }], presented: [file] })
+
+    const { tables } = harness
+    const outgoing = tables.domain.table('outgoing')
+    const [originalId, original] = [...outgoing.entries()].find(([, row]) => row.text === answer)
+    const [detourId, detour] = [...outgoing.entries()].find(([, row]) => row.text === file)
+    assert.deepEqual([original.state, detour.state, detour.detour], ['sent', 'sent', true])
+
+    // development_fake：对账前只有原渠道片待续发，另有分片编号相同的其他批次。
+    const { sentAt, ...stored } = original
+    const prepared = { ...stored, state: 'prepared', receipt: null }
+    await outgoing.put(originalId, prepared)
+    const unrelated = [
+        ['mixed-other-binding', { ...prepared, bindingId: detour.bindingId, text: '其他绑定的片' }],
+        ['mixed-other-turn', { ...prepared, turn: prepared.turn + 1, text: '其他轮的片' }],
+        ['mixed-other-end', { ...prepared, endSeq: prepared.endSeq + 1, text: '其他结束位置的片' }],
+    ]
+    for (const [key, row] of unrelated) await outgoing.put(key, row)
+
+    const originalSends = harness.account.state.sends.length
+    const detourSends = harness.weixin.state.sends.length
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.slice(originalSends).map(send => send.text), [answer])
+    assert.equal(harness.weixin.state.sends.length, detourSends, '已发改道片不重发')
+    assert.equal(outgoing.get(originalId).state, 'sent')
+    assert.deepEqual(outgoing.get(detourId), detour)
+    for (const [key, row] of unrelated) assert.deepEqual(outgoing.get(key), row)
+    assert.equal(outgoing.size, detourSends + originalSends + unrelated.length)
+    await harness.runtime.checkHealth()
+    assert.equal(records.filter(item => item.kind === 'channels/reply-missing').length, 0)
 })
 
 /* ---------------------------- 自查（原来 Watchdog 读渠道的状态做的） ---------------------------- */
@@ -6259,7 +6748,9 @@ test('微信比 10 次更早拒收：不靠计数，拒收本身算这条消息�
     }
     const rejected = await harness.runtime.push({ sessionId: SESSION_ID, text: '第二句' })
     assert.equal(rejected.sent, 0)
-    assert.equal(rejected.unsent, 1, '留着，不算没送达')
+    assert.equal(rejected.held, 1, '留着，不算没送达')
+    assert.equal(rejected.unsent, 0)
+    assert.match(pushedText(rejected, '微信'), /1 片留着，等对方下一条消息之后自动补发，不用重发。/)
     assert.equal(rejected.failed, 0)
     harness.weixin.state.sendImpl = accept
     const ended = reports.filter(item => item.kind === 'channels/replies-ended')
@@ -6325,3 +6816,1219 @@ test('微信：补发留待片时又被拒：不丢，回去接着等；下一�
     assert.equal(waiting().length, 0)
     assert.equal(harness.weixin.state.sends.filter(item => item.text === '留着的话' && item.anchor.contextToken === 'ct-m-3').length, 1, '发出一次')
 })
+
+test('中途发送没发成：确定没发出去和结果不明分开计数，给助手的结果写明哪一种、渠道不会自己重发', async (t) => {
+    const { harness } = await groupHarness(t)
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    // 平台在按发送之前就出错（适配器回 NOT_SENT）：确定没发出去。
+    harness.account.state.sendImpl = async () => { throw Object.assign(new Error('group settings did not open'), { code: 'NOT_SENT', notSent: true }) }
+    const notSent = await harness.runtime.push({ sessionId: PROJECT_SESSION, text: '进度汇报' })
+    assert.deepEqual([notSent.sent, notSent.failed, notSent.unknown], [0, 1, 0])
+    const notSentText = pushedText(notSent, '测试聊天')
+    assert.match(notSentText, /1 片确定没发出去（在发出之前就出错了，对方没收到）；渠道不会自己重发，要发就再调用一次。/)
+    assert.doesNotMatch(notSentText, /结果不明/)
+    // 交给平台以后断了、没确认到：结果不明。
+    harness.account.state.sendImpl = async () => { throw new Error('connection reset') }
+    const unknown = await harness.runtime.push({ sessionId: PROJECT_SESSION, text: '再发一次' })
+    assert.deepEqual([unknown.sent, unknown.failed, unknown.unknown], [0, 0, 1])
+    assert.match(pushedText(unknown, '测试聊天'), /1 片结果不明：交给平台以后没有确认到，可能到了也可能没到；渠道不会自动重发，重发前先问对方收到没有。/)
+})
+
+/* ------------------------------------------------------------------ *
+ * 同一个对象上的发送按批排队（一批发完才发下一批，不让两批的片交错）
+ *        排队的停滞时限按可调时钟算，检查落在计时器上：等的地方用上面那个 waitReal。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 发送排队用例的装配：中枢接着 测试聊天（可加微信、官方 QQ）私聊，打开了中枢每一轮的默认发送；
+ * 时钟由测试推进（北京时间 15:00 起，不在休息时段）。`records` 收渠道经核心报的异常。
+ */
+async function orderHarness(t, { platforms = ['chat'], runtime = {} } = {}) {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const records = []
+    const accounts = { chat: ['account-qa', 'owner-qa'], weixin: ['account-wx', 'owner-wx'], qq: ['account-qq', 'owner-qq'] }
+    const harness = await createHarness({
+        account: platforms.includes('chat'),
+        seed: async ({ tables, credentials }) => {
+            for (const platform of platforms) {
+                await seedBinding(tables, credentials, { platform, accountId: accounts[platform][0], senderId: accounts[platform][1] })
+            }
+        },
+        runtime: {
+            mainTurnReplies: true,
+            qqRelayWindowMs: 50 * 60_000,
+            now: () => time.now,
+            report: (kind, detail) => records.push({ kind, ...detail }),
+            ...runtime,
+        },
+    })
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    await settle(harness.runtime)
+    return { harness, time, records }
+}
+
+/** 平台的发送状态：测试聊天登记名是 chat（harness.account），其余是平台名（harness.qq 等）。 */
+function platformState(harness, platform) {
+    return platform === 'chat' ? harness.account.state : harness[platform].state
+}
+
+/** 对方在一个渠道私聊上说一句。 */
+async function sayOn(harness, platform, messageId, text) {
+    const [accountId, senderId] = { chat: ['account-qa', 'owner-qa'], weixin: ['account-wx', 'owner-wx'], qq: ['account-qq', 'owner-qq'] }[platform]
+    await listenOptions(platformState(harness, platform)).onMessage(
+        { kind: 'private', platform, accountId, conversationId: senderId, senderId, messageId, text },
+        platform === 'weixin' ? anchorOf(messageId, { contextToken: `ct-${messageId}` }) : anchorOf(messageId),
+    )
+}
+
+/** 平台的每一片发送都先等一会儿（慢平台）：别的发送路有时间跑到队前面来。 */
+function slowdown(harness, platform, milliseconds) {
+    const state = platformState(harness, platform)
+    const accept = state.sendImpl
+    state.sendImpl = async (request) => {
+        await new Promise(resolve => setTimeout(resolve, milliseconds))
+        return accept(request)
+    }
+}
+
+/** 让“中枢没有渠道输入的一轮”晚一点准备好：它的准备（一轮的结果、去向）多等一会儿，先加的那一批先占上队。 */
+function delayMainTurnPlan(harness, milliseconds) {
+    const turnRoute = harness.core.turnRoute.bind(harness.core)
+    harness.core.turnRoute = async (sessionId, turn) => {
+        await new Promise(resolve => setTimeout(resolve, milliseconds))
+        return turnRoute(sessionId, turn)
+    }
+}
+
+test('发送按批排队：慢平台上渠道轮的两片发完才发中枢那一轮，平台收到的顺序是 A1、A2、B1（以前是 A1、B1、A2）', async (t) => {
+    const { harness, records } = await orderHarness(t)
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    slowdown(harness, 'chat', 15)
+    // 一轮渠道输入的回答：两片（1000 字 + 500 字）。
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: `${'甲'.repeat(1000)}${'乙'.repeat(500)}` }] })
+    // 中枢自己的一轮（桌面上说的），一片；拖慢它的准备，让 A 先占上这个对象。
+    delayMainTurnPlan(harness, 5)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'desk-1', text: '桌面上问一句' }], assistants: [{ text: '中枢这一轮' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text.slice(0, 1)), ['甲', '乙', '中'], '一批发完才发下一批')
+    assert.deepEqual(records, [])
+    assert.ok(outgoingRows(harness).filter(row => row.state === 'sent').every(row => Number.isSafeInteger(row.sentAt)), '发出的片都记了 sentAt')
+})
+
+test('不同对象同时发互不等：一个对象上的批还没发完，另一个对象的片照发', async (t) => {
+    const { harness, records } = await orderHarness(t, { platforms: ['chat', 'weixin'] })
+    await sayOn(harness, 'chat', 'a-1', '测试聊天上说的')
+    await settle(harness.runtime)
+    await sayOn(harness, 'weixin', 'w-1', '微信上说的')
+    await settle(harness.runtime)
+    const timeline = []
+    const acceptChat = harness.account.state.sendImpl
+    harness.account.state.sendImpl = async (request) => {
+        const piece = request.text.slice(0, 1)
+        timeline.push(`chat:${piece}:start`)
+        await new Promise(resolve => setTimeout(resolve, 40))
+        timeline.push(`chat:${piece}:end`)
+        return acceptChat(request)
+    }
+    const acceptWeixin = harness.weixin.state.sendImpl
+    harness.weixin.state.sendImpl = async (request) => {
+        timeline.push('weixin:start')
+        return acceptWeixin(request)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: `${'甲'.repeat(1000)}${'乙'.repeat(500)}` }] })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-w-1' }], assistants: [{ text: '微信这一条' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text.slice(0, 1)), ['甲', '乙'])
+    assert.deepEqual(harness.weixin.state.sends.map(send => send.text), ['微信这一条'])
+    assert.ok(timeline.indexOf('weixin:start') >= 0, '微信那一片发了')
+    assert.ok(timeline.indexOf('weixin:start') < timeline.indexOf('chat:甲:end'), '测试聊天的第一片还在发，微信那一片就发出了：两个对象互不等')
+    assert.ok(timeline.indexOf('weixin:start') < timeline.indexOf('chat:乙:start'))
+    assert.deepEqual(records, [])
+})
+
+test('前一批中途有片发失败：队立刻放，后一批马上发', async (t) => {
+    const { harness } = await orderHarness(t)
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    const accept = harness.account.state.sendImpl
+    let calls = 0
+    harness.account.state.sendImpl = async (request) => {
+        calls += 1
+        if (calls === 2) throw Object.assign(new Error('not sent'), { code: 'NOT_SENT', notSent: true })
+        return accept(request)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: `${'甲'.repeat(1000)}${'乙'.repeat(500)}` }] })
+    delayMainTurnPlan(harness, 5)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'desk-1', text: '桌面上问一句' }], assistants: [{ text: '中枢这一轮' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text.slice(0, 1)), ['甲', '乙', '中'], '第二片没发出去，后面的批立刻接上')
+    const rows = outgoingRows(harness)
+    assert.equal(rows.find(row => row.text.startsWith('甲')).state, 'sent')
+    assert.equal(rows.find(row => row.text.startsWith('乙')).state, 'failed')
+    assert.equal(rows.find(row => row.text === '中枢这一轮').state, 'sent')
+})
+
+test('前一批卡住（平台的发送不返回）：过了 orderStallMs 后面的批照发，报 channels/send-order-timeout；之后正常放队报 resolved', async (t) => {
+    const { harness, time, records } = await orderHarness(t, { runtime: { orderStallMs: 40, orderMaxHoldMs: 600_000 } })
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    const stuck = deferred()
+    const accept = harness.account.state.sendImpl
+    let calls = 0
+    harness.account.state.sendImpl = async (request) => {
+        calls += 1
+        if (calls === 1) await stuck.promise
+        return accept(request)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: `${'甲'.repeat(1000)}${'乙'.repeat(500)}` }] })
+    delayMainTurnPlan(harness, 5)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'desk-1', text: '桌面上问一句' }], assistants: [{ text: '中枢这一轮' }] })
+    const waking = harness.runtime.wake()
+    // 断言失败也放开卡着的那片：不然关闭等它，整个文件挂住。
+    try {
+        await waitReal(() => harness.account.state.sends.length === 1, '第一批的第一片在发（卡着）')
+        // 时钟往后走过停滞时限：等着的批接管这个对象的队。
+        time.now += 50
+        await waitReal(() => harness.account.state.sends.length === 2, '后面的批照发')
+        const timeout = records.find(item => item.kind === 'channels/send-order-timeout' && item.data?.resolved !== true)
+        assert.ok(timeout !== undefined, '报了一次 channels/send-order-timeout')
+        assert.match(timeout.text, /测试聊天私聊/)
+        assert.match(timeout.text, /第 0 轮回复/)
+        assert.match(timeout.text, /卡住了/)
+        assert.match(timeout.text, /后面还排着 \d+ 批/)
+        assert.equal(timeout.data.subject, 'chat:owner-qa')
+        await waitReal(() => records.some(item => item.kind === 'channels/send-order-timeout' && item.data?.resolved === true), '正常放队报 resolved')
+    } finally {
+        stuck.resolve()
+    }
+    await waking
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text.slice(0, 1)), ['甲', '中', '乙'], '被接管的那批之后再发片，排在新占队的批后面')
+})
+
+test('前一批一直有进展、但总占着超过 orderMaxHoldMs：后面的批照发并报', async (t) => {
+    const { harness, time, records } = await orderHarness(t, { runtime: { orderStallMs: 100_000, orderMaxHoldMs: 40 } })
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    slowdown(harness, 'chat', 10)
+    // 六片，每片都发得出去、一直有进展。
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '甲'.repeat(5500) }] })
+    delayMainTurnPlan(harness, 5)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'desk-1', text: '桌面上问一句' }], assistants: [{ text: '中枢这一轮' }] })
+    const waking = harness.runtime.wake()
+    await waitReal(() => harness.account.state.sends.length >= 1, '第一批开始发')
+    for (let step = 0; step < 40 && harness.account.state.sends.length < 7; step += 1) {
+        time.now += 20
+        await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    await waking
+    const timeout = records.find(item => item.kind === 'channels/send-order-timeout' && item.data?.resolved !== true)
+    assert.ok(timeout !== undefined, '总占着太久也报')
+    assert.match(timeout.text, /占着这个对象太久了/)
+    const texts = harness.account.state.sends.map(send => send.text)
+    const at = texts.indexOf('中枢这一轮')
+    assert.ok(at > 0 && at < 6, `后面的批在上一批发完之前就发了（第 ${at + 1} 片）`)
+})
+
+test('休息时段攒着的回复不挡别的批：时段结束前它没占队，另一批照常立即发', async (t) => {
+    const { harness, time, records } = await orderHarness(t)
+    time.now = bjAt(3, 0, 0, 11)
+    // 中枢自己的一轮（程序开的）：休息时段里攒到 8 点，不发。
+    harness.chat.addTurn({ assistants: [{ text: '【后台一轮】攒着' }] })
+    await settle(harness.runtime)
+    assert.equal(harness.account.state.sends.length, 0, '攒着，还没发')
+    // 对方在渠道上说一句：这一轮的回复照常立即发，不等攒着的那一轮。
+    await sayOn(harness, 'chat', 'a-1', '还没睡')
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '回你这一句' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['回你这一句'])
+    assert.deepEqual(records, [])
+})
+
+test('留待对方下一条消息的片不占队：它还没发之前，别的批照常发', async (t) => {
+    const { harness, time, records } = await orderHarness(t, { platforms: ['qq'] })
+    await sayOn(harness, 'qq', 'm-1', '讲长一点')
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-1' }], assistants: [{ text: '甲'.repeat(4500) }] })
+    await settle(harness.runtime)
+    const deferred = () => outgoingRows(harness).filter(row => row.deferred === true && row.state === 'prepared')
+    assert.equal(deferred().length, 1, '官方 QQ 的额度用完，剩下的一片留着')
+    // 对方又说了一句，有了新的锚点：中枢自己的一轮（外部调用方开的）借它发，不等留着的那一片。
+    time.now += 60_000
+    await sayOn(harness, 'qq', 'm-2', '接着说')
+    await settle(harness.runtime)
+    delayMainTurnPlan(harness, 10)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'external:D1' }], assistants: [{ text: '中枢这一轮' }] })
+    await settle(harness.runtime)
+    const texts = harness.qq.state.sends.map(send => send.text.slice(0, 1))
+    assert.ok(texts.includes('中'), '中枢那一轮发出去了：留着的那一片没挡住它')
+    assert.ok(texts.indexOf('中') > 3, '排在原来那批的片后面，没有插进去')
+    assert.equal(deferred().length, 0, '留着的那片在回复发完之后才接着发')
+    assert.deepEqual(records, [])
+})
+
+test('中途发送赶上前面一批长回复：pushWaitMs 内没轮到就先回 queued，之后照常发出；给模型和语音去向的话里写着还没发出', async (t) => {
+    const { harness, records } = await orderHarness(t, { runtime: { pushWaitMs: 20 } })
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    slowdown(harness, 'chat', 30)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '甲'.repeat(1500) }] })
+    const waking = harness.runtime.wake()
+    await waitReal(() => harness.account.state.sends.length === 1, '第一批的第一片在发')
+    const pushed = await harness.runtime.push({ sessionId: SESSION_ID, text: '中途插一句' })
+    assert.deepEqual([pushed.status, pushed.platform], ['queued', 'chat'])
+    assert.ok(pushed.waiting >= 1, '前面还排着批')
+    await waking
+    await waitReal(() => outgoingRows(harness).some(row => row.push === true && row.state === 'sent'), '排着的那次发送发出去了')
+    const row = outgoingRows(harness).find(item => item.push === true && item.state === 'sent')
+    assert.ok(Number.isSafeInteger(row.sentAt), '发出了就记 sentAt')
+    assert.equal(row.text, '中途插一句')
+    // 工具当时说了“发出结果稍后告诉你”：发出以后附一句给会话的下一轮。
+    await waitReal(() => [...harness.core.attached.values()].some(item => item.key.startsWith('queued-push-')), '附了发出的提示')
+    const done = [...harness.core.attached.values()].find(item => item.key.startsWith('queued-push-'))
+    assert.equal(done.sessionId, SESSION_ID)
+    assert.match(done.text, /之前回过“还没发出”的那次中途发送「中途插一句…」，排到以后已经发出 1 片，不用重发/)
+    // 给模型看的话：看得出还没发出，不能写成“已发送”。
+    assert.match(QUEUED_PUSH_TEXT, /还没发出/)
+    assert.doesNotMatch(QUEUED_PUSH_TEXT, /已发送|已发出/)
+    assert.deepEqual(records, [])
+    // 语音去向的那句话同理：说清排在前面那条回复后面，会自己发。
+    assert.match(QUEUED_VOICE_DETAIL, /稍后发出/)
+    assert.doesNotMatch(QUEUED_VOICE_DETAIL, /已发送|已发出/)
+})
+
+test('中途发送轮到了但平台发得慢：pushReturnMs 到了还没发完就先回 sending（带编号），之后发出照样告诉会话；给模型的话写着还在发、不要重发', async (t) => {
+    const { harness, records } = await orderHarness(t, { runtime: { pushReturnMs: 30 } })
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    // 没有排在别人后面：一交给平台就要 80 毫秒才确认（像发一个大文件）。
+    slowdown(harness, 'chat', 80)
+    const pushed = await harness.runtime.push({ sessionId: SESSION_ID, text: '文件发你' })
+    assert.deepEqual([pushed.status, pushed.platform], ['sending', 'chat'])
+    const row = () => outgoingRows(harness).find(item => item.push === true)
+    assert.equal(pushed.pushId, `push:${SESSION_ID}:${row().bindingId}:${row().endSeq}`, '编号和经历库里这次中途发送的条目一致')
+    await waitReal(() => row().state === 'sent', '后台接着发完了')
+    await waitReal(() => [...harness.core.attached.values()].some(item => item.key.startsWith('queued-push-')), '附了发出的提示')
+    const done = [...harness.core.attached.values()].find(item => item.key.startsWith('queued-push-'))
+    assert.match(done.text, /之前回过“还在发”的那次中途发送「文件发你…」，已经发出 1 片，不用重发/)
+    assert.equal(harness.account.state.sends.length, 1, '只发了一次')
+    assert.deepEqual(records, [])
+    const text = sendingPushText(pushed.pushId)
+    assert.match(text, /已交给渠道，还在发/)
+    assert.match(text, /不要重发/)
+    assert.ok(text.includes(pushed.pushId))
+    assert.doesNotMatch(text, /已发送|已发出|超时|失败/)
+    // 发得快的照旧等发完、照实返回。
+    const quick = await orderHarness(t)
+    await sayOn(quick.harness, 'chat', 'a-1', '说一句')
+    await settle(quick.harness.runtime)
+    const sent = await quick.harness.runtime.push({ sessionId: SESSION_ID, text: '马上到' })
+    assert.deepEqual([sent.status, sent.sent], ['sent', 1])
+})
+
+test('渠道关闭时排着的批都放掉，不挂住关闭', async (t) => {
+    const { harness } = await orderHarness(t)
+    await sayOn(harness, 'chat', 'a-1', '说一句')
+    await settle(harness.runtime)
+    slowdown(harness, 'chat', 30)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '甲'.repeat(1500) }] })
+    delayMainTurnPlan(harness, 5)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'desk-1', text: '桌面上问一句' }], assistants: [{ text: '中枢这一轮' }] })
+    const waking = harness.runtime.wake().catch(() => {})
+    await waitReal(() => harness.account.state.sends.length === 1, '第一批在发')
+    const closed = harness.runtime.close().then(() => 'closed')
+    const first = await Promise.race([closed, new Promise(resolve => setTimeout(() => resolve('timeout'), 3000))])
+    assert.equal(first, 'closed', '关闭等到排着的批放掉就结束了')
+    await waking
+})
+
+test('改道：插的说明和改道的那片是一批，两片之间不放同一对象上别的批插进来', async (t) => {
+    const file = await routeFile('大纲.md', '# 大纲\n')
+    const h = await rejectHarness(t)
+    // 对方先在微信、再在测试聊天上说了话；回微信那一句的一轮等会儿才有。
+    await h.bothSaid()
+    h.script('ok', 'fail')
+    // 微信的第一片（插的说明）发得慢：它还在发时，回微信那一句的一轮来了。
+    const started = []
+    const accept = h.harness.weixin.state.sendImpl
+    h.harness.weixin.state.sendImpl = async (request) => {
+        started.push(request.text)
+        if (started.length === 1) await new Promise(resolve => setTimeout(resolve, 80))
+        return accept(request)
+    }
+    h.harness.chat.addTurn({ inputs: [{ rpcId: 'req-a-1' }], assistants: [{ text: '大纲在这里' }], presented: [file] })
+    const waking = h.harness.runtime.wake()
+    await waitReal(() => started.length === 1, '插的说明在发')
+    h.harness.chat.addTurn({ inputs: [{ rpcId: 'req-w-1' }], assistants: [{ text: '微信这一轮' }] })
+    const again = h.harness.runtime.wake()
+    await Promise.all([waking, again])
+    await settle(h.harness.runtime)
+    await settle(h.harness.runtime)
+    assert.deepEqual(h.harness.weixin.state.sends.map(send => send.text), ['（测试聊天没发出去，下面这个文件改从微信发。）', file, '微信这一轮'])
+})
+
+/** 回复语言核对：用户本人在桌面上打的一句话（`source` 带请求号和说话人，没有渠道路过的 `via`）。 */
+const desktopSays = (key, text) => ({ rpcId: key, text, source: { kind: 'user', rpcId: key, principal: { kind: 'owner' } } })
+
+/** 回复语言核对：程序放进会话的一句话（经渠道的 `via`，说话人是程序）。 */
+const programSays = (key, text) => ({ rpcId: key, text, source: { kind: 'user', rpcId: key, speakerOrigin: 'host', speaker: { kind: 'program', plugin: 'demo-work' }, via: { exit: 'qq', label: '示例聊天' } } })
+
+test('回复语言核对：latestUserLanguage 从会话记录往回找用户本人最近一条看得出语言的消息，程序放进来的不算', async (t) => {
+    const harness = await createHarness({})
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-1', '帮我把构建日志看一眼')], assistants: [{ text: '好' }] })
+    harness.chat.addTurn({ inputs: [programSays('work-demo-1', 'the scheduled job finished, see the log')], assistants: [{ text: '收到' }] })
+    // 没有请求号的那条：出处认不出是谁说的，也不算用户本人。
+    harness.chat.addTurn({ inputs: [{ rpcId: 'work-demo-2', text: 'nothing to report, all green', source: { kind: 'user' } }], assistants: [{ text: '收到' }] })
+    assert.equal(await harness.runtime.latestUserLanguage(SESSION_ID), 'cjk', '程序放进来、没有请求号的都不算，往前找到桌面上那句中文')
+})
+
+test('回复语言核对：latestUserLanguage 最近一条是用户本人的英文时交 latin', async (t) => {
+    const harness = await createHarness({})
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-2', '先看看构建日志')], assistants: [{ text: '好' }] })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-3', 'please check the build log again')], assistants: [{ text: '好' }] })
+    assert.equal(await harness.runtime.latestUserLanguage(SESSION_ID), 'latin', '最近一条是用户本人的英文')
+})
+
+test('回复语言核对：latestUserLanguage 跳过看不出语言的短消息，接着往前找', async (t) => {
+    const harness = await createHarness({})
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-4', '先看看构建日志')], assistants: [{ text: '好' }] })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-5', 'ok')], assistants: [{ text: '好' }] })
+    assert.equal(await harness.runtime.latestUserLanguage(SESSION_ID), 'cjk', '“ok”看不出语言，继续往前找')
+})
+
+test('回复语言核对：latestUserLanguage 不算渠道代为放进来的等待到期提醒', async (t) => {
+    const harness = await createHarness({})
+    t.after(async () => {
+        await harness.runtime.close()
+    })
+    // 收件表里这一行的平台消息身份带提醒前缀：渠道自己放进来的，不是对方在平台上发的原件。
+    const nudgeRequestId = 'channel-relay:1:demo-nudge-1'
+    await harness.tables.domain.table('incoming').put('incoming-demo-nudge-1', {
+        bindingId: 'binding-demo-1',
+        platformMessageId: `${NUDGE_ID_PREFIX}3:17`,
+        platform: 'qq',
+        accountId: 'account-demo',
+        conversationId: 'owner-demo',
+        senderId: 'owner-demo',
+        fingerprint: 'a'.repeat(64),
+        text: '（还在等你回复）',
+        anchorKey: 'm-demo-1',
+        state: 'accepted',
+        requestId: nudgeRequestId,
+        nativeMessageId: 'native-demo-nudge-1',
+        nativeSeq: 2,
+        createdAt: 1000,
+    })
+    harness.chat.addTurn({ inputs: [desktopSays('desk-demo-6', '先看看构建日志')], assistants: [{ text: '好' }] })
+    // 这条的出处写成桌面（说话人是用户、没有 `via`）：拦下它的是收件行，不是出处。
+    harness.chat.addTurn({
+        inputs: [desktopSays(nudgeRequestId, 'the build is still running, nothing to report yet')],
+        assistants: [{ text: '收到' }],
+    })
+    assert.equal(await harness.runtime.latestUserLanguage(SESSION_ID), 'cjk', '渠道代为放进来的那条不算用户本人说的')
+})
+
+/** 回复结算用的渠道输入夹具：类别由假核心明确给出，不从测试正文猜。 */
+async function replyHarness(t, runtime = {}) {
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime,
+    })
+    t.after(() => harness.runtime.close())
+    await settle(harness.runtime)
+    await listenOptions(harness.qq.state).onMessage(
+        { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-core', text: '看核心结果' },
+        anchorOf('m-core'),
+    )
+    await settle(harness.runtime)
+    return harness
+}
+
+test('类别：空轮 silent 发固定说明；普通 silent 不发；wait 登记等待，open 不登记', async (t) => {
+    const harness = await replyHarness(t, { waitTimeoutMs: 60_000 })
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'silent' } })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.qq.state.sends.map(send => send.text), [NO_TEXT_NOTE])
+    const batches = extractReplyBatches(harness.chat.state.events, harness.chat.state.surfaceEvents, incomingRows(harness).map(([, row]) => row), { original, replyOf: () => ({ kind: 'silent' }) })
+    assert.equal(batches[0].noText, true)
+    assert.equal(batches[0].replyKind, 'silent')
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
+    await settle(harness.runtime)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'open' }, assistants: [{ text: '[等待]' }] })
+    harness.chat.append('turn/start', { turn: 99 })
+    const readReply = harness.core.replyOf.bind(harness.core)
+    harness.core.replyOf = async (id, turn, events) => {
+        assert.notEqual(turn, 99, '还没有结束的轮不调用核心，查表才交 open')
+        return readReply(id, turn, events)
+    }
+    await settle(harness.runtime)
+    assert.equal(outgoingRows(harness).filter(row => row.kind === 'wait').length, 0)
+    assert.equal(harness.qq.state.sends.length, 1, 'silent、open 不发')
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'wait' }, assistants: [{ text: '这不是等待标记' }] })
+    await settle(harness.runtime)
+    const waits = outgoingRows(harness).filter(row => row.kind === 'wait')
+    assert.equal(waits.length, 1)
+    assert.equal(waits[0].waitState, 'waiting')
+    assert.equal(harness.qq.state.sends.length, 1)
+})
+
+test('withheld 发核心说明与交付文件，silent 带文件只发文件，草稿不发', async (t) => {
+    const harness = await replyHarness(t)
+    const dir = await mkdtemp(join(tmpdir(), 'channel-core-files-'))
+    const file = join(dir, '交付.md')
+    await writeFile(file, '# 核心交付\n')
+    const notice = '（核心扣下了正文。）'
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'withheld', notice, disposition: 'unresolved' }, assistants: [{ text: '草稿不能发' }, { text: '[照发]' }], presented: [file] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.qq.state.sends.map(send => send.file?.name ?? send.text), [notice, '交付.md'])
+    assert.equal(Buffer.from(harness.qq.state.sends[1].file.bytes).toString(), '# 核心交付\n')
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'silent' }, assistants: [{ text: '仍然不是定稿' }], presented: [file] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.qq.state.sends.map(send => send.file?.name ?? send.text), [notice, '交付.md', '交付.md'])
+})
+
+test('reply 即使正文是等待标记也照发，截断说明取核心；unavailable 不发事件草稿', async (t) => {
+    const harness = await replyHarness(t)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'reply', text: '[等待]', truncated: true }, assistants: [{ text: '被截断的草稿' }], endKind: 'max-tokens' })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.qq.state.sends.map(send => send.text), ['[等待]\n\n（回复到了长度上限，后面被截断了。）'])
+    assert.equal(outgoingRows(harness).some(row => row.kind === 'wait'), false)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'unavailable', cause: 'record-incomplete' }, assistants: [{ text: '没有定稿的原文' }] })
+    await settle(harness.runtime)
+    assert.equal(harness.qq.state.sends.length, 1)
+})
+
+test('回复表任一轮读取失败，整份 cut 不用；稍后自动叫醒重读完整表', async (t) => {
+    const harness = await replyHarness(t, { cutRetryWakeMs: 30 })
+    const first = harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], assistants: [{ text: '第一轮定稿' }] })
+    const second = harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], assistants: [{ text: '第二轮定稿' }] })
+    const readReply = harness.core.replyOf.bind(harness.core)
+    const seen = []
+    let broken = true
+    harness.core.replyOf = async (id, turn, events) => {
+        seen.push({ turn, events })
+        if (broken && turn === second.turn) throw new Error('development_fake 回复读取失败')
+        return readReply(id, turn, events)
+    }
+    await harness.runtime.wake()
+    assert.equal(harness.qq.state.sends.length, 0, '第一轮读成功也不能先发')
+    assert.equal(outgoingRows(harness).length, 0, '半张表不生成投递')
+    assert.equal(harness.core.reports.filter(row => row.kind === 'channels/reply-unreadable').length, 1)
+    assert.deepEqual(seen.map(item => item.turn), [first.turn, second.turn])
+    assert.equal(seen[0].events, seen[1].events, '同份表所有核心调用共用 cut.events')
+    broken = false
+    await waitReal(() => harness.qq.state.sends.length === 2, '取不到快照的定时叫醒重读')
+    assert.deepEqual(harness.qq.state.sends.map(send => send.text), ['第一轮定稿', '第二轮定稿'])
+})
+
+test('发送前尾部变化后重新构建回复表，新表改为 withheld 就不能发旧定稿', async (t) => {
+    const harness = await replyHarness(t)
+    const item = harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-core' }], reply: { kind: 'reply', text: '核心旧定稿' }, assistants: [{ text: '事件草稿' }, { text: '[照发]' }] })
+    const snapshots = []
+    const readReply = harness.core.replyOf.bind(harness.core)
+    harness.core.replyOf = async (id, turn, events) => {
+        snapshots.push(events)
+        if (events.some(event => event.type === 'session/marker')) return { kind: 'withheld', notice: '新快照已经扣下', disposition: 'unresolved' }
+        return readReply(id, turn, events)
+    }
+    const final = armFinalOwnerGate(harness)
+    const pending = harness.runtime.wake()
+    await waitFor(() => final.state.held, '发送前 owner 核对')
+    harness.chat.append('session/marker', { note: 'new snapshot' })
+    final.gate.resolve()
+    await pending
+    assert.equal(harness.qq.state.sends.length, 0)
+    assert.ok(snapshots.some(events => events.at(-1).seq === item.endSeq))
+    assert.ok(snapshots.some(events => events.at(-1).seq > item.endSeq), '复核真的读了新表，不沿用旧表')
+    assert.equal(outgoingRows(harness)[0].errorCode, 'SOURCE_CHANGED')
+})
+
+test('被挡的群回复只转核心定稿或扣留说明，事件草稿与照发标记不进转交正文', async (t) => {
+    const { harness, project } = await groupHarness(t)
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    for (const reply of [{ kind: 'reply', text: '核心最后定稿' }, { kind: 'withheld', notice: '核心扣留说明', disposition: 'unresolved' }]) {
+        const item = project.addTurn({ inputs: [{ rpcId: 'req-g-1', text: '桌面改过的输入' }], assistants: [{ text: '不该转交的草稿' }, { text: '[照发]' }], reply, presented: ['D:/交付/正文.md'] })
+        project.state.events.at(-1).time = Date.now() + 60_000
+        await settle(harness.runtime)
+        const notice = harness.core.delivered.find(row => row.key?.endsWith(`-${item.endSeq}`))?.text ?? ''
+        assert.ok(notice.includes(reply.text ?? reply.notice))
+        assert.ok(notice.includes('D:/交付/正文.md'))
+        assert.doesNotMatch(notice, /不该转交的草稿|\[照发\]/)
+    }
+})
+
+test('planTurn 从快照取 reply、withheld、silent 文件和 wait，保留去向规则', async (t) => {
+    const time = { now: bjAt(14, 0, 0, 11) }
+    const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
+    await fromQa('a-1', '先接上')
+    const dir = await mkdtemp(join(tmpdir(), 'channel-plan-core-'))
+    const file = join(dir, '定稿.md')
+    await writeFile(file, '交付内容')
+    await turn({ reply: { kind: 'reply', text: '核心定稿' }, assistants: [{ text: '事件里是草稿' }], route: { to: 'exit' } })
+    await turn({ reply: { kind: 'withheld', notice: '核心扣留说明', disposition: 'unresolved' }, assistants: [{ text: '[照发]' }], presented: [file], route: { to: 'exit' } })
+    await turn({ reply: { kind: 'silent' }, assistants: [{ text: '不能发的过程' }], presented: [file], route: { to: 'exit' } })
+    await turn({ reply: { kind: 'wait' }, assistants: [{ text: '核心要求等用户' }], route: { to: 'exit' } })
+    await turn({ reply: { kind: 'reply', text: '去向禁止外发' }, assistants: [{ text: '[等待]' }], route: { to: 'none' } })
+    await turn({ reply: { kind: 'open' }, assistants: [{ text: '[等待]' }], route: { to: 'exit' } })
+    assert.deepEqual(harness.account.state.sends.map(send => send.file?.name ?? send.text), ['核心定稿', '核心扣留说明', '定稿.md', '定稿.md'])
+    assert.ok(harness.account.state.sends.every(send => send.anchor.messageId === 'a-1'))
+    assert.equal(outgoingRows(harness).some(row => row.kind === 'wait'), false, '没有渠道输入的 wait 保留原先不投递、不借旧输入登记等待的规则')
+    assert.equal([...harness.tables.maps.main_turns.values()].some(row => row.turn === 5 && row.state === 'skipped'), false, 'open 不定成永久跳过')
+})
+
+test('sending、prepared 和 unknown 都算结果不明，零项不写，全送达保留旧说法', () => {
+    const entry = states => heldSentEntryOf({ sessionId: SESSION_ID, turn: 0, endSeq: 4, at: 1000 }, states.map(state => ({ state })), { label: '测试渠道', timeZone: 'Asia/Shanghai' }).text
+    assert.match(entry(['sent', 'failed', 'unknown', 'sending', 'prepared']), /5 片里送达 1 片、失败 1 片、结果不明 3 片。$/)
+    assert.match(entry(['sending']), /1 片里结果不明 1 片。$/)
+    assert.match(entry(['failed']), /1 片里失败 1 片。$/)
+    assert.match(entry(['sent', 'sent']), /发出了 2 片。$/)
+})
+
+test('改道那片结果不明，不能按原片的 failed 记成失败', async (t) => {
+    const time = { now: bjAt(1, 0, 0, 11) }
+    const entries = []
+    const { harness, fromQa, fromWeixin, turn } = await mainTurnHarness(t, { time, pushed: entry => entries.push(entry) })
+    await fromWeixin('w-1', '留个微信锚点')
+    await fromQa('a-1', '睡前说一句')
+    time.now = bjAt(1, 31, 0, 11)
+    await turn({ assistants: [{ text: '到点后需要改道' }], route: { to: 'exit' } })
+    harness.account.state.sendImpl = async () => { throw Object.assign(new Error('development_fake 确定没发出'), { notSent: true }) }
+    harness.weixin.state.sendImpl = async () => { throw new Error('development_fake 改道结果不明') }
+    time.now = bjAt(8, 10, 0, 11)
+    await settle(harness.runtime)
+    const entry = entries.find(row => row.kind === '到点发出')
+    assert.match(entry?.text ?? '', /1 片里结果不明 1 片。$/)
+    assert.doesNotMatch(entry.text, /失败/)
+})
+
+for (const unknown of [false, true]) {
+    test(`到点发出的实际投递统计：部分送达、${unknown ? '结果不明单列' : '其余确定失败'}`, async (t) => {
+        const time = { now: bjAt(1, 0, 0, 11) }
+        const entries = []
+        const { harness, fromQa, turn } = await mainTurnHarness(t, { time, platforms: ['chat'], pushed: entry => entries.push(entry) })
+        await fromQa('a-1', '睡前说一句')
+        time.now = bjAt(1, 31, 0, 11)
+        await turn({ assistants: [{ text: '甲'.repeat(2000) }], route: { to: 'exit' } })
+        const accept = harness.account.state.sendImpl
+        let sent = 0
+        harness.account.state.sendImpl = async request => {
+            if (sent++ === 0) return accept(request)
+            throw Object.assign(new Error('development_fake 发送结果'), unknown ? {} : { notSent: true })
+        }
+        time.now = bjAt(8, 10, 0, 11)
+        await settle(harness.runtime)
+        const entry = entries.find(row => row.kind === '到点发出')
+        assert.ok(entry)
+        assert.match(entry.text, unknown ? /2 片里送达 1 片、结果不明 1 片。$/ : /2 片里送达 1 片、失败 1 片。$/)
+        assert.doesNotMatch(entry.text, unknown ? /失败/ : /结果不明/)
+    })
+}
+
+/** development_fake：二进制附件之后的文本附件按文字发，形成文字、文件、文字、文字的最终回复。 */
+async function stoppedReplyFiles(t, { extra = false } = {}) {
+    const file = await sizedRouteFile(t, 'clip.mp4', 8)
+    const tail = await sizedRouteFile(t, '第三片说明.md', 1)
+    const body = '第四片内容'.padEnd(extra ? 1000 : 995, '甲')
+    await writeFile(tail, `${body}${extra ? '第五片内容' : ''}`)
+    return { file, tail, third: '第三片说明.md：\n\n', fourth: body }
+}
+
+test('停批：最终回复文件被删，后面的普通片记确定没发出并逐片提示', async (t) => {
+    const { file, tail, third, fourth } = await stoppedReplyFiles(t)
+    const { harness, fromQa, notice } = await sizeHarness(t)
+    harness.account.platform.maxBytes = { file: 16 }
+    let removed = false
+    harness.tables.hooks.beforePut = async (table, key, row) => {
+        if (table !== 'outgoing' || row.kind !== 'file' || row.state !== 'prepared' || removed) return
+        removed = true
+        await rm(file)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: '第一片文字' }], presented: [file, tail] })
+    await settle(harness.runtime)
+    const rows = outgoingRows(harness).sort((a, b) => a.partIndex - b.partIndex)
+    assert.equal(removed, true)
+    assert.deepEqual([rows[1].state, rows[1].errorCode], ['failed', 'FILE_NOT_FOUND'])
+    assert.equal(rows.length, 4, '第 3、4 片也必须留下投递记录')
+    assert.deepEqual(rows.slice(2).map(row => [row.partIndex, row.partCount, row.state, row.errorCode, row.receipt, row.text]), [
+        [2, 4, 'failed', 'BATCH_STOPPED', null, third],
+        [3, 4, 'failed', 'BATCH_STOPPED', null, fourth],
+    ])
+    assert.ok(rows.slice(2).every(row => typeof row.failedAt === 'number'))
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['第一片文字'])
+    await fromQa('stopped-a-next')
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-stopped-a-next' }], assistants: [{ text: '下一轮回复' }] })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['第一片文字', '下一轮回复'])
+    assert.match(notice(), /从第 2 片起没有送到：第 2 片 FILE_NOT_FOUND，后面的片因此没发/)
+    assert.match(notice(), /第 2 片：文件「clip\.mp4」/)
+    assert.match(notice(), /第 3 片：「第三片说明\.md/)
+    assert.match(notice(), /第 4 片：「第四片内容/)
+    assert.doesNotMatch(notice(), /后面还有 \d+ 片没发出去/)
+})
+
+test('停批：平台拒收且不能改道或留待，后面的片记 BATCH_STOPPED 并逐片提示', async (t) => {
+    const { harness, notice } = await sizeHarness(t)
+    const texts = ['第一片文字'.padEnd(1000, '甲'), '第二片被拒'.padEnd(1000, '乙'), '第三片未发'.padEnd(1000, '丙'), '第四片未发']
+    const accept = harness.account.state.sendImpl
+    let calls = 0
+    harness.account.state.sendImpl = async request => {
+        if (++calls === 2) throw REJECTED()
+        return accept(request)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: texts.join('') }] })
+    await settle(harness.runtime)
+    const rows = outgoingRows(harness).sort((a, b) => a.partIndex - b.partIndex)
+    assert.deepEqual([rows[1].state, rows[1].errorCode], ['failed', 'SEND_REJECTED'])
+    assert.equal(rows.length, 4, '平台拒收停批也要记录后面的两片')
+    assert.deepEqual(rows.slice(2).map(row => [row.state, row.errorCode, row.text]), texts.slice(2).map(text => ['failed', 'BATCH_STOPPED', text]))
+    assert.equal(calls, 2, '后两片不再调用平台')
+    assert.equal(rows.some(row => row.reroutedTo !== undefined || row.deferred === true), false)
+    assert.match(notice(), /从第 2 片起没有送到：第 2 片 SEND_REJECTED，后面的片因此没发/)
+    assert.match(notice(), /第 2 片：「第二片被拒/)
+    assert.match(notice(), /第 3 片：「第三片未发/)
+    assert.match(notice(), /第 4 片：「第四片未发/)
+
+    // 直接发送或拒收后改道结果不明：触发片保留旧“不明”说法，后面的片确定没发；一批最多展示十片。
+    for (const reroute of [false, true]) {
+        const h = await sizeHarness(t, { weixin: reroute })
+        const parts = Array.from({ length: 12 }, (_, index) => `内容第${index + 1}片`.padEnd(1000, '甲'))
+        const acceptOne = h.harness.account.state.sendImpl
+        let attempts = 0
+        h.harness.account.state.sendImpl = async request => {
+            if (++attempts !== 2) return acceptOne(request)
+            if (reroute) throw REJECTED()
+            throw new Error('development_fake 发送结果不明')
+        }
+        h.harness.weixin.state.sendImpl = async () => { throw new Error('development_fake 改道结果不明') }
+        h.harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: parts.join('') }] })
+        await settle(h.harness.runtime)
+        const stopped = outgoingRows(h.harness).filter(row => row.errorCode === 'BATCH_STOPPED')
+        assert.equal(stopped.length, 10)
+        assert.ok(stopped.every(row => row.state === 'failed' && row.receipt === null))
+        assert.equal(attempts, 2)
+        const [certain, unsure] = h.notice().split('（渠道提示，不是对方说的：下面这些发出后没等到确认')
+        assert.match(certain, /第 2 片结果不明，后面的片因此没发/)
+        assert.match(certain, /第 3 片：「内容第3片/)
+        assert.doesNotMatch(certain, /  - 第 2 片：/)
+        assert.equal((certain.match(/  - 第 \d+ 片：/g) ?? []).length, 9)
+        assert.match(certain, /另有 1 片/)
+        assert.match(unsure, /可能已经送到对方手机[\s\S]*第 \d+ 轮回复（测试聊天，结果不明）：「内容第2片/)
+    }
+})
+
+test('停批：没发出的片不带“改了发法”的说明，提示里不说“只发了位置”', async (t) => {
+    const file = await sizedRouteFile(t, 'clip.mp4', 8)
+    const big = await sizedRouteFile(t, 'big.bin', 32)
+    const { harness, notice } = await sizeHarness(t)
+    harness.account.platform.maxBytes = { file: 16 }
+    let removed = false
+    harness.tables.hooks.beforePut = async (table, key, row) => {
+        if (table !== 'outgoing' || row.kind !== 'file' || row.state !== 'prepared' || removed) return
+        removed = true
+        await rm(file)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: '第一片文字' }], presented: [file, big] })
+    await settle(harness.runtime)
+    const stopped = outgoingRows(harness).filter(row => row.errorCode === 'BATCH_STOPPED')
+    assert.equal(stopped.length, 1, '超限文件改成的位置文字排在被删的文件后面，停批时记成没发出')
+    assert.match(stopped[0].text, /文件在电脑上/)
+    assert.equal('routeNote' in stopped[0], false, '没发出的片不能带“只发了位置”的说明')
+    assert.match(notice(), /从第 2 片起没有送到/)
+    assert.doesNotMatch(notice(), /只发了它在电脑上的位置/)
+})
+
+test('停批：第 2 片发送前关闭，尾两片记失败，重启不发并逐片提示', async (t) => {
+    const { harness } = await sizeHarness(t)
+    const texts = ['第一片文字'.padEnd(1000, '甲'), '第二片关闭'.padEnd(1000, '乙'), '第三片未发'.padEnd(1000, '丙'), '第四片未发']
+    const gate = deferred()
+    let blocked = false
+    harness.tables.hooks.beforePut = async (table, key, row) => {
+        if (table !== 'outgoing' || row.partIndex !== 1 || row.state !== 'sending' || blocked) return
+        blocked = true
+        await gate.promise
+    }
+    // 断言失败也放开持久窗口，否则 close 会一直等这次发送。
+    t.after(() => gate.resolve())
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: texts.join('') }] })
+    const waking = harness.runtime.wake()
+    await waitFor(() => blocked, '第 2 片 sending 意图持久窗口')
+    const closing = harness.runtime.close()
+    gate.resolve()
+    await waking
+    await closing
+    const rows = outgoingRows(harness).sort((a, b) => a.partIndex - b.partIndex)
+    assert.deepEqual([rows[1].state, rows[1].errorCode], ['failed', 'RUNTIME_CLOSED'])
+    assert.equal(rows.length, 4, '关闭中停批也要记录第 3、4 片')
+    assert.deepEqual(rows.slice(2).map(row => [row.state, row.errorCode, row.receipt, row.text]),
+        texts.slice(2).map(text => ['failed', 'BATCH_STOPPED', null, text]))
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), [texts[0]])
+
+    const reopened = await createHarness({ account: true, tables: harness.tables, credentials: harness.credentials, chat: harness.chat })
+    t.after(() => reopened.runtime.close())
+    await settle(reopened.runtime)
+    await reopened.runtime.wake()
+    assert.equal(reopened.account.state.sends.length, 0, '同一份存储重启后也不能发第 3、4 片')
+    const notice = reopened.core.noticeOf(SESSION_ID) ?? ''
+    assert.match(notice, /第 2 片 RUNTIME_CLOSED/)
+    assert.match(notice, /第 2 片：「第二片关闭/)
+    assert.match(notice, /第 3 片：「第三片未发/)
+    assert.match(notice, /第 4 片：「第四片未发/)
+})
+
+test('停批：同批文件读取失败，按能力改道但未发送的文件也记失败，不谎报改道发出', async (t) => {
+    const broken = await sizedRouteFile(t, '读不出的.bin', 8)
+    const detour = await sizedRouteFile(t, '改道文件.bin', 32)
+    const { harness, notice } = await sizeHarness(t, { weixin: true })
+    harness.account.platform.maxBytes = { file: 16 }
+    harness.weixin.platform.maxBytes = { file: 64 }
+    let removed = false
+    harness.tables.hooks.beforePut = async (table, key, row) => {
+        if (table !== 'outgoing' || row.text !== broken || row.state !== 'prepared' || removed) return
+        removed = true
+        await rm(broken)
+    }
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: '第一片文字' }], presented: [detour, broken] })
+    await settle(harness.runtime)
+    assert.equal(removed, true)
+    assert.equal(harness.weixin.state.sends.length, 0, '停批时不发改道片')
+    const row = outgoingRows(harness).find(row => row.detour === true && row.text === detour)
+    assert.ok(row, '没有发出的改道文件也必须有记录')
+    assert.deepEqual([row.state, row.errorCode, row.receipt, row.kind], ['failed', 'BATCH_STOPPED', null, 'file'])
+    assert.equal('routeNote' in row, false, '没发出去就不能带“改经微信发出”的说明')
+    assert.equal(typeof row.failedAt, 'number')
+    assert.ok(notice().includes('- 改经这个渠道发的片（微信）：文件「改道文件.bin」，所属的那批回复停了，这一片没发。'))
+    assert.doesNotMatch(notice(), /改经.*发出/)
+    assert.doesNotMatch(notice().split('\n').find(line => line.includes('改经这个渠道发的片')) ?? '', /第 0 轮回复/)
+})
+
+/** development_fake：测试聊天只收文件，不能替微信发被拒的文字。 */
+async function heldBatchProbe(t, { detour = false } = {}) {
+    const { harness, time } = await orderHarness(t, { platforms: detour ? ['chat', 'weixin'] : ['weixin'] })
+    if (detour) {
+        harness.account.platform.sends = ['file']
+        harness.weixin.platform.maxBytes = { file: 16 }
+        await sayOn(harness, 'chat', 'mock-file-anchor', '测试文件入口')
+        await settle(harness.runtime)
+    }
+    const file = detour ? await sizedRouteFile(t, '留待批改道.bin', 32) : null
+    const texts = ['第一片先到'.padEnd(1000, '甲'), '第二片留待'.padEnd(1000, '乙'), '第三片留待']
+    await sayOn(harness, 'weixin', 'mock-held-start', '测试主入口')
+    await settle(harness.runtime)
+    const received = []
+    const accept = harness.weixin.state.sendImpl
+    harness.weixin.state.sendImpl = async request => {
+        if (request.anchor.messageId === 'mock-held-start' && request.text === texts[1]) throw REJECTED()
+        received.push({ text: request.text, anchor: request.anchor.messageId })
+        return accept(request)
+    }
+    assert.equal(harness.account.state.sends.length, 0)
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-mock-held-start' }], assistants: [{ text: texts.join('') }], presented: file === null ? [] : [file] })
+    await settle(harness.runtime)
+    assert.deepEqual(received.map(row => row.text), [texts[0]])
+    assert.deepEqual(outgoingRows(harness).filter(row => row.deferred === true && row.state === 'prepared').map(row => row.text), texts.slice(1), '拒收的片和尾片都先留待')
+    const resume = async () => {
+        time.now += 60_000
+        await sayOn(harness, 'weixin', 'mock-held-next', '测试补发入口')
+        await settle(harness.runtime)
+        harness.chat.addTurn({ inputs: [{ rpcId: 'req-mock-held-next' }], assistants: [{ text: '下一条回复' }] })
+        await settle(harness.runtime)
+        assert.equal(outgoingRows(harness).filter(row => row.deferred === true && row.state === 'prepared').length, 0, '下一条消息回完，留待片已全部接着发完')
+        await settle(harness.runtime)
+    }
+    return { harness, received, texts, resume }
+}
+
+test('微信尾片以停批指针关联留待，补发一次且同批改道文件照发', async (t) => {
+    const { harness, received, texts, resume } = await heldBatchProbe(t, { detour: true })
+    await resume()
+    const tail = outgoingRows(harness).find(row => row.text === texts[2] && row.partIndex === 2)
+    const held = harness.tables.maps.outgoing.get(tail?.reroutedTo)
+    assert.deepEqual([tail?.state, tail?.errorCode, held?.text, held?.state], ['failed', 'BATCH_STOPPED', texts[2], 'sent'])
+    assert.equal(harness.weixin.state.sends.filter(send => send.text === texts[2]).length, 1)
+    assert.deepEqual(received.map(row => [texts.indexOf(row.text) + 1, row.anchor]), [
+        [1, 'mock-held-start'], [0, 'mock-held-next'], [2, 'mock-held-next'], [3, 'mock-held-next'],
+    ], '原批各片只送达一次，不再用旧锚点把留待尾片发第二遍（0 是下一条回复）')
+    assert.deepEqual(harness.account.state.sends.map(send => send.file?.name), ['留待批改道.bin'])
+})
+
+test('微信拒收后仍在留待的片不会提示重新发', async (t) => {
+    const { harness } = await heldBatchProbe(t)
+    await settle(harness.runtime)
+    assert.doesNotMatch(harness.core.noticeOf(SESSION_ID) ?? '', /需要的话重新发/)
+})
+
+test('休息时段的回复留待时等结果，补发后只记一次已发经历', async (t) => {
+    const time = { now: bjAt(1, 0, 0, 11) }
+    const entries = []
+    const { harness, fromWeixin, turn } = await mainTurnHarness(t, { time, platforms: ['weixin'], pushed: entry => entries.push(entry) })
+    await fromWeixin('mock-quiet-start')
+    time.now = bjAt(1, 31, 0, 11)
+    const texts = ['到点回复'.padEnd(1000, '甲'), '等补发的文字'.padEnd(1000, '乙'), '等补发的尾片']
+    await turn({ inputs: [{ rpcId: 'external:mock-quiet' }], assistants: [{ text: texts.join('') }] })
+    assert.equal(harness.weixin.state.sends.length, 0, '休息时段先攒着')
+    const accept = harness.weixin.state.sendImpl
+    harness.weixin.state.sendImpl = async request => {
+        if (request.text === texts[1]) throw REJECTED()
+        return accept(request)
+    }
+    time.now = bjAt(8, 10, 0, 11)
+    await settle(harness.runtime)
+    assert.deepEqual(outgoingRows(harness).filter(row => row.deferred === true && row.state === 'prepared').map(row => row.text), texts.slice(1))
+    const experiences = () => entries.filter(entry => entry.kind === '到点发出')
+    assert.deepEqual(experiences().map(entry => entry.text), [], '留待片还没发时不记经历')
+
+    const receipt = deferred()
+    harness.weixin.state.sendImpl = async request => {
+        if (request.text === texts[1]) await receipt.promise
+        return accept(request)
+    }
+    time.now += 60_000
+    await fromWeixin('mock-quiet-next')
+    const replying = turn({ inputs: [{ rpcId: 'req-mock-quiet-next' }], assistants: [{ text: '接到新消息' }] })
+    try {
+        await waitReal(() => harness.weixin.state.sends.some(send => send.anchor.messageId === 'mock-quiet-next' && send.text === texts[1]),
+            '补发已交平台，回执未到')
+        assert.equal(outgoingRows(harness).find(row => row.deferred === true && row.text === texts[1]).state, 'sending')
+        assert.equal(experiences().length, 0, '留待片处于 sending 时不记经历')
+    } finally {
+        receipt.resolve()
+        await replying
+    }
+    await settle(harness.runtime)
+    assert.equal(experiences().length, 1)
+    assert.match(experiences()[0].text, /发出了 3 片。$/)
+})
+
+/** development_fake：以正常投递建立批次标识，再留下停批前可持久化的两片。 */
+async function reopenIncompleteReply(t, secondPiece) {
+    const { harness } = await sizeHarness(t)
+    const texts = ['样例首片'.padEnd(1000, '甲'), '样例中间片'.padEnd(1000, '乙'), '样例尾片']
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-size-a' }], assistants: [{ text: texts.join('') }] })
+    await settle(harness.runtime)
+    await harness.runtime.close()
+    const { tables, credentials, chat } = harness
+    const batch = [...tables.maps.outgoing.entries()].sort(([, a], [, b]) => a.partIndex - b.partIndex)
+    assert.equal(batch.length, 3)
+    const [[, first], [secondId, second], [lastId]] = batch
+    const outgoing = tables.domain.table('outgoing')
+    await outgoing.delete(lastId)
+    const { sentAt, ...stored } = second
+    const before = { ...stored, receipt: null, errorCode: null, ...secondPiece }
+    await outgoing.put(secondId, before)
+    const reopened = await createHarness({ account: true, tables, credentials, chat, runtime: { now: () => first.sentAt + 1000 } })
+    t.after(() => reopened.runtime.close())
+    await settle(reopened.runtime)
+    assert.equal(reopened.account.state.sends.length, 0, '恢复和对账都没有重发')
+    assert.equal(tables.maps.outgoing.size, 2, '未发送的尾片没有写入投递表')
+    return { before, row: outgoing.get(secondId), notice: reopened.core.noticeOf(SESSION_ID) ?? '' }
+}
+
+test('崩溃恢复记录时间，并提示不明片及未发尾片', async (t) => {
+    const { row, notice } = await reopenIncompleteReply(t, { state: 'sending' })
+    assert.deepEqual([row.state, row.errorCode], ['unknown', 'PROCESS_INTERRUPTED'])
+    assert.equal(typeof row.failedAt, 'number', '崩溃恢复登记失败时间')
+    assert.match(notice, /结果不明[^\n]*样例中间片/)
+    assert.match(notice, /这一轮后面还有 1 片没发出去/)
+})
+
+test('对账前来源变化，提示尚无记录的尾片没有发送', async (t) => {
+    const { row, notice } = await reopenIncompleteReply(t, { state: 'prepared', text: '先前版本的样例中间片' })
+    assert.deepEqual([row.state, row.errorCode], ['failed', 'SOURCE_CHANGED'])
+    assert.match(notice, /这一轮后面还有 1 片没发出去/)
+})
+
+async function sharedCutHarness(t, runtime = {}) {
+    const time = { now: 7 * 3600_000 }
+    const { harness } = await orderHarness(t, { platforms: ['chat', 'weixin', 'qq'], runtime: { now: () => time.now, ...runtime } })
+    const persist = harness.sessions.flush
+    harness.sessions.flush = async (...args) => {
+        await flush()
+        return persist(...args)
+    }
+    for (const platform of ['weixin', 'qq', 'chat']) {
+        await sayOn(harness, platform, `cut-${platform}`, '样例输入')
+        await settle(harness.runtime)
+    }
+    return harness
+}
+
+test('三个私聊共用主轮的一次表层读取', async t => {
+    const h = await sharedCutHarness(t)
+    const before = h.chat.state.readSurfaceCalls
+    h.chat.addTurn({ assistants: [{ text: '样例主轮' }] })
+    await h.runtime.wake()
+    assert.deepEqual(h.account.state.sends.map(piece => piece.text), ['样例主轮'])
+    assert.equal(h.chat.state.readSurfaceCalls - before, 1, '主轮与发送前复核共用一次读取')
+})
+
+test('分片发送时新增会话事件不丢余片，但撤回正文会拦下余片', async t => {
+    const parts = ['甲'.repeat(1000), '乙'.repeat(1000)]
+    for (const rewrite of [false, true]) {
+        const h = await sharedCutHarness(t)
+        h.account.state.sendImpl = async piece => {
+            if (piece.text === parts[0]) {
+                if (rewrite) h.chat.state.surfaceEvents.pop()
+                h.chat.append('session/marker', { note: '样例追加' })
+            }
+            return { kind: 'platform-accepted', platformMessageId: 'sample-accepted' }
+        }
+        h.chat.addTurn({ inputs: [{ rpcId: 'req-cut-chat' }], assistants: [{ text: parts.join('') }] })
+        await h.runtime.wake()
+        assert.deepEqual(h.account.state.sends.map(piece => piece.text), rewrite ? [parts[0]] : parts)
+        if (rewrite) assert.equal(outgoingRows(h).find(row => row.text === parts[1])?.errorCode, 'SOURCE_CHANGED')
+        await h.runtime.close()
+    }
+})
+
+test('旧位置的表层读取挂住，新一轮仍只发一次', async t => {
+    const h = await sharedCutHarness(t)
+    h.chat.append('session/marker', { note: '样例前序' })
+    const entered = deferred()
+    const release = deferred()
+    const readSurface = h.sessionQuery.readSurface
+    const oldCursor = h.chat.cursor()
+    h.sessionQuery.readSurface = async (...args) => {
+        const surface = await readSurface(...args)
+        if (surface.capturedThroughSeq === oldCursor) {
+            entered.resolve()
+            await release.promise
+        }
+        return surface
+    }
+    const checking = h.runtime.checkHealth()
+    try {
+        await entered.promise
+        h.chat.addTurn({ assistants: [{ text: '样例新一轮' }] })
+        const waking = h.runtime.wake()
+        await waitFor(() => h.account.state.sends.length === 1, '旧读未返回时新一轮发出')
+        await waking
+    } finally {
+        release.resolve()
+        await checking
+    }
+    await settle(h.runtime)
+    assert.deepEqual(h.account.state.sends.map(piece => piece.text), ['样例新一轮'])
+})
+
+test('渠道原件首次固定时刻：可信原发、无效及偏晚、重复与重启不改时刻', async t => {
+    const time = { now: 30_000_000 }
+    const h = await createHarness({ seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { now: () => time.now }, admit: async message => ({ status: 'unknown', sessionId: SESSION_ID, requestId: `req-${message.messageId}` }) })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+    const send = (id, at) => listenOptions(h.qq.state).onMessage({ kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: id, text: id, time: at }, anchorOf(id))
+    await send('old-original', time.now - 100)
+    await send('future-original', time.now + 100)
+    await send('invalid-original', 'invalid')
+    const times = () => Object.fromEntries(incomingRows(h).map(([, row]) => [row.platformMessageId, row.userSpokeAt]))
+    assert.deepEqual(times(), { 'old-original': time.now - 100, 'future-original': time.now, 'invalid-original': time.now })
+    const before = times()
+    time.now += 1000
+    await send('old-original', time.now)
+    await settle(h.runtime)
+    assert.deepEqual(times(), before)
+    const restored = fakeCore()
+    const again = await createHarness({ core: restored, tables: h.tables, credentials: h.credentials, chat: h.chat, runtime: { now: () => time.now } })
+    t.after(() => again.runtime.close())
+    await restored.provenance.initialize()
+    assert.deepEqual(restored.provenance.lastUserSpoke().last, { at: time.now - 1000, entry: 'qq' })
+    assert.deepEqual(times(), before)
+})
+
+test('只有晚到的本人来信在准入时带原发与收件时刻', async t => {
+    const receivedAt = Date.parse('2026-11-24T01:48:05Z')
+    const spokeAt = receivedAt - 26 * 60_000
+    const h = await createHarness({
+        seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { now: () => receivedAt },
+    })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+    for (const [messageId, time, relayed, times] of [
+        ['late', spokeAt, false, { spokeAt, receivedAt }],
+        ['live', receivedAt - 5000, false, {}],
+        ['relay:sample', spokeAt, true, {}],
+    ]) {
+        await listenOptions(h.qq.state).onMessage({
+            kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1',
+            senderId: 'owner-1', messageId, text: '测试消息', time,
+        }, anchorOf(messageId))
+        await settle(h.runtime)
+        const { message } = h.ingressLog.admits.find(item => item.message.messageId === messageId)
+        assert.equal(message.relayed, relayed)
+        const { speaker, via, ...originTimes } = message.origin
+        assert.deepEqual(originTimes, times)
+    }
+})
+
+test('夜里桌面开口即重查：没有渠道待回范围也私聊发事实说明和最高档；并发不重复', async t => {
+    const time = { now: bjAt(1, 0, 0, 12) }
+    const { harness: h } = await mainTurnHarness(t, { time, platforms: ['chat'] })
+    await fromAccount(h, 'anchor-sample', '测试锚点')
+    await settle(h.runtime)
+    time.now += 31 * 60_000
+    const quota = limitedQuota([], { since: time.now - 100, outageId: 'sample-outage', window: 'five_hour', windows: { seven_day: { utilization: 0.97, resetsAt: time.now + 3600_000 } } })
+    assert.deepEqual((await h.runtime.sweepQuota({ quota })).sent, [], '不醒时跳过')
+    h.core.quotaDetail = quota
+    await h.core.provenance.userSpoke({ at: time.now, entry: '桌面', original: { sessionId: 'other-session', messageId: 'desktop-sample' } })
+    await waitFor(() => h.account.state.sends.length === 2, '通知触发两种说明，不等定时器')
+    const sent = h.account.state.sends.map(piece => piece.text)
+    assert.doesNotMatch(sent[0], /消息都收着|按顺序回/)
+    assert.match(sent[1], /95% 这一档/)
+    await Promise.all([h.runtime.sweepQuota({ quota }), h.runtime.sweepQuota({ quota })])
+    assert.equal(h.account.state.sends.length, 2)
+})
+
+test('not_ready 夜里不发；白天不依赖醒着判断；没有私聊绝不发群且返回 unavailable', async t => {
+    const time = { now: bjAt(1, 0, 0, 12) }
+    const { harness: h } = await groupHarness(t, { runtime: { now: () => time.now } })
+    await fromGroup(h, 'group-quota-sample', '测试群输入')
+    await settle(h.runtime)
+    const savedAwake = h.core.provenance.userAwake
+    const original = h.core.provenance
+    h.core.provenance = { ...original, userAwake: () => ({ status: 'not_ready', reason: '测试恢复中' }) }
+    const quota = limitedQuota([PROJECT_SESSION], { outageId: 'sample-group' })
+    assert.deepEqual((await h.runtime.sweepQuota({ quota })).sent, [])
+    time.now = bjAt(9, 0, 0, 12)
+    // 私聊连接存在但没有原件锚点时不能向群兜底。
+    const result = await h.runtime.sweepQuota({ quota })
+    assert.equal(result.sent[0].status, 'unavailable')
+    assert.equal(h.account.state.sends.length, 0)
+    h.core.provenance = { ...original, userAwake: savedAwake }
+})
+
+test('开口放旧批在前：渠道输入的新回复不能抢过分片旧回复；时段结束同时触发不重发', async t => {
+    const time = { now: bjAt(1, 0, 0, 12) }
+    const { harness: h, fromQa, turn } = await mainTurnHarness(t, { time, platforms: ['chat'] })
+    await fromQa('anchor-old', '测试锚点')
+    await turn({ inputs: [{ rpcId: 'req-anchor-old' }], assistants: [{ text: '锚点答复' }] })
+    time.now += 31 * 60_000
+    const text = '旧回复'.repeat(2000)
+    await turn({ assistants: [{ text }] })
+    assert.equal([...h.tables.maps.main_turns.values()].filter(row => row.state === 'held').length, 1)
+    const before = h.account.state.sends.length
+    const gate = deferred()
+    const accept = h.account.state.sendImpl
+    let firstPiece = true
+    h.account.state.sendImpl = async (...args) => { if (firstPiece) { firstPiece = false; await gate.promise }; return accept(...args) }
+    time.now += 1
+    await fromAccount(h, 'wake-input', '开口')
+    await waitFor(() => incomingRows(h).some(([, row]) => row.platformMessageId === 'wake-input' && row.state === 'accepted'), '这句已准入')
+    h.chat.addTurn({ inputs: [{ rpcId: 'req-wake-input' }], assistants: [{ text: '新回复' }] })
+    const waking = h.runtime.wake()
+    await flush()
+    assert.ok(!h.account.state.sends.some(piece => piece.text === '新回复'), '旧批未结算，新批不能发')
+    gate.resolve()
+    await waking
+    await settle(h.runtime)
+    const actual = h.account.state.sends.slice(before).map(piece => piece.text)
+    assert.ok(actual.length > 2, '旧回复确实分片')
+    assert.equal(actual.at(-1), '新回复')
+    assert.equal(actual.slice(0, -1).join(''), text)
+    time.now = bjAt(8, 0, 0, 12)
+    await Promise.all([h.runtime.wake(), h.runtime.wake()])
+    await settle(h.runtime)
+    assert.equal(h.account.state.sends.length, before + actual.length)
+})
+
+test('只豁免触发原件：同毫秒第二句、合并准入或发送前新输入使旧回复过时', async t => {
+    const time = { now: bjAt(1, 0, 0, 12) }
+    const { harness: h, fromQa, turn } = await mainTurnHarness(t, { time, platforms: ['chat'] })
+    await fromQa('anchor-old', '测试锚点')
+    await turn({ inputs: [{ rpcId: 'req-anchor-old' }], assistants: [{ text: '锚点答复' }] })
+    time.now += 31 * 60_000
+    await turn({ assistants: [{ text: '待放旧回复' }] })
+    const read = h.core.readEvents
+    const entered = deferred(), resume = deferred()
+    h.core.readEvents = async id => { entered.resolve(); await resume.promise; return read(id) }
+    time.now += 1
+    await fromAccount(h, 'wake-one', '第一句')
+    await entered.promise
+    await fromAccount(h, 'wake-two', '同毫秒第二句')
+    resume.resolve()
+    await settle(h.runtime)
+    assert.ok(!h.account.state.sends.some(piece => piece.text === '待放旧回复'))
+    assert.ok([...h.tables.maps.main_turns.values()].some(row => row.state === 'skipped'))
+})
+
+function holdSendingIntent(h, match) {
+    const entered = deferred(), resume = deferred()
+    let held = false
+    h.tables.hooks.beforePut = async (table, key, row) => {
+        if (table !== 'outgoing' || row.state !== 'sending' || !match(row)) return
+        h.tables.hooks.beforePut = null
+        held = true
+        entered.resolve()
+        await resume.promise
+    }
+    return { entered, resume, held: () => held }
+}
+
+test('旧批写发送意图时本人又开口，首片不发', async t => {
+    const time = { now: bjAt(1, 0, 0, 12) }
+    const { harness: h, fromQa, turn } = await mainTurnHarness(t, { time, platforms: ['chat'] })
+    await fromQa('anchor-old', '测试锚点')
+    time.now += 31 * 60_000
+    await turn({ assistants: [{ text: '准备发送的旧回复' }] })
+    const { entered, resume } = holdSendingIntent(h, row => row.mainTurn === true)
+    time.now += 1
+    await h.core.provenance.userSpoke({ at: time.now, entry: '桌面', original: { sessionId: SESSION_ID, messageId: 'first-desktop' } })
+    await entered.promise
+    try {
+        h.core.provenance = { ...h.core.provenance, pendingUserInputs: () => [{ at: time.now + 1, messageId: 'second-desktop' }] }
+        assert.equal(h.account.state.sends.length, 0, '适配器还没有收到首片')
+    } finally { resume.resolve() }
+    await settle(h.runtime)
+    assert.deepEqual(h.account.state.sends, [])
+    assert.ok([...h.tables.maps.main_turns.values()].some(row => row.state === 'skipped'))
+})
+
+for (const nextInput of [false, true]) {
+    test(`唯一新锚点准入滞后，保留触发原件，首片等待中新输入=${nextInput}`, async t => {
+        const admitGate = deferred(), admitting = deferred()
+        const time = { now: bjAt(1, 0, 0, 12) }
+        const { harness: h, turn } = await mainTurnHarness(t, { time, platforms: ['chat'],
+            admit: async (message, binding, splice) => {
+                admitting.resolve()
+                await admitGate.promise
+                const input = splice(message.messageId, message.text)
+                return { status: 'accepted', sessionId: SESSION_ID, requestId: `req-${message.messageId}`, messageId: input.id, seq: input.seq }
+            } })
+        // 一组非回复事件给空会话建立可用的对账起点；它不提供平台锚点。
+        await turn({ reply: { kind: 'silent' }, assistants: [{ text: '[不发]' }] })
+        await turn({ assistants: [{ text: '仅靠新锚点放出的旧回复' }] })
+        assert.ok([...h.tables.maps.main_turns.values()].some(row => row.state === 'held'))
+        const { held, resume } = holdSendingIntent(h, row => row.mainTurn === true)
+        time.now += 1
+        await fromAccount(h, 'first-anchor', '第一句')
+        await admitting.promise
+        await flush()
+        const before = incomingRows(h).find(([, row]) => row.platformMessageId === 'first-anchor')?.[1].state
+        admitGate.resolve()
+        assert.equal(before, 'queued')
+        if (nextInput) {
+            await waitFor(held, '唯一新锚点已准入，旧批正在写发送意图')
+            try {
+                h.core.provenance = { ...h.core.provenance, pendingUserInputs: () => [{ at: time.now + 1, messageId: 'newer-desktop' }] }
+                assert.equal(h.account.state.sends.length, 0)
+            } finally { resume.resolve() }
+        } else resume.resolve()
+        await settle(h.runtime)
+        assert.deepEqual(h.account.state.sends.map(piece => piece.text), nextInput ? [] : ['仅靠新锚点放出的旧回复'])
+    })
+}

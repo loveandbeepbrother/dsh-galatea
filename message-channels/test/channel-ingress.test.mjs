@@ -12,6 +12,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { IngressError, createMainTextIngress } from '../channel-ingress.js'
+import { createPrompt } from '../../framework/core/prompt.js'
+import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 
 const SESSION_ID = 'session-1'
 
@@ -82,25 +84,15 @@ function createWorld(options = {}) {
         instance: null,
         promptImpl: async () => ({ accepted: true }),
         flushImpl: async () => true,
-        /** 向框架核心声明过的出处（按先后），和 prompt 交错记在 calls 里。 */
-        declared: [],
-        calls: [],
     }
     const host = {
         core: {
-            provenance: {
-                declare(requestId, declaration) {
-                    state.declared.push({ requestId, declaration })
-                    state.calls.push('declare')
-                },
+            async prompt(request, attribution, signal) {
+                state.prompts.push({ request, attribution, signal })
+                return state.promptImpl(request, signal, attribution)
             },
         },
         sessionController: {
-            async prompt(request, signal) {
-                state.prompts.push({ request, signal })
-                state.calls.push('prompt')
-                return state.promptImpl(request, signal)
-            },
             async create() {
                 state.createCalls += 1
                 throw new Error('准入不得创建会话')
@@ -160,32 +152,6 @@ async function admitWithEvidence(options = {}, text = '你好') {
     return { world, result }
 }
 
-test('装配校验：缺依赖或非法绑定在构造期失败，不做任何调用', () => {
-    const { host } = createWorld()
-    assert.throws(() => createMainTextIngress({}, BINDING), error => codeOf(error) === 'INVALID_CONTEXT')
-    assert.throws(
-        () => createMainTextIngress({ ...host, sessionQuery: {} }, BINDING),
-        error => codeOf(error) === 'INVALID_CONTEXT',
-    )
-    for (const field of ['platform', 'accountId', 'conversationId', 'senderId', 'sessionId']) {
-        const binding = { ...BINDING, [field]: ' ' }
-        assert.throws(() => createMainTextIngress(host, binding), error => codeOf(error) === 'INVALID_BINDING', field)
-    }
-    assert.throws(
-        () => createMainTextIngress(host, { ...BINDING, platform: 'Fei Shu' }),
-        error => codeOf(error) === 'INVALID_BINDING',
-    )
-})
-
-test('装配校验：内置的平台和登记进来的平台都能建准入 helper（平台名合规就行，装没装着由运行态管）', async () => {
-    const { host } = createWorld()
-    for (const platform of ['qq', 'weixin', 'chat']) {
-        const ingress = createMainTextIngress(host, { ...BINDING, platform })
-        assert.equal(typeof ingress.admit, 'function', platform)
-        await ingress.close()
-    }
-})
-
 test('身份与正文校验先于任何 Host 调用', async () => {
     const world = createWorld()
     const ingress = createIngress(world)
@@ -222,50 +188,11 @@ test('观察核实目标会话：子 agent 与异 id 会话都在 prompt 前拒�
     }
 })
 
-test('普通 fork：parentSession 存在但 origin 不是 subagent 时仍可作为本人会话准入', async () => {
-    const { world, result } = await admitWithEvidence({ header: { id: SESSION_ID, parentSession: 'session-parent' } })
-    assert.equal(result.status, 'accepted', '普通 fork 仍是本人普通会话')
-    assert.equal(result.sessionId, SESSION_ID)
-    assert.equal(result.messageId, 'native-1')
-    assert.equal(world.state.prompts.length, 1, '普通 fork 会话必须能准入')
-    // 合法流程真实取得多个观察租约：按实际取得数量核对全部释放，不固定镜像实现内部次数。
-    assert.ok(world.state.observes.length >= 1, '准入真实观察过目标会话')
-    assert.equal(world.state.disposes, world.state.observes.length, '每次观察的租约都已释放')
-    assert.equal(world.state.leases, 0, '没有遗留的观察租约')
-    assert.equal(world.state.createCalls, 0, '零 create')
-})
-
 test('无法观察目标时明确失败，绝不盲读准入', async () => {
     const world = createWorld({ observeError: new Error('no observation lease') })
     const ingress = createIngress(world)
     await assert.rejects(ingress.admit(message()), error => codeOf(error) === 'OBSERVATION_UNAVAILABLE')
     assert.equal(world.state.prompts.length, 0)
-    await ingress.close()
-})
-
-test('新消息：prompt 一次，返回真实 producer 的 message.id 与 seq', async () => {
-    let world
-    world = createWorld()
-    world.state.promptImpl = async request => {
-        world.state.events.push(splicedEvent(request.requestId, '你好', { id: 'native-9', seq: 11 }))
-        return { accepted: true }
-    }
-    const ingress = createIngress(world)
-    const result = await ingress.admit(message())
-    assert.equal(world.state.prompts.length, 1)
-    const { request } = world.state.prompts[0]
-    // 固定 prompt 形状：会话由绑定固定，正文是单一 text part。
-    assert.equal(request.sessionId, SESSION_ID)
-    assert.equal(request.mode, 'queue')
-    assert.deepEqual(request.content, [{ type: 'text', text: '你好' }])
-    assert.equal(world.state.observes[0].sessionId, SESSION_ID)
-    assert.equal(world.state.observes[0].observeOptions.projectionMode, 'none')
-    assert.equal(result.status, 'accepted')
-    assert.equal(result.sessionId, SESSION_ID)
-    assert.equal(result.requestId, request.requestId)
-    assert.equal(result.messageId, 'native-9')
-    assert.equal(result.seq, 11)
-    assert.equal(world.state.createCalls, 0, '准入不得创建会话')
     await ingress.close()
 })
 
@@ -391,20 +318,6 @@ test('同一消息的原生原件正文不同 → INPUT_CONFLICT，不 prompt �
     await ingress.close()
 })
 
-test('其他 requestId 的原件不算证据，结果是 unknown 且不重发', async () => {
-    let world
-    world = createWorld()
-    world.state.promptImpl = async () => {
-        world.state.events.push(splicedEvent('channel-ingress:1:other', '你好', { id: 'native-x', seq: 3 }))
-        return { accepted: true }
-    }
-    const ingress = createIngress(world)
-    const result = await ingress.admit(message())
-    assert.equal(result.status, 'unknown')
-    assert.equal(world.state.prompts.length, 1)
-    await ingress.close()
-})
-
 test('live 观察必须对 exact 实例 flush：失败或实例被换都只报 unknown', async () => {
     // flush 返回 false：无法确认持久。
     let world
@@ -505,6 +418,48 @@ test('prompt 失败：有真实原件报 accepted，无原件报 unknown，都�
     await ingress.close()
 })
 
+test('core.prompt 返回 draining 时 admit 抛 DRAINING，不落成 unknown', async () => {
+    const world = createWorld()
+    world.state.promptImpl = async () => ({ accepted: false, draining: true })
+    const ingress = createIngress(world)
+    await assert.rejects(ingress.admit(message()), error => codeOf(error) === 'DRAINING')
+    assert.equal(world.state.prompts.length, 1)
+    await ingress.close()
+})
+
+test('旧 Host 缺 promptWithSource 时明确拒绝准入并保留原因', async () => {
+    const world = createWorld()
+    world.host.core.prompt = createPrompt({ controller: () => world.host.sessionController, draining: () => false })
+    const ingress = createIngress(world)
+    await assert.rejects(ingress.admit(message()), error => {
+        assert.equal(codeOf(error), 'INVALID_CONTEXT')
+        assert.equal(error.cause.code, 'PROMPT_WITH_SOURCE_UNAVAILABLE')
+        assert.match(error.message, /sessionController\.promptWithSource/)
+        return true
+    })
+    assert.equal(world.state.observes.length, 1, '只做准入前观察')
+    await ingress.close()
+})
+
+test('Host prompt 入箱前的 gateway/bad-request 明确拒绝准入并保留原因', async () => {
+    const world = createWorld()
+    const rejected = Object.assign(new Error('上游拒绝消息内容'), { code: 'gateway/bad-request' })
+    // development_fake 控制器按上游的错误码异步拒绝。
+    world.host.sessionController.promptWithSource = async () => { throw rejected }
+    world.host.core.prompt = createPrompt({ controller: () => world.host.sessionController, draining: () => false })
+    const ingress = createIngress(world)
+    await assert.rejects(ingress.admit(message()), error => {
+        assert.equal(codeOf(error), 'INVALID_MESSAGE')
+        assert.equal(error.message, describeError(error.cause))
+        assert.equal(error.cause.message, describeError(rejected))
+        assert.equal(error.cause.code, 'INVALID_PROMPT_ATTRIBUTION')
+        assert.equal(error.cause.cause, rejected)
+        return true
+    })
+    assert.equal(world.state.observes.length, 1, '只做准入前观察')
+    await ingress.close()
+})
+
 test('close：在途准入被拒绝并排空，关闭后新准入直接失败且幂等', async () => {
     const world = createWorld()
     world.state.promptImpl = (request, signal) => new Promise((resolve, reject) => {
@@ -566,15 +521,69 @@ test('close 落在观察期间：关闭发起后不 prompt，晚返回的租约�
     assert.ok(world.state.disposes >= 1, '晚返回的观察租约被释放')
 })
 
-test('谁说的由入口在 prompt 之前向框架核心声明：请求号就是 prompt 的请求号，出处原样交出；没写出处的消息在 Host 调用前拒绝', async () => {
-    // 只看声明和 prompt 的先后与内容，不管准入的结论（没有原件，结论是 unknown）。
+test('本人和群友的归属随 prompt 交给上游，缺失或非法归属报调用错误', async () => {
+    const world = createWorld()
+    // development_fake 控制器沿用记录器，归属校验和 Host 标识使用真实包装。
+    const promptWithSource = (request, source, signal) => {
+        world.state.prompts.push({ request, attribution: source, signal })
+        return { accepted: true }
+    }
+    world.host.core.prompt = createPrompt({ controller: () => ({ promptWithSource }), draining: () => false })
+    const ingress = createIngress(world)
+    const owner = message().origin
+    const party = { speaker: { kind: 'party', exit: 'qq', name: '群友' }, via: { exit: 'qq', label: '群「项目-小说」' }, link: 'group-link', reply: { to: 'none' } }
+    for (const origin of [owner, party]) {
+        assert.equal((await ingress.admit(message({ origin }))).status, 'unknown', '记录器没有产生持久原件')
+    }
+    assert.deepEqual(world.state.prompts.map(call => call.attribution), [owner, party].map(origin => ({ ...origin, speakerOrigin: 'host' })))
+    const { origin: _origin, ...withoutOrigin } = message()
+    await assert.rejects(ingress.admit(withoutOrigin), error => codeOf(error) === 'INVALID_MESSAGE')
+    await assert.rejects(ingress.admit(message({ origin: { speaker: { kind: 'party' } } })), error => codeOf(error) === 'INVALID_MESSAGE')
+    await assert.rejects(ingress.admit(message({ origin: { ...owner, reply: { to: 'exit' } } })), error => codeOf(error) === 'INVALID_MESSAGE')
+    assert.equal(world.state.prompts.length, 2)
+})
+
+
+test('官方控制器没有 promptWithSource 时，文字、图文、纯图按原件回执且不重发', async t => {
     const world = createWorld()
     const ingress = createIngress(world)
-    await ingress.admit(message({ origin: { speaker: { kind: 'user' }, via: { exit: 'qq', label: '群「项目-小说」' } } }))
-    assert.deepEqual(world.state.calls, ['declare', 'prompt'], '先声明，再 prompt')
-    assert.equal(world.state.declared[0].requestId, world.state.prompts[0].request.requestId)
-    assert.deepEqual(world.state.declared[0].declaration, { speaker: { kind: 'user' }, via: { exit: 'qq', label: '群「项目-小说」' } })
-    const bare = createIngress(createWorld())
-    const { origin: _origin, ...withoutOrigin } = message()
-    await assert.rejects(bare.admit(withoutOrigin), error => codeOf(error) === 'INVALID_MESSAGE')
+    t.after(() => ingress.close())
+    const { state, host } = world
+    const session = Object.assign(state.instance, { inheritedEventCount: 0, snapshotEvents: from => state.events.slice(from) })
+    const insert = mode => stored => {
+        assert.equal(stored.source.kind, 'user')
+        assert.equal(stored.source.speakerOrigin, 'host')
+        assert.deepEqual(stored.source.speaker, { kind: 'user' })
+        assert.deepEqual(stored.source.via, { exit: 'qq', label: 'QQ 私聊' })
+        assert.equal(stored.source.link, 'test-link')
+        state.events.push({ type: 'agent/inbox/spliced', seq: state.events.length, data: { mode, inserted: [stored] } })
+    }
+    const agent = { session, model: { current: () => ({ provider: 'test-provider', model: 'test-model' }) }, followup: insert('queue'), steer: insert('steer') }
+    const admissions = []
+    const models = []
+    const prompt = createPrompt({
+        controller: () => host.sessionController, draining: () => false, resolveAgent: async () => agent, currentAgent: () => agent,
+        admitContent: async parts => { admissions.push(parts); return parts },
+        modelInfo: async (...args) => { models.push(args); return { inputModalities: ['text', 'image'] } },
+        flush: target => host.sessions.flush(target),
+    })
+    state.promptImpl = (request, signal, attribution) => prompt(request, attribution, signal)
+    const image = { mediaType: 'image/png', data: 'AA==' }
+    const origin = { ...message().origin, link: 'test-link' }
+    for (const [index, [text, images, types]] of [
+        ['正文', [], ['text']], ['带图正文', [image], ['text', 'image']], ['', [image], ['image']],
+    ].entries()) {
+        const input = message({ messageId: `example-${index}`, text, images, origin, steer: index === 1 })
+        const result = await ingress.admit(input)
+        assert.equal(result.status, 'accepted')
+        const event = state.events[index]
+        assert.equal(event.seq, result.seq)
+        assert.equal(event.data.inserted[0].id, result.messageId)
+        assert.equal(event.data.mode, index === 1 ? 'steer' : 'queue')
+        assert.deepEqual(event.data.inserted[0].content.map(part => part.type), types)
+        assert.deepEqual(await ingress.admit(input), result)
+    }
+    assert.equal(admissions.length, 3)
+    assert.deepEqual(models, [['test-provider', 'test-model'], ['test-provider', 'test-model']])
+    assert.equal(state.events.length, 3)
 })

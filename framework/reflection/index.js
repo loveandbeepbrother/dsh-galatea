@@ -6,20 +6,22 @@
  * - **醒**要同时满足：没有进行中的一轮；到了 `nextAt`；后台会话的额度不是 `limited`（`unknown` 当可以继续）；
  *   前台空闲，即用户本人（核心的出处）最近一次说话超过 `quietMinutes`，而且中枢和接着出口的会话
  *   （`core.exits.foreground()`，比如接群的会话）都没有在跑。工作会话、后台会话、子代理不算前台。
- *   兜底：过了 `nextAt` 又过了 `overdueMinutes` 还没醒，就不看前台空闲醒一次。
- * - **交给它什么**：框架填的事实（现在时刻、上次的结果和小结、主动联系、留言条数、间隔范围、各插件经
+ *   逾期：过了 `nextAt` 又过了 `overdueMinutes`，直接进入启动检查；启动条件不变。
+ * - **每次醒来开一段新对话**：投放任务之前经上下文模块换新对话（和交接整理同一条路），接续靠模板、便签和事实段；
+ *   上次被打断（让位、领走了没跑）时不换，留在原对话接着做。换不了（执行方拒绝等）照旧投进原对话，报 `reflection/fresh-failed`。
+ * - **交给它什么**：框架填的事实（现在时刻、最近几次的结果和小结、主动联系、还没告知的留言（每条开头一行）、间隔范围、各插件经
  *   `contribute` 交来的几行），加上用户内容目录里的模板（`templateFile`）。没有模板文件时用框架自带的中性起步模板，
  *   并报一次。经 `core.deliver` 放进后台会话，编号先定好，记进 `running.messageId`。
  * - **一轮的结果**按编号在日志里找那条 `user/message`，看它所在那一轮的 `turn/end`。只在后台会话的 `turn/end` 之后、
  *   或者它空闲时判。间隔：
  *   - `completed` 并调过 `assistant_reflection_done`：按它声明的分钟数（夹在范围里）。
- *   - `completed` 没调：`defaultMinutes`，小结取最后一段文字的前 300 字，报一次。
+ *   - `completed` 没调：`defaultMinutes`，兜底小结读取核心定稿（最后一个文字块）的前 300 字；没有可用回复时记空小结并报一次。
  *   - 自省自己让位，或者这条领走了却一步没跑：0，下次输入写"上次被打断"。
  *   - 别的结束原因：`minMinutes`。
  *   - 超过 `lostAfterMinutes` 还没有结果：当作丢失，`nextAt` 改成现在，报一次。
  * - **让位**：用户本人在别的会话说话时，先记下 `yielding`，再 `cancel({kind:'user'}, {keepInbox: true})`。
  * - **交接整理**（`tidy`）：主动交接时跑一次，和后台思考分开：一个角色是 `tidy` 的会话，每次开新对话。交给它事实、程序筛过的经历摘录
- *   （读量有上限）、交接文档路径和模板。交接工具立刻返回，换对话等它跑完；超时、出错都算跑完，报出来；重启打断的下次启动报。
+ *   （读量有上限）、交接文档路径和模板。交接工具立刻返回；换对话等整理出结果，或在总预算到期、失败、卸载时放行。重启打断的整理在下次启动时报告。
  * - **主动联系**：留言存下以后马上经 `core.deliver('hub')` 交给中枢，休息时段也照交（发到手机那一下由出口管）。
  *   交不出的留着，下一次检查再交。打开主动联系只认用户本人的话（`latestFromUser`），口令是配置。
  *   待告知留言段只对中枢有内容，变化时只报新增的几条；`told` 不声明 `writesSegments`（标记之后可能又有新留言）。
@@ -28,6 +30,7 @@
  * @module @loveandbeepbrother/dsh-galatea/reflection
  */
 
+import { describeError } from '../executor/errors.js'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
@@ -47,6 +50,10 @@ export const CONTACT_SEGMENT = 'contact-pending'
 const SPEAKER = Object.freeze({ kind: 'program', plugin: name })
 /** 事实段里每类异常最近一条的说明留多少字。 */
 const UNHANDLED_TEXT_CHARS = 200
+/** 事实段里列最近几次后台思考的结果。 */
+const HISTORY_RUNS = 5
+/** 每次醒来开新对话时交的文档：任务在随后的那条消息里。 */
+const FRESH_BACKGROUND_TEXT = '这个会话专门做后台思考：每次醒来开一段新对话，接续靠模板、便签和任务开头的事实段，任务在下一条消息里。\n'
 
 const runningSchema = z.object({
     messageId: z.string(),
@@ -64,6 +71,8 @@ export const reflectionDomainSpec = defineDomain({
                 nextAt: z.number(),
                 running: runningSchema.nullable(),
                 last: z.object({ at: z.number(), outcome: z.string(), summary: z.string() }).strict().nullable(),
+                /** 最近几次的结果（新的在前，含 `last`），交给事实段：新对话里看得出“连着几次”。 */
+                history: z.array(z.object({ at: z.number(), outcome: z.string(), summary: z.string() }).strict()).optional(),
             }).strict(),
         },
         contact: { valueSchema: z.object({ enabled: z.boolean(), updatedAt: z.number() }).strict() },
@@ -89,7 +98,7 @@ export const Config = Schema.object({
     tickSeconds: Schema.natural().default(60),
     firstDelayMinutes: Schema.natural().default(30),
     quietMinutes: Schema.natural().default(20),
-    overdueMinutes: Schema.natural().default(240).description('过了该醒的时间这么久还没醒，就不看前台空闲醒一次'),
+    overdueMinutes: Schema.natural().default(240).description('过了该醒的时间这么久还没醒，直接进入启动检查'),
     minMinutes: Schema.natural().default(60),
     defaultMinutes: Schema.natural().default(180),
     maxMinutes: Schema.natural().default(720),
@@ -105,6 +114,20 @@ export const Config = Schema.object({
 
 const minutes = value => value * 60_000
 
+/** 上一次没正常做完、也不是被打断（出错、丢失等）。 */
+const failedRun = run => run !== undefined && run !== null && !['completed', 'yielded', 'interrupted'].includes(run.outcome)
+
+/**
+ * 这次醒来是不是留在原对话接着上一次做：上一次被打断（让位、领走没跑）的接着做；上一次出错的接着做一次，
+ * 再前一次也出错就不接了（换新对话）。`history` 新的在前，可以含上一次本身。
+ */
+export function continuesLast(last, history) {
+    if (last === null) return false
+    if (last.outcome === 'yielded' || last.outcome === 'interrupted') return true
+    if (!failedRun(last)) return false
+    return !failedRun(history.find(item => item.at !== last.at))
+}
+
 /** @param deps.now - 换掉时钟（测试用）。 */
 export async function apply(ctx, config, deps = {}) {
     const core = ctx.core
@@ -117,7 +140,6 @@ export async function apply(ctx, config, deps = {}) {
     }, 'mind-framework-reflection: domain')
     const table = name => domain.table(name)
     const started = now()
-    let lastUserAt = started
     const reported = new Set()
     const reportOnce = (kind, key, detail) => {
         if (reported.has(`${kind}:${key}`)) return
@@ -138,7 +160,15 @@ export async function apply(ctx, config, deps = {}) {
     const range = { min: config.minMinutes, max: config.maxMinutes }
 
     const state = () => table('state').get('state') ?? { nextAt: started + minutes(config.firstDelayMinutes), running: null, last: null }
-    const saveState = value => table('state').put('state', value)
+    /** 写状态；`last` 换了一次就记进最近几次（`HISTORY_RUNS` 条），别处只写 nextAt/running/last 也不会丢掉历史。 */
+    const saveState = (value) => {
+        const current = table('state').get('state')
+        const kept = current?.history ?? (current?.last ? [current.last] : [])
+        const history = value.last !== null && value.last !== undefined && value.last.at !== current?.last?.at
+            ? [value.last, ...kept].slice(0, HISTORY_RUNS)
+            : kept
+        return table('state').put('state', { ...value, ...history.length > 0 ? { history } : {} })
+    }
     const contactSettings = () => table('contact').get('settings') ?? { enabled: false, updatedAt: 0 }
     const messages = () => [...table('messages').entries()]
     const pendingMessages = () => messages().filter(([, message]) => message.state !== 'told')
@@ -196,7 +226,7 @@ export async function apply(ctx, config, deps = {}) {
         try {
             await controller.rename?.({ sessionId, title: config.sessionTitle })
         } catch (error) {
-            reportOnce('reflection/rename-failed', sessionId, { sessionId, text: `后台思考会话没能起名（${error?.message ?? error}），照样用` })
+            reportOnce('reflection/rename-failed', sessionId, { sessionId, text: `后台思考会话没能起名（${describeError(error)}），照样用` })
         }
         return sessionId
     }
@@ -233,15 +263,20 @@ export async function apply(ctx, config, deps = {}) {
         return STARTER_TEMPLATE
     }
 
-    async function frontIdle() {
-        if (now() - lastUserAt < minutes(config.quietMinutes)) return false
+    function canStart() {
+        if (closed || core.drain.active) return false
+        const spoke = core.provenance.lastUserSpoke()
+        if (now() - started < minutes(config.quietMinutes) || spoke.status !== 'ready'
+            || (spoke.last !== null && now() - spoke.last.at < minutes(config.quietMinutes))) return false
         const front = new Set(core.exits.foreground())
         const hub = core.sessions.hub()
         if (hub !== null) front.add(hub)
         return [...front].every(sessionId => ctx.agents.get(SessionId(sessionId))?.status !== 'running')
     }
 
-    async function start(sessionId) {
+    async function start() {
+        if (!canStart()) return
+        const sessionId = await ensureBackground()
         const current = state()
         const contributions = []
         // 没有别的插件接手的异常由核心留着，按类别计数交进来；装了 Watchdog 这类消费方、它接手的类别就不在这里。
@@ -253,10 +288,26 @@ export async function apply(ctx, config, deps = {}) {
             })
         }
         contributions.push(...await contributed())
-        const facts = factsText({ now: now(), last: current.last, contact: contactSettings(), pendingContacts: pendingMessages().length, range, contributions, timezone: core.timezone })
+        const pending = pendingMessages().map(([, message]) => message.text)
+        // 每次醒来开一段新对话：上次被打断、或上次出错没做完的，留在原对话接着做（只有原对话知道做到哪）；
+        // 连着两次出错就换（可能是这段对话本身坏了）。
+        const continued = continuesLast(current.last, current.history ?? [])
+        const facts = factsText({ now: now(), last: current.last, continued, history: current.history ?? [], contact: contactSettings(), pendingContacts: pending.length, pendingTexts: pending, range, contributions, timezone: core.timezone })
         const text = `${facts}\n\n${await template()}`
+        if (current.last !== null && !continued) {
+            try {
+                await freshConversation(sessionId, FRESH_BACKGROUND_TEXT, dshHomePath('galatea', 'background-session.md'))
+            } catch (error) {
+                core.report('reflection/fresh-failed', { sessionId, text: `后台思考这次没能开新对话（${describeError(error)}），照旧投进原来的对话`, data: { subject: sessionId } })
+            }
+        }
+        if (!canStart()) return
         const messageId = `reflection-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
         await saveState({ ...current, running: { messageId, startedAt: now(), yielding: false, declared: null } })
+        if (!canStart()) {
+            await saveState(current)
+            return
+        }
         const result = await core.deliver(sessionId, {
             key: messageId, id: messageId, text,
             source: { kind: REFLECTION_SOURCE, intent: 'prompt', key: messageId },
@@ -277,13 +328,15 @@ export async function apply(ctx, config, deps = {}) {
         const agent = ctx.agents.get(SessionId(sessionId))
         // 只在空闲时判：领走到写进日志之间隔着好几个 await，在跑时判会把刚开始的一轮当成没跑。
         if (agent?.status === 'running') return
-        const result = turnOutcome(await readEvents(sessionId), running.messageId)
+        const events = await readEvents(sessionId)
+        const result = turnOutcome(events, running.messageId)
         const at = now()
         const finish = (minutesLater, outcome, summary) => saveState({ nextAt: at + minutes(minutesLater), running: null, last: { at: running.startedAt, outcome, summary } })
         if (!result.found || !result.ended) {
             const waiting = agent?.inbox?.nextTurn?.some(message => String(message.id) === running.messageId)
                 || agent?.inbox?.nextStep?.some(message => String(message.id) === running.messageId)
-            if (!result.found && !waiting && agent !== undefined) return finish(0, 'interrupted', '')
+            // 部署前排空时这一条可能被核心存着（检查过排空、交出去之前刚好开始）：排空结束才会补交，先不判中断。
+            if (!result.found && !waiting && agent !== undefined && !core.drain.active) return finish(0, 'interrupted', '')
             if (at - running.startedAt > minutes(config.lostAfterMinutes)) {
                 core.report('reflection/lost', { sessionId, text: `后台思考 ${running.messageId} 过了 ${config.lostAfterMinutes} 分钟还没有结果，当作丢失，重新安排` })
                 return saveState({ nextAt: at, running: null, last: { at: running.startedAt, outcome: 'lost', summary: '' } })
@@ -294,7 +347,19 @@ export async function apply(ctx, config, deps = {}) {
         if (result.outcome === 'completed') {
             if (running.declared !== null) return finish(clampMinutes(running.declared.nextMinutes, range), 'completed', running.declared.summary)
             reportOnce('reflection/no-done', running.messageId, { sessionId, text: `后台思考 ${running.messageId} 结束时没有调 assistant_reflection_done，按默认间隔` })
-            return finish(config.defaultMinutes, 'completed', Array.from(result.text).slice(0, 300).join(''))
+            let reply = await core.replyOf(sessionId, result.turn, events)
+            if (reply.kind === 'open') {
+                core.report('core/internal', { sessionId, text: `后台思考 ${running.messageId} 已结束，但核心回复仍是 open` })
+                reply = { kind: 'unavailable', cause: 'unexpected-open' }
+            }
+            if (reply.kind === 'reply') return finish(config.defaultMinutes, 'completed', Array.from(reply.text).slice(0, 300).join(''))
+            const note = reply.kind === 'withheld'
+                ? '这一轮的回复没有通过检查'
+                : reply.kind === 'unavailable'
+                    ? '这一轮的回复取不到（记录不全）'
+                    : '这一轮只写了标记，没有小结'
+            reportOnce('reflection/no-summary', running.messageId, { sessionId, text: note })
+            return finish(config.defaultMinutes, 'completed', '')
         }
         return finish(config.minMinutes, result.outcome, '')
     }
@@ -303,7 +368,9 @@ export async function apply(ctx, config, deps = {}) {
 
     /** 正在跑的一次：`{ target, messageId, declared, resolve }`。 */
     let tidyRun = null
+    let tidyActive = null
     let tidyChecked = false
+    ctx.effect(() => () => tidyActive?.stop('自省模块已卸载'), 'mind-framework-reflection: release tidy')
 
     /** 交接整理的会话：角色是 tidy 的那一个；没有时在中枢的工作目录建一个。 */
     async function ensureTidy() {
@@ -319,19 +386,21 @@ export async function apply(ctx, config, deps = {}) {
         try {
             await controller.rename?.({ sessionId, title: config.tidySessionTitle })
         } catch (error) {
-            reportOnce('reflection/rename-failed', sessionId, { sessionId, text: `交接整理会话没能起名（${error?.message ?? error}），照样用` })
+            reportOnce('reflection/rename-failed', sessionId, { sessionId, text: `交接整理会话没能起名（${describeError(error)}），照样用` })
         }
         return sessionId
     }
 
-    /** 这个会话每次开新对话时交的文档：任务本身在随后的那条消息里。 */
-    async function freshConversation(sessionId) {
+    /**
+     * 这个会话开一段新对话：交的文档只说这个会话做什么，任务本身在随后的那条消息里。交接整理和后台思考都走这条路。
+     * 没装上下文模块时什么也不做（照旧在原对话里）。
+     */
+    async function freshConversation(sessionId, text = '这个会话专门做交接整理：每次交接开一段新对话，任务在下一条消息里。\n', document = deps.tidyDocument ?? dshHomePath('galatea', 'tidy-session.md')) {
         const context = ctx.get('context')
         if (typeof context?.handoff !== 'function') return
-        const document = deps.tidyDocument ?? dshHomePath('galatea', 'tidy-session.md')
         await mkdir(dirname(document), { recursive: true })
-        await writeFile(document, '这个会话专门做交接整理：每次交接开一段新对话，任务在下一条消息里。\n')
-        const result = await context.handoff(sessionId, document)
+        await writeFile(document, text)
+        const result = await context.handoff(sessionId, document, { resume: false })
         if (result?.scheduled !== true) throw new Error(`开不了新对话：${result?.reason ?? '没说原因'}`)
     }
 
@@ -355,13 +424,27 @@ export async function apply(ctx, config, deps = {}) {
     }
 
     /** 这一轮跑完了就交回结果。 */
-    async function settleTidy() {
-        const run = tidyRun
-        if (run === null) return
-        const result = turnOutcome(await readEvents(run.target), run.messageId)
+    async function settleTidy(run) {
+        if (run !== tidyRun) return
+        const events = await readEvents(run.target)
+        if (run !== tidyRun) return
+        const result = turnOutcome(events, run.messageId)
         if (!result.found || !result.ended) return
         if (result.outcome !== 'completed') return run.resolve({ failure: `这一轮以 ${result.outcome} 结束` })
-        run.resolve({ summary: run.declared?.summary ?? Array.from(result.text).slice(0, 300).join(''), gaps: run.declared?.gaps ?? '' })
+        if (run.declared !== null) return run.resolve(run.declared)
+        let reply = await core.replyOf(run.target, result.turn, events)
+        if (run !== tidyRun) return
+        if (reply.kind === 'open') {
+            core.report('core/internal', { sessionId: run.target, text: `交接整理 ${run.messageId} 已结束，但核心回复仍是 open` })
+            reply = { kind: 'unavailable', cause: 'unexpected-open' }
+        }
+        if (reply.kind === 'reply') return run.resolve({ summary: Array.from(reply.text).slice(0, 300).join(''), gaps: '' })
+        const reason = reply.kind === 'withheld'
+            ? '回复没有通过检查'
+            : reply.kind === 'unavailable'
+                ? '回复记录不全'
+                : '只写了标记，没有整理结果'
+        run.resolve({ failure: reason })
     }
 
     /** 这个会话交接时要不要跑整理。 */
@@ -372,51 +455,96 @@ export async function apply(ctx, config, deps = {}) {
      * @param options.document - 交接文档的绝对路径。
      * @returns `{ status: 'skipped' }`（这个角色不跑）；`{ status: 'done', summary, gaps, seconds, tokens }`；`{ status: 'failed', reason, seconds }`。
      */
-    async function tidy(sessionId, { document } = {}) {
+    async function tidy(sessionId, { document, onResult } = {}) {
         const id = String(sessionId)
         if (!tidyApplies(id)) return { status: 'skipped' }
         const startedAt = Date.now()
         const seconds = () => Math.round((Date.now() - startedAt) / 1000)
-        const fail = (reason) => {
+        const fail = reason => {
             core.report('reflection/tidy-failed', { sessionId: id, text: `交接整理没做完（${reason}），交接照常；已写的留着`, data: { subject: id } })
             return { status: 'failed', reason, seconds: seconds() }
         }
-        if (tidyRun !== null) return fail('上一次还在跑')
-        let target
-        try {
-            target = await ensureTidy()
-            if (await core.quota.state(target) === 'limited') return fail('额度用完了')
-            if (config.tidyProvider !== '') (await resolveAgent(target)).model?.select?.({ provider: config.tidyProvider, model: config.tidyModel })
-            await freshConversation(target)
+        if (tidyActive !== null) {
+            const result = fail('上一轮整理还没退出')
+            Promise.resolve().then(() => onResult?.(result)).catch(() => {})
+            return result
+        }
+        let live = true
+        const delivery = new AbortController()
+        let run
+        let agent
+        let attached = false
+        let release
+        const stopped = new Promise(resolve => { release = resolve })
+        const stop = reason => {
+            if (!live) return
+            live = false
+            delivery.abort()
+            release({ failure: reason })
+            run?.resolve({ failure: reason })
+            if (agent !== undefined) {
+                void Promise.resolve().then(() => {
+                    if (ctx.agents.get(agent.id) === agent) return agent.cancel({ kind: 'user' })
+                }).catch(() => {})
+            }
+        }
+        tidyActive = { stop }
+        const setTimer = deps.setTimer ?? setTimeout
+        const clearTimer = deps.clearTimer ?? clearTimeout
+        // 唯一总预算：在初始化前建立，投递、整轮、usage 和结果附加共用它。
+        const timer = setTimer(() => stop(`超过 ${config.tidyMaxMinutes} 分钟`), deps.tidyLimitMs ?? minutes(config.tidyMaxMinutes))
+        timer?.unref?.()
+        const work = (async () => {
+            const target = await ensureTidy()
+            if (!live) return stopped
+            agent = await resolveAgent(target)
+            const quota = await core.quota.state(target)
+            if (!live) return stopped
+            if (quota === 'limited') throw new Error('额度用完了')
+            if (config.tidyProvider !== '') {
+                agent.model?.select?.({ provider: config.tidyProvider, model: config.tidyModel })
+            }
+            // 新建原生整理会话没有先前请求可供压缩，已是新对话。外部执行方仍可用文档开场。
+            const pristineNative = agent.session.requestHeader() === undefined && (await core.executors.executorOf(target))?.id === 'native'
+            if (!live) return stopped
+            if (!pristineNative) await freshConversation(target)
             const text = await tidyBrief(id, document)
+            if (!live) return stopped
             const messageId = `tidy-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-            const finished = new Promise((resolve) => {
-                tidyRun = { target, messageId, declared: null, resolve }
-            })
+            const finished = new Promise(resolve => { run = tidyRun = { target, messageId, declared: null, resolve } })
             const delivered = await core.deliver(target, {
                 key: messageId, id: messageId, text,
                 source: { kind: TIDY_SOURCE, intent: 'prompt', key: messageId },
-                speaker: SPEAKER,
-                reply: { to: 'none' },
-            })
+                speaker: SPEAKER, reply: { to: 'none' }, drain: 'pass',
+            }, { expectedAgent: agent, signal: delivery.signal })
+            // stop 已禁止尚未入箱的投递，并取消了一次实际运行；迟到的 flush 不再取消。
+            if (!live) return stopped
             if (delivered.status === 'unavailable') throw new Error(delivered.reason)
-            const stopped = new Promise((resolve) => {
-                const limit = deps.tidyLimitMs ?? minutes(config.tidyMaxMinutes)
-                const timer = setTimeout(() => resolve({ failure: `超过 ${config.tidyMaxMinutes} 分钟` }), limit)
-                timer.unref?.()
-                finished.finally(() => clearTimeout(timer))
-            })
-            const outcome = await Promise.race([finished, stopped])
-            if (outcome.failure !== undefined) {
-                ctx.agents.get(SessionId(target))?.cancel({ kind: 'user' })
-                return fail(outcome.failure)
-            }
+            const outcome = await finished
+            if (!live) return stopped
+            await agent.whenIdle()
+            if (!live) return stopped
+            if (outcome.failure !== undefined) throw new Error(outcome.failure)
             const usage = await Promise.resolve(ctx.get('context')?.usage?.(target)).catch(() => null)
-            return { status: 'done', summary: outcome.summary, gaps: outcome.gaps, seconds: seconds(), tokens: usage?.tokens ?? null }
-        } catch (error) {
-            return fail(String(error?.message ?? error))
+            if (!live) return stopped
+            const result = { status: 'done', summary: outcome.summary, gaps: outcome.gaps, seconds: seconds(), tokens: usage?.tokens ?? null }
+            attached = true
+            await onResult?.(result)
+            return result
+        })().catch(error => ({ failure: describeError(error) }))
+        try {
+            const outcome = await Promise.race([work, stopped])
+            if (outcome.failure === undefined) return outcome
+            stop(outcome.failure)
+            const result = fail(outcome.failure)
+            // 失败提醒尽力附加；挂住或迟到不能阻塞失败结算，也不重复附已经开始的结果。
+            if (!attached) void Promise.resolve().then(() => onResult?.(result)).catch(() => {})
+            return result
         } finally {
+            live = false
+            clearTimer(timer)
             tidyRun = null
+            tidyActive = null
         }
     }
 
@@ -443,15 +571,16 @@ export async function apply(ctx, config, deps = {}) {
             await relayContacts()
             return
         }
-        if (now() >= current.nextAt) {
+        // 部署前排空时不开始：nextAt 不动，排空结束后下一次检查自然醒（见 core/drain.js）。
+        if (now() >= current.nextAt && !core.drain.active) {
             const target = sessionId ?? null
             const quota = target === null ? 'unknown' : await core.quota.state(target)
             const overdue = now() >= current.nextAt + minutes(config.overdueMinutes)
-            if (quota !== 'limited' && (overdue || await frontIdle())) {
+            if (quota !== 'limited' && (overdue || canStart())) {
                 try {
-                    await start(await ensureBackground())
+                    await start()
                 } catch (error) {
-                    reportOnce('reflection/start-failed', String(error?.message ?? error), { text: `后台思考没能开始：${error?.message ?? error}` })
+                    reportOnce('reflection/start-failed', String(error?.message ?? error), { text: `后台思考没能开始：${describeError(error)}` })
                 }
             }
         }
@@ -474,28 +603,33 @@ export async function apply(ctx, config, deps = {}) {
         if (current.running === null || current.running.yielding) return
         await saveState({ ...current, running: { ...current.running, yielding: true } })
         const sessionId = backgroundSessionId()
-        if (sessionId) ctx.agents.get(SessionId(sessionId))?.cancel({ kind: 'user' }, { keepInbox: true })
+        const agent = sessionId ? ctx.agents.get(SessionId(sessionId)) : undefined
+        if (agent === undefined) return
+        agent.cancel({ kind: 'user' }, { keepInbox: true })
+        // 如果还在首步准入，取消返回时本批已回箱；只撤后台思考自己的提示。
+        agent.inbox.remove(current.running.messageId)
     }
 
     ctx.on('session/event', (session, event) => {
         if (closed) return
         const sessionId = String(session?.id ?? '')
         if (sessionId === tidyRun?.target) {
-            if (event?.type === 'turn/end') setTimeout(() => settleTidy().catch(() => {}), 200).unref?.()
+            const run = tidyRun
+            if (event?.type === 'turn/end') setTimeout(() => settleTidy(run).catch(() => {}), 200).unref?.()
             return
         }
         if (sessionId === backgroundSessionId()) {
             if (event?.type === 'turn/end') setTimeout(() => serial(() => collect(sessionId)).catch(() => {}), 200).unref?.()
             return
         }
-        if (event?.type === 'user/message' && event.data?.source?.speaker?.kind === 'user') {
-            lastUserAt = now()
-            serial(yieldNow).catch(() => {})
-        }
     }, { global: true })
 
+    ctx.effect(() => core.provenance.onUserSpoke(({ at }) => {
+        if (now() - at <= minutes(config.quietMinutes)) return serial(yieldNow).catch(() => {})
+    }), 'mind-framework-reflection: user spoke')
+
     const timer = setInterval(() => {
-        serial(tick).catch(error => reportOnce('reflection/tick-failed', String(error?.message ?? error), { text: `后台思考的检查出错（${error?.message ?? error}）` }))
+        serial(tick).catch(error => reportOnce('reflection/tick-failed', String(error?.message ?? error), { text: `后台思考的检查出错（${describeError(error)}）` }))
     }, config.tickSeconds * 1000)
     timer.unref?.()
     ctx.effect(() => () => clearInterval(timer), 'mind-framework-reflection: timer')
@@ -505,8 +639,8 @@ export async function apply(ctx, config, deps = {}) {
         tidyApplies,
         requestSoon,
         state: () => {
-            const { nextAt, running, last } = state()
-            return { nextAt, ...running === null ? {} : { running: { messageId: running.messageId, startedAt: running.startedAt, yielding: running.yielding } }, ...last === null ? {} : { last } }
+            const { nextAt, running, last, history } = state()
+            return { nextAt, ...running === null ? {} : { running: { messageId: running.messageId, startedAt: running.startedAt, yielding: running.yielding } }, ...last === null ? {} : { last }, ...history === undefined ? {} : { history } }
         },
         contribute,
         policy,
@@ -548,7 +682,7 @@ export async function apply(ctx, config, deps = {}) {
             try {
                 contactMarks.append([{ id: `contact:${id}`, thread: by.sessionId, at: record.createdAt, tie: 0, role: 'out', kind: '留言给用户', party: '用户', link: id, text: body }])
             } catch (error) {
-                core.report('reflection/contact-archive-failed', { text: `留言 ${id} 没进经历库（${error?.message ?? error}）` })
+                core.report('reflection/contact-archive-failed', { text: `留言 ${id} 没进经历库（${describeError(error)}）` })
             }
         }
         await serial(relayContacts)
@@ -596,6 +730,7 @@ export async function apply(ctx, config, deps = {}) {
         name: CONTACT_SEGMENT,
         order: 9450,
         audience: 'opening',
+        nativeTarget: 'context',
         text: ({ sessionId }) => {
             if (sessionId !== core.sessions.hub()) return ''
             const list = pending()

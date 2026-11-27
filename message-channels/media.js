@@ -5,6 +5,7 @@
  * 其余文字照常发送。网络地址、相对路径都按原文作为文字。
  */
 
+import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createCipheriv, createDecipheriv } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
@@ -96,11 +97,12 @@ export function plainFileLinks(text) {
 }
 
 /**
- * 读取一张出站图片并核对类型与大小。失败时抛出带 `code` 的错误，调用方据此改发文字。
+ * 读取一张出站图片并核对类型与大小。失败时抛出带 `code` 的错误，调用方据此记为确定没发出。
  * @param {string} path - 本机绝对路径
+ * @param {number} maxBytes - 本次渠道的大小上限，仍受读取上限约束
  * @returns {Promise<{bytes: Buffer, mediaType: string}>}
  */
-export async function readOutboundImage(path) {
+export async function readOutboundImage(path, maxBytes = MAX_OUTBOUND_IMAGE_BYTES) {
     const fail = (code, message) => Object.assign(new Error(message), { code })
     if (typeof path !== 'string' || !isLocalAbsolutePath(path)) throw fail('IMAGE_PATH_INVALID', '图片路径必须是本机绝对路径')
     let info
@@ -110,7 +112,8 @@ export async function readOutboundImage(path) {
         throw fail('IMAGE_NOT_FOUND', `图片不存在：${path}`)
     }
     if (!info.isFile()) throw fail('IMAGE_NOT_FOUND', `不是文件：${path}`)
-    if (info.size > MAX_OUTBOUND_IMAGE_BYTES) throw fail('IMAGE_TOO_LARGE', `图片超过 ${MAX_OUTBOUND_IMAGE_BYTES} 字节：${path}`)
+    const limit = Math.min(maxBytes, MAX_OUTBOUND_IMAGE_BYTES)
+    if (info.size > limit) throw fail('IMAGE_TOO_LARGE', `图片超过 ${limit} 字节：${path}`)
     const bytes = await readFile(path)
     const mediaType = detectImageType(bytes)
     if (mediaType === null) throw fail('IMAGE_TYPE_UNSUPPORTED', `不是 PNG、JPEG、WebP 或 GIF 图片：${path}`)
@@ -118,11 +121,12 @@ export async function readOutboundImage(path) {
 }
 
 /**
- * 读取一个出站文件（present 交付的文件，原样发送）。失败时抛出带 `code` 的错误，调用方据此改发文字。
+ * 读取一个出站文件（present 交付的文件，原样发送）。失败时抛出带 `code` 的错误，调用方据此记为确定没发出。
  * @param {string} path - 本机绝对路径
+ * @param {number} maxBytes - 本次渠道的大小上限，仍受读取上限约束
  * @returns {Promise<{bytes: Buffer, name: string}>}
  */
-export async function readOutboundFile(path) {
+export async function readOutboundFile(path, maxBytes = MAX_OUTBOUND_FILE_BYTES) {
     const fail = (code, message) => Object.assign(new Error(message), { code })
     if (typeof path !== 'string' || !isLocalAbsolutePath(path)) throw fail('FILE_PATH_INVALID', '文件路径必须是本机绝对路径')
     let info
@@ -133,7 +137,8 @@ export async function readOutboundFile(path) {
     }
     if (!info.isFile()) throw fail('FILE_NOT_FOUND', `不是文件：${path}`)
     if (info.size === 0) throw fail('FILE_EMPTY', `文件是空的：${path}`)
-    if (info.size > MAX_OUTBOUND_FILE_BYTES) throw fail('FILE_TOO_LARGE', `文件超过 ${MAX_OUTBOUND_FILE_BYTES} 字节：${path}`)
+    const limit = Math.min(maxBytes, MAX_OUTBOUND_FILE_BYTES)
+    if (info.size > limit) throw fail('FILE_TOO_LARGE', `文件超过 ${limit} 字节：${path}`)
     return { bytes: await readFile(path), name: basename(path) }
 }
 
@@ -141,11 +146,12 @@ export async function readOutboundFile(path) {
 export const MAX_OUTBOUND_VOICE_BYTES = 10 * 1024 * 1024
 
 /**
- * 读取一段出站语音：本机 WAV，16 位单声道 PCM。失败时抛出带 `code` 的错误，调用方据此改发文字。
+ * 读取一段出站语音：本机 WAV，16 位单声道 PCM。失败时抛出带 `code` 的错误，调用方据此记为确定没发出。
  * @param {string} path - 本机绝对路径
+ * @param {number} maxBytes - 本次渠道的大小上限，仍受读取上限约束
  * @returns {Promise<{bytes: Buffer, name: string}>}
  */
-export async function readOutboundVoice(path) {
+export async function readOutboundVoice(path, maxBytes = MAX_OUTBOUND_VOICE_BYTES) {
     const fail = (code, message) => Object.assign(new Error(message), { code })
     if (typeof path !== 'string' || !isLocalAbsolutePath(path)) throw fail('VOICE_PATH_INVALID', '语音路径必须是本机绝对路径')
     let info
@@ -155,12 +161,13 @@ export async function readOutboundVoice(path) {
         throw fail('VOICE_NOT_FOUND', `语音不存在：${path}`)
     }
     if (!info.isFile()) throw fail('VOICE_NOT_FOUND', `不是文件：${path}`)
-    if (info.size > MAX_OUTBOUND_VOICE_BYTES) throw fail('VOICE_TOO_LARGE', `语音超过 ${MAX_OUTBOUND_VOICE_BYTES} 字节：${path}`)
+    const limit = Math.min(maxBytes, MAX_OUTBOUND_VOICE_BYTES)
+    if (info.size > limit) throw fail('VOICE_TOO_LARGE', `语音超过 ${limit} 字节：${path}`)
     const bytes = await readFile(path)
     try {
         pcmOfWav(bytes)
     } catch (error) {
-        throw fail('VOICE_FORMAT_UNSUPPORTED', `${error.message}：${path}`)
+        throw fail('VOICE_FORMAT_UNSUPPORTED', `${describeError(error)}：${path}`)
     }
     return { bytes, name: basename(path) }
 }

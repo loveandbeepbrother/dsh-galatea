@@ -3,6 +3,8 @@
  * 程序只管到时候一定提醒；查什么、查到的用不用，交给模型。
  *
  * 门控（默认值来自我们自己的召回实验，规则在看结果前定死）：
+ * - 只看当提问的输入里，说话人是用户本人或别的会话的：外部调用方、程序（派活完成、
+ *   定时提醒、任务回报等）、群里别人的多半是在回中枢自己派的活，上下文就在手边，不附。按核心解释的出处判；
  * - 输入有问题类型词，并且不少于 `minLength` 字；
  * - 不是用户本人说的（别的会话、外部调用方、群里别人转来的），还要新颖度不低于 `noveltyMin`。新颖度是消息里没在最近
  *   `recentRounds` 轮出现的词，其 IDF 占全部词 IDF 的比例。
@@ -13,12 +15,13 @@
  * 默认词表是中文，来自我们自己的数据；别的语言要自己配。词表放在内容库的一份文件里（`wordsFile`，一行一个，`#` 开头是注释），
  * 模型能直接改，下一轮生效；没有这个文件时用配置里的 `words`。判够 `remindEvery` 轮提醒中枢看一眼词表，改不改由它定。
  *
- * 现在经 Agent SDK 执行方的 `UserPromptSubmit` 钩子附上（`agentSdk.addHooks`），别的执行方还没有这条路。
+ * 登记在框架核心的 `core.hooks`（`turnStart` 时机），哪个执行方调了它就在哪个执行方上生效。
  *
  * @module @loveandbeepbrother/dsh-galatea/search/first
  */
 
 /** 默认的提示：两句是实验里写定的，中间那句是后来加的（要说某件事没有之前，把这句话本身也搜一次）。 */
+import { describeError } from '../executor/errors.js'
 export const DEFAULT_HINT = '（DSH 提示，不是用户发言：回答这条消息之前，先写 1 到 3 个搜索词，用 assistant_search 各查一次，再回答。'
     + '如果要说某件事还没做、没定过、不存在，把这句话本身也搜一次。查到的东西用不用由你判断。\n'
     + '搜到的都是旧记录，每条都带着日期。它们说的状态可能已经变了：写进回复之前，先确认它在当前上下文里仍然成立；'
@@ -75,28 +78,21 @@ export function noveltyOf(terms, recentTerms, { total, counts }) {
 const textOf = blocks => (Array.isArray(blocks) ? blocks : [])
     .filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
 const isInput = event => event?.type === 'user/message' && event.data?.source?.intent === 'prompt'
+/** 哪些说话人来问的才附提示：用户本人、别的会话。 */
+const ASKERS = new Set(['user', 'session'])
 
-/**
- * 从会话事件里取这一轮（最后一个 `turn/start` 之后）当提问的输入，和它之前最近几轮的文字。
- * @param options.original - 消息 → 去掉来源标注的内容块（核心的 `provenance.original`）。
- */
-export function turnInputs(events, { original, rounds = 5 }) {
-    let start = -1
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-        if (events[index]?.type === 'turn/start') {
-            start = index
-            break
-        }
-    }
-    if (start < 0) return { turn: undefined, inputs: [], recent: '' }
-    const inputs = events.slice(start + 1).filter(isInput)
-        .map(event => ({ text: textOf(original(event.data)), fromOwner: event.data.source?.speaker?.kind === 'user' }))
+/** 合格输入只看提问意图和说话人；门控和 Watchdog 共用。 */
+export const isEligibleInput = (message, resolve) => message?.source?.intent === 'prompt' && ASKERS.has(resolve(message).speaker.kind)
+
+/** 从会话事件取当前轮之前最近几轮的文字，供新颖度计算。 */
+export function recentText(events, { original, rounds = 5, turn } = {}) {
+    const start = events.findIndex(event => event?.type === 'turn/start' && event.data?.turn === turn)
     const groups = []
-    for (const event of events.slice(0, start)) {
+    for (const event of events.slice(0, start < 0 ? events.length : start)) {
         if (isInput(event)) groups.push([textOf(original(event.data))])
         else if (event?.type === 'assistant/message' && groups.length > 0) groups.at(-1).push(textOf(event.data?.content))
     }
-    return { turn: events[start].data?.turn, inputs, recent: groups.slice(-rounds).flat().join('\n') }
+    return groups.slice(-rounds).flat().join('\n')
 }
 
 /** 自启动以来判了几次、附了几次（所有会话共用一份；Watchdog 看钩子在不在跑用）。 */
@@ -119,6 +115,7 @@ export function createStats({ enabled = true, now = Date.now } = {}) {
  * 一个会话的判定：每一轮最多判一次（一轮里再交来的提示不重复附），返回要附的提示或 `undefined`。
  * @param deps.isHub - 这个会话现在是不是中枢。
  * @param deps.readEvents - 读会话事件。
+ * @param deps.resolve - 核心的 `provenance.resolve`，解释消息作者。
  * @param deps.original - 消息 → 去掉来源标注的内容块。
  * @param deps.gate - 现在的门控规则（`createGate`；词表改了会换，每次判的时候取）。
  * @param deps.terms - 切词（检索底座的 `terms`）。
@@ -127,28 +124,28 @@ export function createStats({ enabled = true, now = Date.now } = {}) {
  * @param deps.report - 报异常（算不出新颖度时报一次）。
  * @param deps.onJudged - 每判完一轮调一次：`{ triggered }`。
  */
-export function createSearchFirst({ isHub, readEvents, original, gate, terms, frequencies, hint = DEFAULT_HINT, rounds = 5, report = () => {}, onJudged = () => {} }) {
+export function createSearchFirst({ isHub, readEvents, original, resolve, gate, terms, frequencies, hint = DEFAULT_HINT, rounds = 5, report = () => {}, onJudged = () => {} } = {}) {
+    if (typeof resolve !== 'function') throw new TypeError('createSearchFirst 需要 resolve(message) 函数')
     let judged
     let reported = false
-    /** @param prompt - 交给执行方的这次提示；这一轮输入的原文要在里面，对不上（事件还没落）就不判。 */
-    return async function searchFirst(prompt) {
-        if (!isHub()) return undefined
-        const { turn, inputs, recent } = turnInputs(await readEvents(), { original, rounds })
-        if (turn === undefined || turn === judged || inputs.length === 0) return undefined
-        const text = String(prompt ?? '')
-        if (!inputs.some(input => text.includes(input.text.trim().slice(0, 80)))) return undefined
+    /** 执行方在本轮开始或插话时交来的轮号和消息，不从日志回补本轮输入。 */
+    return async function searchFirst({ turn, messages } = {}) {
+        if (!isHub() || turn === undefined || turn === null || turn === judged || !Array.isArray(messages)) return undefined
+        const asked = messages.filter(message => isEligibleInput(message, resolve))
+            .map(message => ({ text: textOf(original(message)), fromOwner: resolve(message).speaker.kind === 'user' }))
+        if (asked.length === 0) return undefined
         judged = turn
         const rules = await gate()
         let recentTerms
-        for (const input of inputs) {
+        for (const input of asked) {
             let novelty
             if (!input.fromOwner && rules.asksAbout(input.text)) {
                 try {
-                    recentTerms ??= new Set(terms(recent, Infinity))
+                    recentTerms ??= new Set(terms(recentText(await readEvents(), { original, rounds, turn }), Infinity))
                     const own = terms(input.text)
                     novelty = noveltyOf(own, recentTerms, await frequencies(own))
                 } catch (error) {
-                    if (!reported) report(`算不出新颖度，转来的消息只按问题类型词和字数判（${error?.message ?? error}）`)
+                    if (!reported) report(`算不出新颖度，转来的消息只按问题类型词和字数判（${describeError(error)}）`)
                     reported = true
                 }
             }

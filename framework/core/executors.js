@@ -11,7 +11,8 @@
  *   - 必备：`newConversation(sessionId, document)` 换新对话、`usage(sessionId)` 交回 `{ tokens, window, epoch }`
  *     （换新对话或压缩一次 `epoch` 就变一次）是函数；其余几项写 `true`；
  *   - 可选：`compact(sessionId, {instructions})` 是函数，兜底压缩线是 `fallbackThreshold: { set(tokens) }`，
- *     额度闸门是 `quotaGate: { state(sessionId), codes, detail? }`，其余写 `true`；没有的能力就不写。
+ *     额度闸门是 `quotaGate: { state(sessionId), codes, detail?, handedOver? }`，钩子是 `hooks: ['turnStart', …]`（`HOOK_EVENTS` 里它会调的时机），
+ *     后台轮来源是 `surface: { source }`，其余写 `true`；没有的能力就不写。钩子缺哪个时机按 `hooks.<时机>` 报。
  *     `detail(sessionId)` 只交补充的字段 `{ since, resetsAt, window, outageId, windows }`（`windows`：`{ <窗口>: { utilization, resetsAt } }`，
  *     `utilization` 是 0–1 的占比）；状态只从 `state` 一处来，两边不会说法不一致。
  *     会话的活动是 `activity(sessionId)` → `{ background, lastOutputAt, busy? }`（`busy`：进程正在跑一轮，包括执行方自己开的）（会话里还在跑的后台任务数、进程最后一次输出的时间），
@@ -25,8 +26,10 @@
  * @module @loveandbeepbrother/dsh-galatea/core/executors
  */
 
+import { describeError } from '../executor/errors.js'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
+import { HOOK_EVENTS } from './hooks.js'
 
 /** 各执行方上次报过缺哪些可选能力（按执行方编号）。 */
 export const executorsDomainSpec = defineDomain({
@@ -52,16 +55,32 @@ export const REQUIRED = Object.freeze({
 
 /** 必备能力里值必须是函数的（其余写 `true`）。 */
 export const REQUIRED_FUNCTIONS = Object.freeze(['newConversation', 'usage'])
+
+/**
+ * `surface` 的形状：`{ source }`，`source` 去掉首尾空白后非空，对象只有这一个字段。
+ * 交回去掉首尾空白后的来源；不是这个形状时交回 `null`（登记时据此抛错，不当成没声明）。
+ */
+function surfaceSource(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+    if (Object.keys(value).length !== 1 || typeof value.source !== 'string') return null
+    const source = value.source.trim()
+    return source === '' ? null : source
+}
+
 /** 可选能力里值的样子：函数，或带某些方法的对象；其余写 `true`。 */
 const OPTIONAL_SHAPES = Object.freeze({
     compact: value => typeof value === 'function',
     fallbackThreshold: value => typeof value?.set === 'function',
     quotaGate: value => typeof value?.state === 'function'
         && (value.codes === undefined || (Array.isArray(value.codes) && value.codes.every(code => typeof code === 'string')))
-        && (value.detail === undefined || typeof value.detail === 'function'),
+        && (value.detail === undefined || typeof value.detail === 'function')
+        && (value.handedOver === undefined || typeof value.handedOver === 'function'),
+    surface: value => surfaceSource(value) !== null,
     activity: value => typeof value === 'function',
+    steerSeen: value => typeof value === 'function',
     boundary: value => typeof value?.landed === 'function',
     handoffTurn: value => typeof value === 'function',
+    resourceGuard: value => typeof value === 'function',
 })
 
 /** 可选能力，以及没有时框架怎么办。 */
@@ -72,14 +91,22 @@ export const OPTIONAL = Object.freeze({
     resendAfterCompaction: '下一轮把改过的段整段附上',
     fallbackThreshold: '兜底压缩不可控',
     steer: '附提醒等下一轮',
+    steerSeen: '回答边界时把待领的插话按模型还没看过处理',
     quotaGate: '额度用完按普通失败一轮处理，额度状态答 unknown',
-    endCheck: '没有轮末检查',
+    'hooks.turnStart': '先搜再答、验收点提示不生效',
+    'hooks.toolBefore': 'guards 不生效，违反固定规矩的工具调用挡不住',
+    'hooks.toolAfter': '交回结果后的复核提示、Codex 任务登记不生效',
+    'hooks.turnEnd': '回复前核对、说了没做不生效',
+    'hooks.turnSettled': '回复前核对、说了没做的记录记不下',
     surface: '不支持后台自己开的一轮',
     skillFilter: '交全部 skill',
     imageAccounting: '不做图片累计提醒',
     activity: '看不出会话里有没有后台任务在跑、进程最后一次输出在什么时候，只能看日志的时间',
     boundary: 'DSH 记录里落下边界以后执行方不知道，下一轮按从头交接处理',
     handoffTurn: '切到别的执行方、历史放不下时不能先写交接，只能用最近的记录裁剪着交过去',
+    finalDisplay: '桌面上的最终答案显示模型的原文（比如 [照发]），不按定稿另显示一段；手机、经历库、交接照定稿',
+    resourceGuard: '按会话查询资源保险时无法确认满足哪些需求，由需求方逐项报告降级',
+    processDeny: '路径禁止规则继续由核心检查工具目标路径',
 })
 
 /**
@@ -90,10 +117,17 @@ export const OPTIONAL = Object.freeze({
  */
 export function createExecutors({ selectionOf, report, domain, now = Date.now }) {
     const registered = []
+    const resourceFaults = new Map()
+    // handles 是登记实例自身的故障，不随会话或查询入口重复发布。
+    const handlesFaults = new WeakMap()
+    const withdrawn = new WeakSet()
+    let disposed = false
     let native
     /** 原生的换新对话等是不是已经由压缩引擎补上了（`provideNative` 的撤销没调过）。 */
     let nativeProvided = false
     const NATIVE_MISSING = '原生没装压缩引擎，换新对话、主动压缩都做不了'
+    // 原生的其它可选能力由上下文模块补上，这里只核原生自身明确无法补齐的能力。
+    const NATIVE_CHECKED = Object.freeze(['finalDisplay'])
 
     /** 同一执行方的核对排队依次做：上一次还没存下集合，下一次就去读，会把同样几条重报一遍（快速重复登记时）。 */
     const capabilityChecks = new Map()
@@ -114,7 +148,7 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         // 先存后报：存不下就都不报（出错由调用方报 core/internal），下次登记照旧和存着的比，变化不会被吞掉。
         if (table !== undefined) await table.put(id, { missing: [...missingNow].sort(), at: now() })
         for (const name of added) {
-            report('core/executor-capability-missing', { text: `执行方 ${id} 没有"${name}"，所以${OPTIONAL[name]}`, data: { subject: `${id}/${name}`, executor: id, capability: name } })
+            report('core/executor-capability-missing', { text: `执行方 ${id} 没有"${name}"，所以${OPTIONAL[name]}`, data: { subject: `${id}/${name}`, executor: id, capability: name, persistent: true } })
         }
         for (const name of back) {
             report('core/executor-capability-missing', { text: `执行方 ${id} 有了"${name}"`, data: { subject: `${id}/${name}`, executor: id, capability: name, resolved: true } })
@@ -134,16 +168,36 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         if (typeof handles !== 'function') throw new TypeError(`执行方 ${id} 要有 handles`)
         const missing = Object.keys(REQUIRED).filter(name => (REQUIRED_FUNCTIONS.includes(name) ? typeof required[name] !== 'function' : required[name] !== true))
         if (missing.length > 0) throw new Error(`执行方 ${id} 缺必备能力：${missing.map(name => `${name}（${REQUIRED[name]}）`).join('；')}`)
-        const unknown = Object.keys(optional).filter(name => !(name in OPTIONAL))
+        // `hooks.<时机>` 只是报缺失用的名字，声明时要写在 `hooks` 数组里：直接写这种键会被当成全缺、悄悄失效，所以拒掉。
+        const unknown = Object.keys(optional).filter(name => name !== 'hooks' && (name.startsWith('hooks.') || !(name in OPTIONAL)))
         if (unknown.length > 0) throw new TypeError(`执行方 ${id} 声明了没有的可选能力：${unknown.join('、')}`)
+        // 免判来源只认登记时的声明，所以形状不对要当场拒掉：悄悄当成没声明，判免判时就换了一套规矩；放行太宽又会让谁都能借它绕过上限。
+        const surface = optional.surface === undefined ? undefined : surfaceSource(optional.surface)
+        if (optional.surface !== undefined && surface === null) {
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：surface 要写成 { source }（source 去掉首尾空白后非空，只写这一个字段；不用这项能力就不写）`)
+        }
         const malformed = Object.entries(optional)
-            .filter(([name, value]) => value !== false && value !== undefined && (OPTIONAL_SHAPES[name] ?? (v => v === true))(value) !== true)
+            .filter(([name, value]) => name !== 'hooks' && value !== false && value !== undefined && (OPTIONAL_SHAPES[name] ?? (v => v === true))(value) !== true)
             .map(([name]) => name)
         if (malformed.length > 0) {
-            throw new TypeError(`执行方 ${id} 的可选能力写得不对：${malformed.join('、')}（compact、activity、handoffTurn 是函数，fallbackThreshold 要有 set，quotaGate 要有 state，boundary 要有 landed，其余写 true）`)
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：${malformed.join('、')}（compact、activity、handoffTurn、resourceGuard、steerSeen 是函数，fallbackThreshold 要有 set，quotaGate 要有 state、handedOver 要么没有要么是函数，boundary 要有 landed，surface 要 { source }，其余写 true）`)
+        }
+        // 钩子声明的是它会调的时机：`HOOK_EVENTS` 的子集，每一项写一次。
+        const hookEvents = optional.hooks === undefined || optional.hooks === false ? [] : optional.hooks
+        if (!Array.isArray(hookEvents)) {
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：hooks 是时机的数组（${HOOK_EVENTS.join('、')}）`)
+        }
+        const unknownEvents = hookEvents.filter(event => !HOOK_EVENTS.includes(event))
+        if (unknownEvents.length > 0) {
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：hooks 里有不认识的时机 ${unknownEvents.join('、')}（hooks 是时机的数组，时机是 ${HOOK_EVENTS.join('、')}）`)
+        }
+        if (new Set(hookEvents).size !== hookEvents.length) {
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：hooks 里有时机重复（hooks 是时机的数组，每个时机写一次）`)
         }
         if (registered.some(item => item.id === id) || native?.id === id) throw new Error(`执行方 ${id} 已经登记过`)
         const value = { id, handles, required: { ...required }, optional: { ...optional } }
+        // 免判来源复制一份、冻起来：登记以后插件再改自己那个对象，判免判时读到的还是登记时声明的那一个。
+        if (surface !== undefined) value.optional.surface = Object.freeze({ source: surface })
         if (isNative) native = value
         else registered.push(value)
         // 原生的能力会由上下文模块补上（provideNative），别的执行方登记了就不变。
@@ -153,32 +207,62 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         }
         // 原生的可选能力由上下文模块随后补上，登记这一刻缺的不算数。
         if (!isNative) {
-            const missingNow = Object.keys(OPTIONAL).filter(name => optional[name] === undefined || optional[name] === false)
-            reportCapabilities(id, missingNow).catch(error => report('core/internal', { text: `核对执行方 ${id} 的缺失能力出错（${error?.message ?? error}）` }))
+            const missingNow = Object.keys(OPTIONAL).filter((name) => {
+                if (!name.startsWith('hooks.')) return optional[name] === undefined || optional[name] === false
+                return !hookEvents.includes(name.slice('hooks.'.length))
+            })
+            reportCapabilities(id, missingNow).catch(error => report('core/internal', { text: `核对执行方 ${id} 的缺失能力出错（${describeError(error)}）` }))
         }
         return () => {
+            withdrawn.add(value)
             if (isNative && native === value) native = undefined
             const index = registered.indexOf(value)
             if (index >= 0) registered.splice(index, 1)
+            closeHandlesFault(value)
+            for (const [sessionId, fault] of resourceFaults) {
+                if (fault.executor === value) closeResourceFault(sessionId)
+            }
         }
     }
 
     /** 这个会话归哪个执行方；模型选择读不出来时为 `undefined`，并报一条。 */
     async function executorOf(sessionId) {
-        const id = String(sessionId)
+        return readExecutor(String(sessionId), report)
+    }
+
+    /** 归属只读一次，资源查询可接管诊断提交；归属算法与普通查询相同。 */
+    async function readExecutor(id, diagnose) {
         let selection
         try {
             selection = await selectionOf(id)
         } catch (error) {
-            selection = undefined
-            report('core/executor-unknown', { sessionId: id, text: `会话 ${id} 的模型选择读不出（${error?.message ?? error}），认不出归哪个执行方` })
+            diagnose('core/executor-unknown', { sessionId: id, text: `会话 ${id} 的模型选择读不出（${describeError(error)}），认不出归哪个执行方` })
             return undefined
         }
         if (selection === undefined) {
-            report('core/executor-unknown', { sessionId: id, text: `会话 ${id} 的模型选择读不出，认不出归哪个执行方` })
+            diagnose('core/executor-unknown', { sessionId: id, text: `会话 ${id} 的模型选择读不出，认不出归哪个执行方` })
             return undefined
         }
         return executorFor(selection, id)
+    }
+
+    /** 连续故障先认领再报告；撤销或关闭后不接受迟到观察。 */
+    function openHandlesFault(executor, sessionId, error) {
+        if (disposed || withdrawn.has(executor) || handlesFaults.has(executor)) return
+        const detail = { ...sessionId === undefined ? {} : { sessionId },
+            text: `执行方 ${executor.id} 的 handles 抛错（${describeError(error)}），跳过它`,
+            data: { subject: `${executor.id}/handles`, executorId: executor.id, persistent: true } }
+        handlesFaults.set(executor, detail)
+        report('core/executor-handles-threw', detail)
+    }
+
+    /** 实际成功、撤销和核心关闭共用原报告的 subject 及会话上下文。 */
+    function closeHandlesFault(executor) {
+        const detail = handlesFaults.get(executor)
+        if (detail === undefined) return
+        handlesFaults.delete(executor)
+        report('core/executor-handles-threw', { ...detail, text: `执行方 ${executor.id} 的 handles 故障已关闭`,
+            data: { ...detail.data, resolved: true } })
     }
 
     /**
@@ -188,19 +272,125 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
      */
     function executorFor(selection, sessionId) {
         for (const executor of registered) {
+            let handles
             try {
-                if (executor.handles(selection) === true) return executor
+                handles = executor.handles(selection)
             } catch (error) {
-                report('core/executor-handles-threw', { ...sessionId === undefined ? {} : { sessionId }, text: `执行方 ${executor.id} 的 handles 抛错（${error?.message ?? error}），跳过它` })
+                openHandlesFault(executor, sessionId, error)
+                continue
             }
+            // true/false 都是实际调用成功；被前面候选接住而没检查的不算恢复。
+            closeHandlesFault(executor)
+            if (handles === true) return executor
         }
         return native
     }
 
-    /** 这个会话的执行方有没有某项可选能力（认不出执行方的算没有）。 */
+    /** 这个会话的执行方有没有某项可选能力（认不出执行方的算没有）；钩子按 `hooks.<时机>` 问 `optional.hooks` 里有没有。 */
     async function has(sessionId, capability) {
-        const value = (await executorOf(sessionId))?.optional[capability]
+        return hasCapability(await executorOf(sessionId), capability)
+    }
+
+    function hasCapability(executor, capability) {
+        const optional = executor?.optional
+        if (optional === undefined) return false
+        if (capability.startsWith('hooks.')) {
+            return Array.isArray(optional.hooks) && optional.hooks.includes(capability.slice('hooks.'.length))
+        }
+        const value = optional[capability]
         return value !== undefined && value !== false
+    }
+
+    /** 按本轮确切执行身份读当前登记；不调用能力回调，也不重读会话模型。 */
+    function hasFor(executorId, capability) {
+        return hasCapability(registeredOf(executorId), capability)
+    }
+
+    function registeredOf(executorId) {
+        return registered.find(item => item.id === executorId) ?? (native?.id === executorId ? native : undefined)
+    }
+
+    const RESOURCE_FIELDS = Object.freeze(['processTreeMemoryLimit', 'sessionMemoryLimit', 'sessionEnv'])
+    const resourceSnapshot = (executorId, value = {}) => Object.freeze({
+        executorId,
+        processTreeMemoryLimit: value.processTreeMemoryLimit === true,
+        sessionMemoryLimit: value.sessionMemoryLimit === true,
+        sessionEnv: value.sessionEnv === true,
+    })
+
+    function checkedResources(value) {
+        if (value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function') {
+            Promise.resolve(value).catch(() => {})
+            throw new TypeError('resourceGuard 要同步返回三项 boolean 的对象')
+        }
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+            throw new TypeError('resourceGuard 要同步返回三项 boolean 的对象')
+        }
+        if (RESOURCE_FIELDS.some(key => typeof value[key] !== 'boolean')) throw new TypeError('resourceGuard 的三项值必须都是 boolean')
+        if (value.sessionMemoryLimit && !value.processTreeMemoryLimit) throw new TypeError('resourceGuard 的 sessionMemoryLimit 为 true 时 processTreeMemoryLimit 必须为 true')
+        return { processTreeMemoryLimit: value.processTreeMemoryLimit, sessionMemoryLimit: value.sessionMemoryLimit, sessionEnv: value.sessionEnv }
+    }
+
+    function closeResourceFault(sessionId) {
+        const fault = resourceFaults.get(sessionId)
+        if (fault === undefined) return
+        resourceFaults.delete(sessionId)
+        report(fault.kind, { sessionId, text: `会话 ${sessionId} 的资源声明查询故障已关闭`, data: { ...fault.data, resolved: true } })
+    }
+
+    function openResourceFault(sessionId, executor, reason) {
+        if (resourceFaults.has(sessionId)) return
+        const executorId = executor?.id ?? null
+        const kind = executor === undefined ? 'core/executor-unknown' : 'core/executor-resource-guard-failed'
+        const data = executor === undefined
+            ? { subject: `${sessionId}/resourceGuard-owner`, executorId, reason }
+            : { subject: `${sessionId}/${executorId}/resourceGuard`, executorId, reason, persistent: true }
+        resourceFaults.set(sessionId, { executor, kind, data })
+        report(kind, { sessionId, text: `会话 ${sessionId} 的 resourceGuard 无法确认（${reason}）`, data })
+    }
+
+    /** 每次读取实际归属，连续故障按会话和登记实例去重。 */
+    async function resourceGuardOf(sessionId) {
+        const id = String(sessionId)
+        if (disposed) return resourceSnapshot(null)
+        let diagnosis
+        const executor = await readExecutor(id, (_kind, detail) => { diagnosis = detail.text })
+        if (disposed) return resourceSnapshot(null)
+        if (executor !== undefined && withdrawn.has(executor)) return resourceSnapshot(executor.id)
+        if (resourceFaults.get(id)?.executor !== executor) closeResourceFault(id)
+        if (executor === undefined) {
+            openResourceFault(id, undefined, diagnosis ?? '没有已登记的执行方可接此会话')
+            return resourceSnapshot(null)
+        }
+        let value
+        try {
+            const callback = executor.optional.resourceGuard
+            value = typeof callback === 'function' ? checkedResources(callback(id)) : undefined
+        } catch (error) {
+            if (!disposed && !withdrawn.has(executor)) openResourceFault(id, executor, describeError(error))
+            return resourceSnapshot(executor.id)
+        }
+        if (disposed || withdrawn.has(executor)) return resourceSnapshot(executor.id)
+        closeResourceFault(id)
+        return resourceSnapshot(executor.id, value)
+    }
+
+    /** 核心关闭时不等待挂起的归属读取；清理状态并使其迟到结果失效。 */
+    function dispose() {
+        if (disposed) return
+        disposed = true
+        for (const executor of registered) closeHandlesFault(executor)
+        for (const sessionId of resourceFaults.keys()) closeResourceFault(sessionId)
+    }
+
+    /**
+     * 这个执行方登记的后台轮来源（可选能力 `surface` 的 `{ source }`）：判免判时只认它，别的插件的声明和消息上的标记都不认。
+     * 没登记这项能力、或没有这个执行方时为 `null`。
+     * @param executorId - 执行方编号（`executorOf` 交回的那个对象的 `id`）。
+     */
+    function surfaceSourceOf(executorId) {
+        const executor = registeredOf(executorId)
+        return executor?.optional?.surface?.source ?? null
     }
 
     /** 额度状态：按这个会话的执行方作答，没有闸门、认不出执行方的答 `unknown`。 */
@@ -211,34 +401,39 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
             const state = await gate.state(String(sessionId))
             return ['ok', 'limited', 'unknown'].includes(state) ? state : 'unknown'
         } catch (error) {
-            report('core/quota-state-failed', { sessionId: String(sessionId), text: `额度状态读不出（${error?.message ?? error}），按 unknown` })
+            report('core/quota-state-failed', { sessionId: String(sessionId), text: `额度状态读不出（${describeError(error)}），按 unknown` })
             return 'unknown'
         }
     }
 
     /**
      * 额度现状加上补充的字段（出口说额度用完、用量提醒时用）：`state` 取 `quotaState`，其余取闸门的 `detail`；
-     * 没有 `detail`、或读不出时，补充的字段都是 null。只交这几个字段，执行方多给的不往外传。
+     * `cause`、`reason` 说明这次停用是额度用完（`'usage'`）还是账号用不了（`'account'`，`reason` 是执行方认的错误码），
+     * 没停用时都是 null。没有 `detail`、或读不出时，补充的字段都是 null。只交这几个字段，执行方多给的不往外传。
      */
     async function quotaDetail(sessionId) {
         const state = await quotaState(sessionId)
-        const empty = { since: null, resetsAt: null, window: null, outageId: null, windows: null }
+        const empty = { since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null }
         const gate = (await executorOf(sessionId))?.optional.quotaGate
         if (typeof gate?.detail !== 'function') return { state, ...empty }
         let detail
         try {
             detail = await gate.detail(String(sessionId))
         } catch (error) {
-            report('core/quota-detail-failed', { sessionId: String(sessionId), text: `额度详情读不出（${error?.message ?? error}），只给状态` })
+            report('core/quota-detail-failed', { sessionId: String(sessionId), text: `额度详情读不出（${describeError(error)}），只给状态` })
             return { state, ...empty }
         }
         const pick = key => (detail?.[key] === undefined ? null : detail[key])
-        return { state, since: pick('since'), resetsAt: pick('resetsAt'), window: pick('window'), outageId: pick('outageId'), windows: pick('windows') }
+        return {
+            state, since: pick('since'), resetsAt: pick('resetsAt'), window: pick('window'), outageId: pick('outageId'),
+            windows: pick('windows'), cause: pick('cause'), reason: pick('reason'),
+        }
     }
 
     /**
-     * 会话的活动（执行方的可选能力 `activity`）：`{ background, lastOutputAt }`，`background` 是还在跑的后台任务数，
-     * `lastOutputAt` 是进程最后一次输出的时间（没有为 null）。执行方没有这项能力、认不出执行方、或读不出时为 null。
+     * 会话的活动（执行方的可选能力 `activity`）：`{ background, lastOutputAt, busy? }`，`background` 是还在跑的后台任务数，
+     * `lastOutputAt` 是进程最后一次输出的时间（没有为 null）。`busy` 是进程是否正在跑一轮，由执行方提供布尔值时返回。
+     * 执行方没有这项能力、认不出执行方、或读不出时为 null。
      */
     async function activity(sessionId) {
         const read = (await executorOf(sessionId))?.optional.activity
@@ -247,13 +442,14 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         try {
             value = await read(String(sessionId))
         } catch (error) {
-            report('core/activity-failed', { sessionId: String(sessionId), text: `会话的活动读不出（${error?.message ?? error}），只能看日志的时间` })
+            report('core/activity-failed', { sessionId: String(sessionId), text: `会话的活动读不出（${describeError(error)}），只能看日志的时间` })
             return null
         }
         if (value === null || value === undefined) return null
         const background = Number.isInteger(value.background) && value.background > 0 ? value.background : 0
         const lastOutputAt = Number.isFinite(value.lastOutputAt) ? value.lastOutputAt : null
-        return { background, lastOutputAt, ...value.busy === true ? { busy: true } : {} }
+        const busy = value.busy
+        return { background, lastOutputAt, ...(typeof busy === 'boolean' ? { busy } : {}) }
     }
 
     /**
@@ -289,14 +485,17 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         }
     }
 
-    /** 启动完成时调：原生用的还是做不了的那一份，就报一次。 */
+    /** 启动完成时调：核原生压缩引擎和不能由上下文模块补齐的可选能力。 */
     function checkNative() {
-        if (native !== undefined && !nativeProvided) report('core/native-engine-missing', { text: NATIVE_MISSING })
+        if (native === undefined) return
+        if (!nativeProvided) report('core/native-engine-missing', { text: NATIVE_MISSING })
+        const missingNow = NATIVE_CHECKED.filter(name => native.optional[name] === undefined || native.optional[name] === false)
+        reportCapabilities(native.id, missingNow).catch(error => report('core/internal', { text: `核对执行方 ${native.id} 的缺失能力出错（${describeError(error)}）` }))
     }
 
     function list() {
         return [...registered, ...native === undefined ? [] : [native]].map(({ id, optional }) => ({ id, optional: Object.keys(optional).filter(name => optional[name] !== false) }))
     }
 
-    return Object.freeze({ register, executorOf, executorFor, has, quotaState, quotaDetail, activity, gatedFailure, provideNative, checkNative, list })
+    return Object.freeze({ register, executorOf, executorFor, has, hasFor, resourceGuardOf, surfaceSourceOf, quotaState, quotaDetail, activity, gatedFailure, provideNative, checkNative, list, dispose })
 }

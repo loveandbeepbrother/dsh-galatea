@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { linkOf, runSessionSend } from '../index.js'
+import { createTools } from '../../framework/core/tools.js'
 
 const MAIN = 'session-main'
 const PROJECT = 'session-yuanhang'
@@ -89,8 +90,15 @@ test('中枢按项目名、会话标题、会话 id 或群找目标；不填、�
 })
 
 test('子代理不能发；同一次工具调用重试不重复', async () => {
-    const { core, send, ctx, runtime } = setup()
-    assert.match(await send(PROJECT, { text: 'x' }, { parentAgent: {} }), /子代理不能/)
+    const { core, ctx, runtime } = setup()
+    const tools = createTools({ roleOf: id => id === MAIN ? 'hub' : 'worker', headerOf: () => ({}), externalOf: () => undefined })
+    let registered
+    tools.register({ register(definition) { registered = definition; return () => {} } }, {
+        name: 'assistant_session_send',
+        execute: (args, exec) => runSessionSend(ctx, runtime, core, args, exec),
+    }, { effect: 'write' })
+    await assert.rejects(registered.execute({ text: 'x' }, { agent: { session: { id: 'sample-sub', header: { origin: 'subagent', parentSession: PROJECT } } } }), { message: '子代理不能调这个写工具（assistant_session_send），请让主会话自己做。' })
+    assert.equal(core.inboxOf(MAIN).length, 0, '核心拒绝，没有投递副作用')
     const exec = { agent: { session: { id: PROJECT, header: {} } }, callId: 'call-same' }
     await runSessionSend(ctx, runtime, core, { text: '一次' }, exec)
     assert.match(await runSessionSend(ctx, runtime, core, { text: '一次' }, exec), /之前已经交给中枢了/)

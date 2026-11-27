@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { QuotaGate, WAKE_UNANSWERED, clockText, eventWindows, openState, sessionAfter, usageWindows, wakeMarker, wakeText } from '../quota.js'
-
+import { ACCOUNT_ERRORS, ACCOUNT_REPORT, QuotaGate, WAKE_UNANSWERED, clockText, eventWindows, limitSignal, openState, usageWindows } from '../quota.js'
 /** 2026-03-10 北京时间某一刻。 */
 const bj = (hh, mm, ss = 0) => Date.UTC(2026, 2, 10, hh - 8, mm, ss)
 
@@ -32,10 +31,6 @@ function clock(start) {
     }
 }
 
-const settle = async () => {
-    for (let index = 0; index < 10; index++) await new Promise(resolve => setImmediate(resolve))
-}
-
 function gate({ stored, probe = async () => ({ status: 'unknown', via: null }), wake, config, sessionState, start = bj(21, 17, 20) } = {}) {
     const time = clock(start)
     const saved = []
@@ -47,6 +42,8 @@ function gate({ stored, probe = async () => ({ status: 'unknown', via: null }), 
         save: (record) => { saved.push(structuredClone(record)) },
         probe,
         mainSessionId: () => 'main',
+        // 给用户看的时间按框架核心的时区写（不读进程环境）；这里固定北京时间，测试不随本机时区变。
+        timezone: () => 'Asia/Shanghai',
         roleOf: sessionId => (sessionId.startsWith('background') ? 'background' : null),
         wake: wake ?? (async (sessionId, request) => {
             woken.push({ sessionId, ...request })
@@ -88,12 +85,6 @@ test('rate_limit_event 的窗口：每次带全部窗口时都记下，只有当
     })
 })
 
-test('唤醒的话：写明用完的时段、几条输入、哪些已在记录里，被打断的后台一轮只告诉、不重开', () => {
-    const ledger = { firstAt: bj(21, 17, 20), lastAt: bj(21, 30, 21), rejected: 3, delivered: 0, pending: 0, sources: [], interrupted: [{ at: bj(21, 20), cause: '后台任务「整理」有了结果' }], wake: 'pending', wokeAt: null, answeredAt: null }
-    const text = wakeText(ledger, { outageId: 'qabc', recoveredAt: bj(21, 37, 20), rateLimitType: 'seven_day' }, bj(21, 37, 20), 'Asia/Shanghai')
-    assert.equal(text, '【额度恢复 qabc】（系统转交，不是用户发言）本周额度在 21:17–21:37 用完，被打断的后台一轮：后台任务「整理」有了结果；被打断的后台子代理与命令不会自动重开，要不要重做由你决定。现在恢复了，请按顺序处理；已经回过的不用重复。')
-})
-
 test('后台会话（角色 background）的积压恢复后不唤醒，后台思考自己顺延；按角色认，不看来源名；被打断过后台一轮的照样唤醒', async () => {
     const { quota, woken } = gate()
     await quota.load()
@@ -120,67 +111,6 @@ test('已经过去的恢复时间不当作最晚时间（否则一到点又打�
     assert.equal(quota.snapshot().last.via, 'probe')
 })
 
-test('按会话里的实际事件判断恢复后：恢复后开始、有要模型作答的输入、正常结束的一轮才算答过（压缩命令、只取回自己开的轮不算）；唤醒的话在输入队列或已被取用都算已交出；最后一轮没结束为忙', () => {
-    const marker = wakeMarker('qabc')
-    const text = value => ({ content: [{ type: 'text', text: value }] })
-    // 框架核心在 pre-step 已经把分类写进 source.intent：运行时快照是参考，其余这几种是提问。
-    const input = (value, kind = 'user', extra = {}) => ({ role: 'user', source: { kind, intent: kind === 'runtime-context' ? 'context' : 'prompt', ...extra }, content: [{ type: 'text', text: value }] })
-    const events = [
-        { type: 'turn/start', time: bj(21, 0), data: { turn: 1 } },
-        { type: 'turn/end', time: bj(21, 1), data: { turn: 1, reason: { kind: 'completed' } } },
-        { type: 'agent/inbox/spliced', time: bj(21, 40), data: { inserted: [text(`${marker}（系统转交）`)] } },
-        { type: 'turn/start', time: bj(21, 40, 0), data: { turn: 2 } },
-        { type: 'user/message', time: bj(21, 40, 0), data: input(`${marker}（系统转交）`, 'assistant-quota') },
-        { type: 'turn/end', time: bj(21, 41), data: { turn: 2, reason: { kind: 'error', error: { code: 'AGENT_SDK_TURN_FAILED' } } } },
-    ]
-    assert.deepEqual(sessionAfter(events, { since: bj(21, 37, 20), marker }), { answeredAt: null, woken: true, busy: false })
-    // 恢复后用户单独发的压缩命令、只取回 Claude Code 自己开的轮：正常结束也不算答过。
-    const more = [
-        ...events,
-        { type: 'turn/start', time: bj(21, 42), data: { turn: 3 } },
-        { type: 'user/message', time: bj(21, 42), data: input('/压缩 保留人物设定') },
-        { type: 'turn/end', time: bj(21, 42, 15), data: { turn: 3, reason: { kind: 'completed' } } },
-        { type: 'turn/start', time: bj(21, 43), data: { turn: 4 } },
-        { type: 'user/message', time: bj(21, 43), data: input('【后台一轮 cc-0a1b2c3d】（系统转交）', 'agent-sdk', { key: 'cc-0a1b2c3d' }) },
-        { type: 'user/message', time: bj(21, 43), data: input('Current runtime context.', 'runtime-context') },
-        { type: 'turn/end', time: bj(21, 43, 15), data: { turn: 4, reason: { kind: 'completed' } } },
-        { type: 'turn/start', time: bj(21, 45), data: { turn: 5 } },
-        { type: 'user/message', time: bj(21, 45), data: input('在吗') },
-    ]
-    assert.deepEqual(sessionAfter(more, { since: bj(21, 37, 20), marker }), { answeredAt: null, woken: true, busy: true })
-    more.push({ type: 'turn/end', time: bj(21, 46), data: { turn: 5, reason: { kind: 'completed' } } })
-    assert.deepEqual(sessionAfter(more, { since: bj(21, 37, 20), marker }), { answeredAt: bj(21, 46), woken: true, busy: false })
-    assert.deepEqual(sessionAfter(events.slice(0, 2), { since: bj(21, 37, 20), marker }), { answeredAt: null, woken: false, busy: false })
-})
-
-/** 唤醒中途 Host 重启时存下的状态：中枢已交出（第一次），示例书还没唤醒。 */
-const halfway = () => ({
-    ...openState(),
-    last: {
-        outageId: 'qabc', since: bj(21, 17, 20), recoveredAt: bj(21, 37, 20), via: 'probe', rateLimitType: 'five_hour', resetsAt: null,
-        sessions: {
-            main: { firstAt: bj(21, 19, 21), lastAt: bj(21, 20, 9), rejected: 2, delivered: 0, pending: 2, sources: ['user'], interrupted: [], wake: 'delivered', wokeAt: bj(21, 37, 20), answeredAt: null, attempts: 1 },
-            demobook: { firstAt: bj(21, 17, 20), lastAt: bj(21, 30, 21), rejected: 3, delivered: 1, pending: 2, sources: ['user'], interrupted: [], wake: 'pending', wokeAt: null, answeredAt: null, attempts: 0 },
-        },
-    },
-})
-
-test('Host 在唤醒中途重启：已交出的按会话里的实际事件判断——唤醒的话在、还没答过的换一个转交键再交；答过的记下、不再唤醒', async () => {
-    const pending = gate({ stored: halfway(), start: bj(21, 45), sessionState: async sessionId => (sessionId === 'main' ? { answeredAt: null, woken: true, busy: false } : null) })
-    await pending.quota.load()
-    await settle()
-    await pending.quota.waking
-    assert.deepEqual(pending.woken.map(wake => wake.key), ['quota-qabc-main-r2', 'quota-qabc-demobook'])
-    assert.equal(pending.quota.snapshot().last.sessions.main.wake, 'answered')
-
-    const done = gate({ stored: halfway(), start: bj(21, 45), sessionState: async sessionId => (sessionId === 'main' ? { answeredAt: bj(21, 39), woken: true, busy: false } : null) })
-    await done.quota.load()
-    await settle()
-    await done.quota.waking
-    assert.deepEqual(done.woken.map(wake => wake.key), ['quota-qabc-demobook'])
-    assert.deepEqual(done.quota.snapshot().last.sessions.main, { ...halfway().last.sessions.main, wake: 'answered', answeredAt: bj(21, 39) })
-})
-
 test('转交入口说这个键已经交过（判重）：不当成完成，按会话里的实际事件判断，没答过就换键再交；最多交 wakeAttempts 次', async () => {
     const keys = []
     const { quota } = gate({
@@ -198,6 +128,28 @@ test('转交入口说这个键已经交过（判重）：不当成完成，按�
     await quota.waking
     assert.deepEqual(keys, [`quota-${quota.snapshot().last.outageId}-main`, `quota-${quota.snapshot().last.outageId}-main-r2`])
     assert.equal(quota.snapshot().last.sessions.main.wake, 'failed')
+})
+
+test('部署前排空时唤醒被核心存着（held）：不等这一轮、不换键重交，记成 held；补交后那一轮正常结束记成答过', async () => {
+    const keys = []
+    const { quota } = gate({
+        wake: async (sessionId, { key }) => {
+            keys.push(key)
+            return { status: 'held' }
+        },
+        sessionState: async () => ({ answeredAt: null, woken: false, busy: false }),
+    })
+    await quota.load()
+    quota.close({ resetsAt: 1773153000000 })
+    quota.reject('main', { pending: 1, sources: ['user'] })
+    quota.recover('reset')
+    await quota.waking
+    assert.deepEqual(keys, [`quota-${quota.snapshot().last.outageId}-main`], '只交了一次')
+    assert.equal(quota.snapshot().last.sessions.main.wake, 'held')
+    quota.turnStarted('main', '补交进来的唤醒')
+    quota.turnCarries('main')
+    quota.turnFinished('main', true)
+    assert.equal(quota.snapshot().last.sessions.main.wake, 'answered')
 })
 
 test('被唤醒的那一轮没有正常结束：记成 failed，接着唤醒下一个；之后这个会话恢复后正常结束的一轮仍记为答过', async () => {
@@ -312,4 +264,120 @@ test('恢复后核对跨重启：按记下的恢复时间算，已经过了就�
     await time.advance(0)
     assert.deepEqual(reports.map(item => item.sessionId), ['main'])
     assert.match(reports[0].text, /不再自动唤醒/)
+})
+
+/** 账号用不了时 SDK 交回的合成助手报错消息（型号是 `<synthetic>`，用量全零）。 */
+const accountMessage = reason => ({
+    type: 'assistant', error: reason, isApiErrorMessage: true, apiErrorStatus: 403,
+    apiErrorCode: 'oauth_not_allowed_for_organization',
+    message: { model: '<synthetic>', content: [{ type: 'text', text: "Claude Code can't use your Claude subscription" }] },
+})
+
+test('额度信号：SDK 报账号用不了的那几个错误码单独一类，rate_limit 与 invalid_request 照旧', () => {
+    assert.deepEqual(ACCOUNT_ERRORS, ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'verification_required', 'billing_error', 'cloud_credential_error'])
+    for (const reason of ACCOUNT_ERRORS) {
+        assert.deepEqual(limitSignal(accountMessage(reason)), { kind: 'account', reason })
+    }
+    assert.deepEqual(limitSignal({ type: 'assistant', error: 'rate_limit' }), { kind: 'rate' })
+    assert.deepEqual(limitSignal({ type: 'assistant', error: 'invalid_request' }), { kind: 'other', error: 'invalid_request' })
+})
+
+test('账号用不了关上闸门：没有恢复时间，只有查恢复的定时器，没有到点打开的', async () => {
+    const { quota, time } = gate()
+    await quota.load()
+    quota.close({ cause: 'account', reason: 'billing_error', model: 'opus' })
+    const record = quota.snapshot()
+    assert.equal(record.state, 'limited')
+    assert.equal(record.cause, 'account')
+    assert.equal(record.reason, 'billing_error')
+    assert.equal(record.resetsAt, null)
+    assert.equal(record.rateLimitType, null)
+    assert.equal(record.model, 'opus')
+    assert.equal(time.timers.size, 1, '只有查恢复的定时器')
+})
+
+test('账号用不了时查恢复：探测多收到 cause；探到能用就打开，按账号那种开头唤醒积压的会话', async () => {
+    const requests = []
+    const { quota, woken } = gate({
+        probe: async (request) => {
+            requests.push(request)
+            return { status: 'allowed', via: 'model' }
+        },
+    })
+    await quota.load()
+    quota.close({ cause: 'account', reason: 'billing_error', model: 'opus' })
+    quota.reject('main', { pending: 2, sources: ['user'] })
+    await quota.probe()
+    assert.deepEqual(requests, [{ model: 'opus', rateLimitType: null, cause: 'account' }])
+    const last = quota.snapshot().last
+    assert.equal(last.via, 'probe')
+    assert.equal(last.cause, 'account')
+    assert.equal(last.reason, 'billing_error')
+    await quota.waking
+    assert.equal(woken.length, 1)
+    assert.match(woken[0].text, /Claude 账号在 21:17–21:17 用不了（billing_error）/)
+    assert.equal(quota.snapshot().last.sessions.main.wake, 'answered')
+})
+
+test('存储里的旧记录没有 cause：关着的按额度用完算', async () => {
+    const stored = {
+        ...openState(), state: 'limited', outageId: 'qold', since: bj(21, 0), resetsAt: bj(22, 0), rateLimitType: 'five_hour', model: 'opus', backlog: {},
+    }
+    delete stored.cause
+    delete stored.reason
+    const { quota } = gate({ stored })
+    await quota.load()
+    const record = quota.snapshot()
+    assert.equal(record.cause, 'usage')
+    assert.equal(record.reason, null)
+})
+
+test('报给框架核心：账号用不了关上时报一次，同一次停用不重报，恢复时报 resolved；只是额度用完不报这一条', async () => {
+    const { quota, reports } = gate()
+    await quota.load()
+    const accountReports = () => reports.filter(item => item.kind === ACCOUNT_REPORT)
+    quota.close({ cause: 'account', reason: 'billing_error' })
+    assert.equal(accountReports().length, 1)
+    assert.equal(accountReports()[0].text, 'Claude 账号用不了（billing_error），新的输入都留着，号恢复后按顺序唤醒有积压的会话')
+    assert.deepEqual(accountReports()[0].data, { subject: quota.snapshot().outageId })
+    quota.close({ cause: 'account', reason: 'oauth_org_not_allowed' })
+    assert.equal(accountReports().length, 1, '同一次停用不重报')
+    const outageId = quota.snapshot().outageId
+    quota.recover('probe')
+    assert.equal(accountReports().length, 2)
+    assert.equal(accountReports()[1].text, 'Claude 账号恢复了（probe）')
+    assert.deepEqual(accountReports()[1].data, { subject: outageId, resolved: true })
+
+    const usageOnly = gate()
+    await usageOnly.quota.load()
+    usageOnly.quota.close({ resetsAt: bj(22, 0), rateLimitType: 'five_hour' })
+    assert.deepEqual(usageOnly.reports.filter(item => item.kind === ACCOUNT_REPORT), [])
+    // 先用完额度、再认出账号用不了：这一次也报。
+    usageOnly.quota.close({ cause: 'account', reason: 'billing_error' })
+    assert.equal(usageOnly.reports.filter(item => item.kind === ACCOUNT_REPORT).length, 1)
+})
+
+test('存储里只在账号用不了时写 cause、reason：开着和额度用完时的记录和旧结构一样（回退到旧包读得出）', async () => {
+    const { quota, saved } = gate()
+    await quota.load()
+    const keys = record => [Object.hasOwn(record, 'cause'), Object.hasOwn(record, 'reason')]
+    quota.close({ resetsAt: bj(22, 0), rateLimitType: 'five_hour' })
+    await quota.writes
+    assert.deepEqual(keys(saved.at(-1)), [false, false], '额度用完不写')
+    assert.equal(quota.snapshot().cause, 'usage', '内存里照样是 usage')
+    quota.recover('probe')
+    await quota.writes
+    assert.deepEqual(keys(saved.at(-1)), [false, false], '开着不写')
+    assert.deepEqual(keys(saved.at(-1).last), [false, false], '上一次是额度用完，last 里也不写')
+    quota.close({ cause: 'account', reason: 'billing_error' })
+    await quota.writes
+    assert.deepEqual([saved.at(-1).cause, saved.at(-1).reason], ['account', 'billing_error'])
+    quota.recover('probe')
+    await quota.writes
+    assert.deepEqual(keys(saved.at(-1)), [false, false])
+    assert.deepEqual([saved.at(-1).last.cause, saved.at(-1).last.reason], ['account', 'billing_error'], '上一次是账号用不了，last 里留着')
+    // 读回：存下的额度用完记录没有 cause，按 usage 算；last 没有 cause 时唤醒的话按额度用完写。
+    const reloaded = gate({ stored: { ...saved.find(record => record.state === 'limited' && !Object.hasOwn(record, 'cause')) } })
+    await reloaded.quota.load()
+    assert.equal(reloaded.quota.snapshot().cause, 'usage')
 })

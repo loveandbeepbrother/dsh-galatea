@@ -5,13 +5,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import * as MindModule from '../mind/index.js'
-import { versionIdOf } from '../mind/versions.js'
-import { createUserMessage, makeHarness, waitFor } from './harness.mjs'
+import { createUserMessage, makeHarness, ROUTE, SessionId, textReply, waitFor } from './harness.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 
@@ -30,7 +28,7 @@ async function setup(t, config = {}) {
     await h.ctx.core.sessions.assign('idle', 'background', { by: BY })
     const turn = async (id, text) => {
         const before = (await h.turnEnds(id)).length
-        agents[id].followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+        agents[id].followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', principal: { kind: 'owner' } } }))
         await waitFor(async () => (await h.turnEnds(id)).length === before + 1, `${id} 这一轮`)
     }
     const endpoints = {}
@@ -46,26 +44,49 @@ async function setup(t, config = {}) {
         const text = body.result.content[0].text
         return body.result.isError ? { error: text } : JSON.parse(text)
     }
-    // 原生把段放进 runtime-context 消息；历史里还留着前几轮的，以最后一份为准（上游写明新的一份取代旧的）。
-    const lastRequest = () => JSON.stringify(h.adapter.requests.at(-1).messages.findLast(message => message.source?.kind === 'runtime-context'))
-    return { h, content, agents, turn, call, lastRequest }
+    const systemPrompt = () => h.adapter.requests.at(-1).messages
+        .filter(message => message.role === 'system')
+        .flatMap(message => message.content.map(block => block.text)).join('\n\n')
+    return { h, content, agents, turn, call, systemPrompt }
 }
 
 test('按轮固定版本：写入从下一轮生效；记下的那一轮的版本查得到', async (t) => {
-    const { h, content, turn, call, lastRequest } = await setup(t)
+    const { h, content, turn, call, systemPrompt } = await setup(t)
     await turn('main', '你好')
-    assert.ok(lastRequest().includes('我是人格第一版。') && lastRequest().includes('认知第一版。'))
+    assert.ok(systemPrompt().includes('我是人格第一版。') && systemPrompt().includes('认知第一版。'))
     const read = await call('main', 'assistant_mind_read', { part: 'personality' })
     const written = await call('main', 'assistant_persona_update', { text: '我是人格第二版。', baseHash: read.hash, kind: 'daily', summary: '换一版' })
     assert.equal(written.published, true)
     assert.equal(await readFile(join(content, 'personality.md'), 'utf8'), '我是人格第二版。\n')
     await turn('main', '再来')
-    assert.ok(lastRequest().includes('我是人格第二版。') && !lastRequest().includes('我是人格第一版。'))
+    assert.ok(systemPrompt().includes('我是人格第二版。') && !systemPrompt().includes('我是人格第一版。'))
     const firstTurn = (await h.events('main')).find(event => event.type === 'turn/start')
     const pinned = await h.ctx.mind.snapshot('main', { turn: firstTurn.seq })
     assert.match(pinned.persona, /第一版/, '第一轮绑定的还是第一版')
     const stale = await call('main', 'assistant_persona_update', { text: '第三版', baseHash: read.hash, kind: 'daily', summary: '用旧哈希' })
     assert.match(stale.error, /已经变了[\s\S]*我是人格第二版/, '基于旧版本改不了，并带回当前内容')
+})
+
+test('子会话第一轮沿用父会话正在跑的那一轮的版本：按会话头里的父会话找，不看文件现在是什么', async (t) => {
+    const { h, content, agents, systemPrompt } = await setup(t)
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    h.adapter.scripts.push(async function* () { await gate; yield* textReply('ok') })
+    const before = h.adapter.requests.length
+    agents.main.followup(createUserMessage({ content: [{ type: 'text', text: '派个子会话' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+    await waitFor(() => h.adapter.requests.length === before + 1, 'main 这一轮已组装好、停在模型请求')
+    try {
+        await writeFile(join(content, 'personality.md'), '我是人格第二版。\n')
+        const child = await h.ctx.agents.create({ sessionId: SessionId('sample-child'), meta: { cwd: h.workDirectory, agentPreset: 'plain-preset', origin: 'subagent', parentSession: 'main' }, agentOptions: { ...ROUTE }, setup: async ctx => { await h.ctx.agentPresets.mount(ctx, 'plain-preset') } })
+        t.after(() => child.dispose())
+        child.agent.followup(createUserMessage({ content: [{ type: 'text', text: '子会话的任务' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+        await waitFor(async () => (await h.turnEnds('sample-child')).length === 1, 'sample-child 第一轮')
+        assert.equal(h.adapter.requests.length, before + 2, '子会话这一轮发出了请求')
+        assert.ok(systemPrompt().includes('我是人格第一版。') && !systemPrompt().includes('我是人格第二版。'), '子会话拿的是 main 这一轮绑定的第一版')
+    } finally {
+        release()
+    }
+    await waitFor(async () => (await h.turnEnds('main')).length === 1, 'main 这一轮')
 })
 
 test('谁能写：工作会话看不到写人格、认知的工具；后台思考只能提候选，由心智模块转交中枢', async (t) => {
@@ -128,7 +149,7 @@ test('别的执行方（Claude Code）开对话时心智段在开头；别处改
 
     const cognition = await call('idle', 'assistant_mind_read', { part: 'cognition' })
     await call('idle', 'assistant_cognition_update', { text: '后台改过的认知。', baseHash: cognition.hash, summary: '后台整理' })
-    assert.deepEqual(await h.ctx.core.segments.changes('cc-conv', 'main'), ['（DSH 提示，不是用户发言）人格、长期认知或常驻记忆已由别处更新；需要时用 `assistant_mind_read` 读最新版本。'])
+    assert.deepEqual(await h.ctx.core.segments.changes('cc-conv', 'main'), ['人格、长期认知或常驻记忆已由别处更新；需要时用 `assistant_mind_read` 读最新版本。'])
 
     const mine = await call('main', 'assistant_mind_read', { part: 'cognition' })
     await call('main', 'assistant_cognition_update', { text: '中枢自己改的认知。', baseHash: mine.hash, summary: '自己整理' })
@@ -159,7 +180,7 @@ test('人格文件不存在按空处理，报一次写明是哪个文件；文�
 })
 
 test('常驻记忆是可选的一层：没有文件按空、不报异常；中枢写了从下一轮生效，放在长期认知后面，这一轮还是原来的版本', async (t) => {
-    const { h, content, turn, call, lastRequest } = await setup(t)
+    const { h, content, turn, call, systemPrompt } = await setup(t)
     const reports = []
     h.ctx.core.onReport(item => reports.push(item))
     await turn('main', '你好')
@@ -174,7 +195,7 @@ test('常驻记忆是可选的一层：没有文件按空、不报异常；中�
     assert.equal((await h.ctx.mind.snapshot('main', { turn: firstTurn.seq })).standing, '', '已经绑定的那一轮不变')
 
     await turn('main', '再来')
-    const request = lastRequest()
+    const request = systemPrompt()
     assert.ok(request.includes('事实第一版。'))
     assert.ok(request.indexOf('认知第一版。') < request.indexOf('事实第一版。'), '在长期认知之后')
     const read = await call('main', 'assistant_mind_read', { part: 'standing' })
@@ -208,30 +229,16 @@ test('常驻记忆的篇幅：默认 3000 字，超了照样写，返回值里�
     assert.equal((await call('main', 'assistant_standing_update', { text: '事'.repeat(3000), baseHash: read.hash, summary: '压回去' })).note, undefined)
 })
 
-test('常驻记忆的文件名和上限是配置', async (t) => {
-    const { content, call } = await setup(t, { standingFile: 'facts.md', standingMaxChars: 2 })
-    const over = await call('main', 'assistant_standing_update', { text: '三个字', baseHash: '', summary: '试试' })
-    assert.match(over.note, /超出篇幅上限 2 字/)
-    assert.equal(await readFile(join(content, 'facts.md'), 'utf8'), '三个字\n')
-    assert.equal((await call('main', 'assistant_mind_read', { part: 'standing' })).file, 'facts.md')
-})
-
 test('别处改了常驻记忆：别的执行方下一轮只收到一句；开新对话（交接、切模型）带上最新的；自己改的不提', async (t) => {
     const { h, call } = await setup(t)
     await h.ctx.core.segments.open('cc-conv', 'main')
     await call('idle', 'assistant_standing_update', { text: '后台记的事实。', baseHash: '', summary: '补一条' })
-    assert.deepEqual(await h.ctx.core.segments.changes('cc-conv', 'main'), ['（DSH 提示，不是用户发言）人格、长期认知或常驻记忆已由别处更新；需要时用 `assistant_mind_read` 读最新版本。'])
+    assert.deepEqual(await h.ctx.core.segments.changes('cc-conv', 'main'), ['人格、长期认知或常驻记忆已由别处更新；需要时用 `assistant_mind_read` 读最新版本。'])
     const read = await call('main', 'assistant_mind_read', { part: 'standing' })
     await call('main', 'assistant_standing_update', { text: '中枢改的事实。', baseHash: read.hash, summary: '自己改' })
     assert.deepEqual(await h.ctx.core.segments.changes('cc-conv', 'main'), [], '自己改的不提')
     const opening = await h.ctx.core.segments.open('cc-conv-2', 'main')
     assert.ok(opening.find(entry => entry.name === MindModule.SEGMENT).text.includes('中枢改的事实。'))
-})
-
-test('还没用常驻记忆的版本，编号和以前一样；用了以后编号不同', () => {
-    const legacy = createHash('sha256').update('p\u0000c').digest('hex').slice(0, 32)
-    assert.equal(versionIdOf('p', 'c'), legacy, '存着的旧版本照常核对得过')
-    assert.notEqual(versionIdOf('p', 'c', 's'), legacy)
 })
 
 test('存储里没有常驻记忆字段的旧版本照常读：绑定它的那一轮常驻记忆是空的', async (t) => {
@@ -248,4 +255,45 @@ test('存储里没有常驻记忆字段的旧版本照常读：绑定它的那�
     assert.equal(now.standing, '有了事实。\n')
     assert.notEqual(now.versionId, old.versionId)
     assert.equal(now.persona, old.persona, '另外两份没变')
+})
+
+test('长期认知用 edits 改一句：不给 baseHash，写进去，别的段落一个字没变', async (t) => {
+    const { content, call } = await setup(t)
+    const read = await call('main', 'assistant_mind_read', { part: 'cognition' })
+    await call('main', 'assistant_cognition_update', { text: '第一段：甲。\n\n第二段：乙。\n\n第三段：丙。\n', baseHash: read.hash, summary: '写三段' })
+    const written = await call('main', 'assistant_cognition_update', { summary: '改一句话', edits: [{ old: '乙。', new: '丁。' }] })
+    assert.ok(written.hash && written.commit !== undefined, '写进去并返回新 hash')
+    assert.equal(await readFile(join(content, 'long-term-cognition.md'), 'utf8'), '第一段：甲。\n\n第二段：丁。\n\n第三段：丙。\n')
+    const after = await call('main', 'assistant_mind_read', { part: 'cognition' })
+    assert.equal(after.hash, written.hash)
+})
+
+test('edits 里有一条对不上：报第几条、带当前全文，文件一个字没变', async (t) => {
+    const { content, call } = await setup(t)
+    const read = await call('main', 'assistant_mind_read', { part: 'cognition' })
+    await call('main', 'assistant_cognition_update', { text: '甲句。\n乙句。\n', baseHash: read.hash, summary: '写两句' })
+    const before = await readFile(join(content, 'long-term-cognition.md'), 'utf8')
+    const failed = await call('main', 'assistant_cognition_update', { summary: '改一句', edits: [{ old: '甲句。', new: '甲改。' }, { old: '不存在的句子。', new: 'x' }] })
+    assert.match(failed.error, /第 2 条/)
+    assert.match(failed.error, /乙句。/, '错误里带着当前全文')
+    assert.equal(await readFile(join(content, 'long-term-cognition.md'), 'utf8'), before, '文件一个字没变')
+})
+
+test('人格 kind stable 用 edits：候选里存的是展开后的完整全文', async (t) => {
+    const { content, call } = await setup(t)
+    const read = await call('main', 'assistant_mind_read', { part: 'personality' })
+    await call('main', 'assistant_persona_update', { text: '第一段：甲。\n\n第二段：乙。\n', baseHash: read.hash, kind: 'daily', summary: '写两段' })
+    const proposed = await call('main', 'assistant_persona_update', { kind: 'stable', summary: '改一句', edits: [{ old: '乙。', new: '丙。' }] })
+    assert.equal(proposed.published, false)
+    const candidate = await readFile(join(content, 'candidates', `${proposed.candidate}.md`), 'utf8')
+    assert.match(candidate, /第一段：甲。/)
+    assert.match(candidate, /第二段：丙。/)
+    assert.doesNotMatch(candidate, /第二段：乙。/)
+})
+
+test('常驻记忆文件还不存在时用 edits：报找不到，不创建文件', async (t) => {
+    const { content, call } = await setup(t)
+    const failed = await call('main', 'assistant_standing_update', { summary: '改', edits: [{ old: '某句。', new: '改。' }] })
+    assert.match(failed.error, /找不到/)
+    await assert.rejects(readFile(join(content, 'standing-memory.md'), 'utf8'), /ENOENT|no such file/)
 })

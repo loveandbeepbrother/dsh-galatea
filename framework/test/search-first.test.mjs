@@ -1,17 +1,19 @@
 /**
- * 先搜再答（门控版）：门控的正例、反例（用户本人的、转来的都有），词表文件的写法，新颖度的算法，从会话事件取这一轮的输入和
- * 最近几轮；接真模块时，提示确实经 Agent SDK 的钩子附在中枢那一轮上，判够轮数提醒中枢看词表，词表改了下一轮生效。
+ * 先搜再答（门控版）：门控的正例、反例（用户本人的、转来的都有），词表文件的写法，从会话事件取历史；
+ * 接真模块时，显式输入经核心的 `core.hooks`（`turnStart`）判定并附提示，执行方自己开的一轮不判，判够轮数提醒
+ * 中枢看词表，词表改了下一轮生效，插件停用后不再判。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
+import { createProvenance } from '../core/provenance.js'
 import * as ExperienceModule from '../experience/index.js'
 import * as SearchModule from '../search/index.js'
-import { DEFAULT_HINT, createGate, createSearchFirst, createStats, noveltyOf, parseWords, turnInputs } from '../search/first.js'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { DEFAULT_HINT, createGate, createSearchFirst, createStats, parseWords, recentText } from '../search/first.js'
 import { makeHarness, waitFor } from './harness.mjs'
 
 const OWNER_ASKS = '之前定过的发布顺序是什么，帮我盘点一下还剩哪些没做'
@@ -37,56 +39,26 @@ test('词表文件：一行一个，也可以顿号逗号隔开；# 开头是注
     assert.deepEqual(parseWords('# 问题类型词\n进度\n状态、规划,下一步\n\n进度\n  # 缩进的注释\n'), ['进度', '状态', '规划', '下一步'])
 })
 
-test('新颖度：没在最近几轮出现的词的 IDF 占全部词 IDF 的比例', () => {
-    assert.equal(noveltyOf(['常见', '罕见'], new Set(['常见']), { total: 99, counts: [99, 0] }), 1)
-    assert.equal(noveltyOf(['常见', '罕见'], new Set(['罕见']), { total: 99, counts: [99, 0] }), 0)
-    assert.equal(noveltyOf(['甲乙', '丙丁'], new Set(['甲乙']), { total: 99, counts: [9, 9] }), 0.5)
-})
-
-const input = (text, { speaker = { kind: 'user' }, annotation = '[11-08 周日 11:14 +08:00]' } = {}) => ({
+const input = (text, { source = { kind: 'user', principal: { kind: 'owner' } }, annotation = '[development_fake annotation]' } = {}) => ({
     type: 'user/message',
-    data: { role: 'user', content: [{ type: 'text', text: `${annotation}\n${text}` }], source: { kind: 'user', intent: 'prompt', speaker, annotation } },
+    data: { role: 'user', content: [{ type: 'text', text: `${annotation}\n${text}` }], source: { ...source, intent: 'prompt', annotation } },
 })
 const reply = text => ({ type: 'assistant/message', data: { role: 'assistant', content: [{ type: 'text', text }] } })
 const turn = n => ({ type: 'turn/start', data: { turn: n } })
-const original = (message) => {
-    const annotation = message.source?.annotation
-    return message.content.map(block => (annotation && block.text.startsWith(`${annotation}\n`) ? { ...block, text: block.text.slice(annotation.length + 1) } : block))
-}
+const { original, resolve } = createProvenance({ readEvents: async () => [] })
 
-test('从会话事件取：这一轮当提问的输入（去掉来源标注、分出是不是本人说的），之前最近几轮的输入和回复', () => {
+test('从会话事件取：只保留当前轮之前最近几轮的输入和回复，去掉来源标注', () => {
     const events = []
     for (let n = 1; n <= 7; n += 1) events.push(turn(n), input(`第 ${n} 轮的问题`), reply(`第 ${n} 轮的回答`))
-    events.push(turn(8), input(OWNER_ASKS), input(RELAYED, { speaker: { kind: 'external', name: 'dev' }, annotation: '[x]（以下来自外部调用方）' }))
-    const found = turnInputs(events, { original })
-    assert.equal(found.turn, 8)
-    assert.deepEqual(found.inputs, [{ text: OWNER_ASKS, fromOwner: true }, { text: RELAYED, fromOwner: false }])
-    assert.equal(found.recent, ['3', '4', '5', '6', '7'].map(n => `第 ${n} 轮的问题\n第 ${n} 轮的回答`).join('\n'))
+    events.push(turn(8), input(OWNER_ASKS))
+    assert.throws(() => createSearchFirst({ original }), { name: 'TypeError', message: /需要 resolve/ })
+    const expected = ['3', '4', '5', '6', '7'].map(n => `第 ${n} 轮的问题\n第 ${n} 轮的回答`).join('\n')
+    assert.equal(recentText(events, { original, turn: 8 }), expected)
+    assert.equal(recentText(events.slice(0, -2), { original, turn: 8 }), expected, '快照缺本轮标记时，上一轮历史不丢')
+    assert.equal(recentText([...events, reply('本轮回复'), turn(9)], { original, turn: 8 }), expected, '按显式轮号截，不按最后一个开轮标记截')
 })
 
-test('判定：一轮最多判一次；不是中枢不判；提示里没有这一轮的输入（事件还没落）不判；转来的按新颖度；计数', async () => {
-    const events = [turn(1), input(OWNER_ASKS)]
-    const stats = createStats({ now: () => 1000 })
-    const grams = text => [...new Set(Array.from(String(text).replace(/[^\p{Script=Han}\p{L}\p{N}]/gu, '')).map((char, index, all) => char + (all[index + 1] ?? '')).slice(0, -1))]
-    const make = (hub = true) => createSearchFirst({
-        isHub: () => hub, readEvents: async () => events, original, gate: async () => createGate(),
-        terms: grams, frequencies: async terms => ({ total: 1000, counts: terms.map(() => 0) }), onJudged: result => stats.record(result),
-    })
-    const searchFirst = make()
-    const promptOf = () => events.filter(event => event.type === 'user/message').at(-1).data.content[0].text
-    assert.equal(await searchFirst(promptOf()), DEFAULT_HINT)
-    assert.match(DEFAULT_HINT, /如果要说某件事还没做、没定过、不存在，把这句话本身也搜一次/)
-    assert.equal(await searchFirst(promptOf()), undefined, '同一轮不重复')
-    events.push(reply('好'), turn(2), input(OWNER_CHAT))
-    assert.equal(await searchFirst(promptOf()), undefined, '闲聊')
-    events.push(reply('嗯'), turn(3), input(RELAYED), reply('收到'), turn(4), input(RELAYED, { speaker: { kind: 'session', sessionId: 'dev' }, annotation: '[y]（以下来自会话 dev）' }))
-    assert.equal(await searchFirst(promptOf()), undefined, '上一轮刚谈过的转来消息')
-    assert.deepEqual(stats.stats(), { enabled: true, since: 1000, judged: 3, triggered: 1, lastJudgedAt: 1000, lastTriggeredAt: 1000 })
-    assert.equal(await make(false)(OWNER_ASKS), undefined, '不是中枢')
-    assert.equal(await make()('别的内容'), undefined, '事件还没落')
-})
-
-test('接真模块：提示经 Agent SDK 的钩子附在中枢那一轮；判够轮数提醒中枢看词表；词表文件改了下一轮生效；子代理不判', async (t) => {
+test('接真模块：提示经核心的钩子附在中枢那一轮；执行方自己开的一轮不判；判够轮数提醒中枢看词表；词表文件改了下一轮生效', async (t) => {
     const h = await makeHarness(t, { controller: true })
     const dir = await mkdtemp(join(tmpdir(), 'search-first-'))
     const fibers = []
@@ -97,9 +69,7 @@ test('接真模块：提示经 Agent SDK 的钩子附在中枢那一轮；判够
     })
     const content = h.coreConfig.contentDirectory
     await mkdir(content, { recursive: true })
-    const providers = []
-    fibers.push(await h.ctx.plugin({ name: 'fake-agent-sdk', apply: ctx => ctx.provide('agentSdk', { addHooks: (provider) => { providers.push(provider); return () => {} } }) }))
-    const agent = await h.createSession('main', { cwd: content })
+    await h.createSession('main', { cwd: content })
     await h.ctx.core.sessions.setHub('main', { by: { kind: 'program', plugin: 'test' } })
     fibers.push(await h.ctx.plugin(ExperienceModule, { archiveFile: join(dir, 'experience.sqlite') }))
     fibers.push(await h.ctx.plugin({
@@ -107,24 +77,118 @@ test('接真模块：提示经 Agent SDK 的钩子附在中枢那一轮；判够
         inject: SearchModule.inject,
         apply: ctx => SearchModule.apply(ctx, new SearchModule.Config({ file: join(dir, 'search.sqlite'), searchFirst: { remindEvery: 2 } }), { autoStart: false }),
     }))
-    await waitFor(async () => providers.length === 1, '挂上钩子')
-    const hook = async (prompt, extra = {}) => providers[0]('main').UserPromptSubmit[0].hooks[0]({ prompt, ...extra })
-    const ask = async (text) => {
-        agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
-        await waitFor(async () => (await h.userMessages('main')).some(message => JSON.stringify(message.content).includes(text)), '这一轮进来')
-        return hook(text)
-    }
-
-    assert.deepEqual(await ask(OWNER_ASKS), { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: DEFAULT_HINT } })
-    assert.deepEqual(await hook(OWNER_ASKS, { agent_id: 'sub' }), {}, '子代理里不判')
-    await waitFor(async () => (await h.turnEnds('main')).length >= 1, '第一轮跑完')
-    assert.deepEqual(await ask(OWNER_CHAT), {}, '闲聊不附')
-    await waitFor(async () => (await h.turnEnds('main')).length >= 2, '第二轮跑完')
+    let number = 0
+    const hook = (prompt, origin = 'request') => h.ctx.core.hooks.run('turnStart', {
+        sessionId: 'main', executor: 'test', prompt, origin, turn: ++number, messages: [input(prompt).data],
+    })
+    assert.deepEqual(await hook(OWNER_ASKS, 'self'), {}, '执行方自己开的一轮不判')
+    assert.deepEqual(await hook(OWNER_ASKS), { context: DEFAULT_HINT })
+    // 钩子不等待后台计数写入；本例模拟前一轮已完成，再开始下一轮，不靠机器速度。
+    const counters = new DatabaseSync(join(dir, 'search.sqlite'), { readOnly: true })
+    try {
+        await waitFor(() => Number(counters.prepare('select value from cursors where key = ?').get('searchFirst.triggered')?.value) === 1, '上一轮提示计数落盘')
+    } finally { counters.close() }
+    assert.deepEqual(await hook(OWNER_CHAT), {}, '闲聊不附')
     await waitFor(async () => (await h.ctx.core.attachments('main')).some(item => item.key === 'search-first-words'), '维护提醒落下')
     const reminder = (await h.ctx.core.attachments('main')).find(item => item.key === 'search-first-words')
     assert.match(reminder.text, /判了 2 轮，附了 1 次提示（50%）/, '判够两轮提醒中枢看词表')
     assert.equal(h.ctx.searchFirst.stats().judged, 2)
-
+    assert.equal(h.ctx.searchFirst.isEligibleInput(input(OWNER_SHORT).data), true, '服务交出同一个合格判据，短句也算')
     await writeFile(join(content, 'search-first-words.md'), '# 只剩一个词\n晚饭\n')
-    assert.deepEqual(await ask('晚饭这件事我想再问一下你今天的安排是怎样的'), { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: DEFAULT_HINT } }, '词表改了下一轮生效')
+    assert.deepEqual(await hook('晚饭这件事我想再问一下你今天的安排是怎样的'), { context: DEFAULT_HINT }, '词表改了下一轮生效')
+})
+
+test('插件停用后不再判：登记跟着插件撤', async (t) => {
+    const h = await makeHarness(t, { controller: true })
+    const dir = await mkdtemp(join(tmpdir(), 'search-first-'))
+    const fibers = []
+    t.after(async () => {
+        for (const fiber of fibers) await fiber.dispose()
+        await new Promise(resolve => setTimeout(resolve, 50))
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    })
+    const content = h.coreConfig.contentDirectory
+    await mkdir(content, { recursive: true })
+    await h.createSession('main', { cwd: content })
+    await h.ctx.core.sessions.setHub('main', { by: { kind: 'program', plugin: 'test' } })
+    const searchFiber = await h.ctx.plugin({
+        name: 'search-under-test',
+        inject: SearchModule.inject,
+        apply: ctx => SearchModule.apply(ctx, new SearchModule.Config({ file: join(dir, 'search.sqlite') }), { autoStart: false }),
+    })
+    fibers.push(searchFiber)
+    let number = 0
+    const hook = () => h.ctx.core.hooks.run('turnStart', { sessionId: 'main', executor: 'test', prompt: OWNER_ASKS, origin: 'request', turn: ++number, messages: [input(OWNER_ASKS).data] })
+    assert.deepEqual(await hook(), { context: DEFAULT_HINT }, '停用前照判')
+    await searchFiber.dispose()
+    fibers.splice(fibers.indexOf(searchFiber), 1)
+    assert.deepEqual(await hook(), {}, '插件停用，登记跟着撤')
+})
+
+test('只有用户本人、别的会话来问的才附：外部调用方、程序、群里别人的不附，按出处声明判', async () => {
+    const grams = text => [...new Set(Array.from(String(text).replace(/[^\p{Script=Han}\p{L}\p{N}]/gu, '')).map((char, index, all) => char + (all[index + 1] ?? '')).slice(0, -1))]
+    const judge = async (source) => {
+        const events = [turn(1), input(OWNER_ASKS, { source })]
+        const searchFirst = createSearchFirst({
+            isHub: () => true, readEvents: async () => events, original, resolve, gate: async () => createGate(),
+            terms: grams, frequencies: async terms => ({ total: 1000, counts: terms.map(() => 0) }),
+        })
+        return searchFirst({ turn: 1, messages: [events.at(-1).data] })
+    }
+    const user = { kind: 'user' }
+    assert.equal(await judge({ kind: 'user', principal: { kind: 'owner' } }), DEFAULT_HINT, '未 stamp 的 owner principal')
+    assert.equal(await judge({ kind: 'user', speakerOrigin: 'host', speaker: user }), DEFAULT_HINT, 'Host 本人')
+    assert.equal(await judge({ kind: 'user', speaker: user }), undefined, '旧缓存')
+    assert.equal(await judge({ kind: 'user', principal: { kind: 'account' }, speaker: user }), undefined, '非本人 principal')
+    assert.equal(await judge({ kind: 'agent-message', senderSessionId: 'work-1', speaker: user }), DEFAULT_HINT, '别的会话来问')
+    assert.equal(await judge({ kind: 'deliver', speaker: { kind: 'external', name: 'dev' } }), undefined, '外部调用方')
+    assert.equal(await judge({ kind: 'delegate', speaker: { kind: 'program', plugin: 'delegate-framework' } }), undefined, '普通派活')
+    assert.equal(await judge({ kind: 'subagent-settled', senderSessionId: 'work-1', speaker: user }), undefined, '子代理结束通知')
+    assert.equal(await judge({ kind: 'user', speakerOrigin: 'host', speaker: { kind: 'party', exit: 'qq-group' } }), undefined, '群里别人')
+})
+
+
+test('新颖度：快照缺本轮开头时仍用前轮历史，读日志失败只报一次并按词表字数判', async () => {
+    const relayed = input(RELAYED, { source: { kind: 'agent-message', senderSessionId: 'development-fake-session' } }).data
+    const events = [turn(1), input(RELAYED), reply('development_fake_reply')]
+    const deps = { isHub: () => true, original, resolve, gate: async () => createGate(),
+        terms: text => text.split('\n'), frequencies: async terms => ({ total: 100, counts: terms.map(() => 0) }) }
+    const search = createSearchFirst({ ...deps, readEvents: async () => events })
+    assert.equal(await search({ turn: 2, messages: [relayed] }), undefined, '缺本轮标记也能认出重复提问')
+    const reports = []
+    const judged = []
+    let reads = 0
+    const degraded = createSearchFirst({ ...deps, readEvents: async () => { reads++; throw new Error('development_fake 日志读取失败') },
+        report: text => reports.push(text), onJudged: result => judged.push(result) })
+    assert.equal(await degraded({ turn: 2, messages: [relayed] }), DEFAULT_HINT)
+    assert.equal(await degraded({ turn: 3, messages: [relayed] }), DEFAULT_HINT)
+    for (const [number, text] of [[4, OWNER_SHORT], [5, OWNER_CHAT]]) {
+        const message = input(text, { source: relayed.source }).data
+        assert.equal(await degraded({ turn: number, messages: [message] }), undefined, '降级仍要求词表和字数')
+    }
+    assert.equal(reads, 2, '只有命中且够长的转来消息读历史')
+    assert.equal(reports.length, 1)
+    assert.match(reports[0], /只按问题类型词和字数判.*development_fake 日志读取失败/)
+    assert.deepEqual(judged, [{ triggered: true }, { triggered: true }, { triggered: false }, { triggered: false }])
+})
+
+test('合格轮计数：外部输入不占去重，随后本人插话能判；混合轮只计一次；短句和未命中照计', async () => {
+    const stats = createStats()
+    const searchFirst = createSearchFirst({
+        isHub: () => true, original, resolve, gate: async () => createGate(), onJudged: result => stats.record(result),
+        readEvents: async () => assert.fail('本人输入不需要读新颖度历史'),
+    })
+    const external = input(OWNER_ASKS, { source: { kind: 'deliver', speaker: { kind: 'external', name: 'development_fake' } } }).data
+    const owner = input(OWNER_ASKS).data
+    assert.equal(await searchFirst({ turn: 1, messages: [external] }), undefined)
+    assert.equal(stats.stats().judged, 0)
+    assert.equal(await searchFirst({ turn: 1, messages: [owner] }), DEFAULT_HINT)
+    assert.equal(await searchFirst({ turn: 1, messages: [owner] }), undefined)
+    assert.equal(stats.stats().judged, 1)
+    assert.equal(await searchFirst({ turn: 2, messages: [external, owner] }), DEFAULT_HINT)
+    assert.equal(await searchFirst({ turn: 3, messages: [input(OWNER_SHORT).data] }), undefined)
+    assert.equal(await searchFirst({ turn: 4, messages: [input(OWNER_CHAT).data] }), undefined)
+    assert.equal(await searchFirst({ turn: 5, messages: [{ ...owner, source: { ...owner.source, intent: 'context' } }] }), undefined)
+    assert.equal(stats.stats().judged, 4)
+    assert.equal(stats.stats().triggered, 2)
 })

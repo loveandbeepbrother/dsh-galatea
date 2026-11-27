@@ -31,7 +31,7 @@ test('调用方从 exec.agent 所在的会话现算：会话角色、子代理�
 
     assert.deepEqual(h.ctx.core.caller({ agent: main }), { kind: 'session', sessionId: 'main', role: 'hub' })
     const subagent = { session: { id: 'sub-1', header: { origin: 'subagent', parentSession: 'main' } } }
-    assert.deepEqual(h.ctx.core.caller({ agent: subagent }), { kind: 'session', sessionId: 'main', role: 'hub' }, '子代理按父会话')
+    assert.deepEqual(h.ctx.core.caller({ agent: subagent }), { kind: 'session', sessionId: 'main', role: 'hub', viaSubagent: { sessionId: 'sub-1' } }, '子代理按父会话算归属，并写明经过哪个子代理')
     const external = { session: { id: 'ext-dev', header: {} } }
     assert.deepEqual(h.ctx.core.caller({ agent: external }), { kind: 'external', name: 'ext-dev', readOnly: true })
     assert.equal(reports.filter(entry => entry.kind === 'core/unregistered-external').length, 1)
@@ -39,7 +39,7 @@ test('调用方从 exec.agent 所在的会话现算：会话角色、子代理�
     assert.deepEqual(probe.core.caller({}), { kind: 'program', plugin: 'probe-caller' }, '拿不到 Agent 时写明是哪个插件')
     // 角色变了，内存里的子代理跟着按父会话的新角色算。
     await h.ctx.core.sessions.setHub('other', { by: BY })
-    assert.deepEqual(h.ctx.core.caller({ agent: subagent }), { kind: 'session', sessionId: 'main', role: null })
+    assert.deepEqual(h.ctx.core.caller({ agent: subagent }), { kind: 'session', sessionId: 'main', role: null, viaSubagent: { sessionId: 'sub-1' } })
 })
 
 test('core.tool：allow 包成上游的 when，原生按真正的调用方筛；allow 抛错当不允许并报；插件卸下工具跟着撤', async (t) => {
@@ -66,12 +66,12 @@ test('core.tool：allow 包成上游的 when，原生按真正的调用方筛；
     assert.ok(!workTools.includes('probe_hub_only'), '项目会话看不到只给中枢的工具')
     assert.ok(workTools.includes('probe_everyone'))
 
-    assert.deepEqual(h.ctx.core.toolMeta('probe_everyone'), { audience: 'all', effect: 'write', destructive: true, alwaysLoad: false, writesSegments: ['记忆目录'] })
+    assert.deepEqual(h.ctx.core.toolMeta('probe_everyone'), { audience: 'all', effect: 'write', destructive: true, alwaysLoad: false, team: false, writesSegments: ['记忆目录'] })
     await probe.fiber.dispose()
     assert.ok(!(await toolsInNextTurn(h, 'hub', hub)).includes('probe_everyone'), '注册它的插件卸下，工具跟着撤')
 })
 
-test('上游工具：declareTool 的 allow 按 Agent 挡掉；登记、换中枢以后重新挡；没声明的按默认值并报一次', async (t) => {
+test('上游工具：declareTool 的 allow 按 Agent 挡掉；登记、换中枢以后重新挡；未声明工具默认交给所有执行方', async (t) => {
     const h = await makeHarness(t)
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
@@ -97,15 +97,62 @@ test('上游工具：declareTool 的 allow 按 Agent 挡掉；登记、换中枢
     assert.ok((await toolsInNextTurn(h, 'b', b)).includes('late_tool'))
 
     assert.equal(h.ctx.core.toolMeta('send_message').audience, 'native-only')
-    assert.deepEqual(h.ctx.core.toolMeta('nobody_declared'), { audience: 'all', effect: 'write', destructive: false, alwaysLoad: false, writesSegments: [] })
-    h.ctx.core.toolMeta('nobody_declared')
-    assert.equal(reports.filter(entry => entry.kind === 'core/undeclared-tool').length, 1)
-    assert.equal(reports.find(entry => entry.kind === 'core/undeclared-tool').data.subject, 'nobody_declared', '每个工具各是一条')
+    assert.deepEqual(h.ctx.core.toolMeta('nobody_declared'), { audience: 'all', effect: 'write', destructive: false, alwaysLoad: false, writesSegments: [] }, '没人声明的工具默认交给所有执行方、按写工具处理')
+    // 不按工具名形状猜测声明：MCP 工具和资源包工具未声明时也采用通用默认值。
+    assert.equal(h.ctx.core.toolMeta('mcp__browser__navigate_page').audience, 'all')
+    assert.equal(h.ctx.core.toolMeta('list_mcp_resources').audience, 'all')
     // 核心替上游登记的共用工具：Goal、交付文档（常驻）、定时提醒（照默认延后加载）。
     assert.deepEqual([h.ctx.core.toolMeta('present').effect, h.ctx.core.toolMeta('present').alwaysLoad], ['write', true])
     assert.deepEqual([h.ctx.core.toolMeta('schedule_list').effect, h.ctx.core.toolMeta('schedule_list').alwaysLoad], ['read', false])
     assert.equal(h.ctx.core.toolMeta('schedule_create').alwaysLoad, false)
-    assert.equal(reports.filter(entry => entry.kind === 'core/undeclared-tool').length, 1, '这几个不再报没声明')
+    assert.equal(h.ctx.core.toolMeta('present').audience, 'all')
+    assert.equal(reports.filter(entry => entry.kind === 'core/undeclared-tool').length, 0, '核心工具元数据查询不报；由端点列工具时报告')
+})
+
+test('工具声明：完全同名优先于通配，长前缀通配优先于短前缀', async (t) => {
+    const h = await makeHarness(t, { coreConfig: { toolDeclarations: {
+        'mcp__*': { audience: 'all', effect: 'read' },
+        'mcp__demo__*': { audience: 'native-only', effect: 'write' },
+        'mcp__demo__click': { audience: 'all', effect: 'read' },
+    } } })
+    assert.equal(h.ctx.core.toolMeta('mcp__other__list').effect, 'read', '短前缀通配匹配')
+    assert.equal(h.ctx.core.toolMeta('mcp__demo__scroll').audience, 'native-only', '长前缀通配优先')
+    assert.equal(h.ctx.core.toolMeta('mcp__demo__click').audience, 'all', '完全同名声明优先于通配')
+    // 通配声明的 allow 也按 Agent 挡掉原生会话里的上游工具。
+    await h.ctx.plugin({ name: 'fake-wild-upstream', inject: ['tools'], apply(child) { child.tools.register(probeTool('mcp__demo__probe')) } })
+    const a = await h.createSession('a')
+    const b = await h.createSession('b')
+    await h.ctx.core.sessions.setHub('a', { by: BY })
+    h.ctx.core.declareTool('mcp__demo__*', { allow: caller => caller.role === 'hub' })
+    assert.ok(!(await toolsInNextTurn(h, 'b', b)).includes('mcp__demo__probe'), '通配声明的 allow 挡住不是中枢的')
+    assert.ok((await toolsInNextTurn(h, 'a', a)).includes('mcp__demo__probe'))
+    assert.throws(() => h.ctx.core.declareTool('mcp__bad*name', {}), /结尾/)
+    assert.throws(() => h.ctx.core.declareTool('mcp__bad**', {}), /一个 \*/)
+})
+
+test('MCP 身份按通配声明识别，重叠声明交回歧义', async (t) => {
+    const h = await makeHarness(t, { coreConfig: { toolDeclarations: {
+        'mcp__chrome__prod__*': { mcpServer: 'chrome__prod' },
+        'mcp__chrome__*': { mcpServer: 'chrome' },
+    } } })
+    assert.deepEqual(h.ctx.core.mcpIdentityOf('mcp__chrome__prod__click'), {
+        server: null, tool: null, unresolved: 'ambiguous', candidates: ['chrome', 'chrome__prod'],
+    })
+    assert.deepEqual(h.ctx.core.mcpIdentityOf('mcp__chrome__click'), { server: 'chrome', tool: 'click' })
+    assert.deepEqual(h.ctx.core.mcpIdentityOf('mcp__other__x'), { server: null, tool: null, unresolved: 'undeclared' })
+    assert.deepEqual(h.ctx.core.mcpServers(), ['chrome', 'chrome__prod'])
+    assert.equal(h.ctx.core.mcpIdentityOf('plain__tool'), null)
+    assert.equal(h.ctx.core.mcpIdentityOf(3), null)
+    assert.deepEqual(h.ctx.core.mcpIdentityOf('mcp__chrome__'), { server: null, tool: null, unresolved: 'undeclared' })
+    assert.deepEqual(h.ctx.core.mcpIdentityOf('mcp__chrome__admin_reset_0276a5ac8cc4'), {
+        server: 'chrome', tool: 'admin_reset_0276a5ac8cc4',
+    }, '公开名里的替换、截断和哈希不会反解成原名')
+    assert.throws(() => h.ctx.core.declareTool('mcp__chrome__x', { mcpServer: 'chrome' }), TypeError)
+    assert.throws(() => h.ctx.core.declareTool('mcp__a__*', { mcpServer: 'b' }), TypeError)
+    assert.throws(() => h.ctx.core.declareTool('mcp__a__*', { mcpServer: 'a b' }), TypeError)
+    assert.throws(() => h.ctx.core.declareTool('mcp__a__*', { mcpServer: 42 }), TypeError)
+    assert.equal(Object.isFrozen(h.ctx.core.toolMeta('mcp__chrome__*')), true)
+    assert.equal(h.ctx.core.toolMeta('mcp__chrome__*').mcpServer, 'chrome')
 })
 
 test('不认识框架的插件注册的工具，由 profile 在核心的 toolDeclarations 里声明（比如语音包的 tts_service_*）', async (t) => {

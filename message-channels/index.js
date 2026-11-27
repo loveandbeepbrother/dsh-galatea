@@ -14,7 +14,9 @@
  * @module @loveandbeepbrother/dsh-galatea-channels
  */
 
+import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createHash } from 'node:crypto'
+import { appendFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import QRCode from 'qrcode'
 import Schema from '@deepseek-ai/schemastery'
@@ -22,8 +24,9 @@ import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createMainTextIngress } from './channel-ingress.js'
-import { CHANNEL_NOTICE_SOURCE, CHANNEL_SPEAKER, createChannelRuntime, channelTableSchemas, NO_SEND_MARKERS, WAIT_MARKERS } from './runtime.js'
+import { CHANNEL_NOTICE_SOURCE, CHANNEL_SPEAKER, createChannelRuntime, channelTableSchemas, NO_SEND_MARKERS, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, SENDING_VOICE_DETAIL, sendingPushText, WAIT_MARKERS } from './runtime.js'
 import { QUOTA_NOTICE_DEFAULTS } from './quota-notices.js'
+import { replyLanguageOf } from './replies.js'
 
 /** 绑定会话里给助手的等待约定（第一句按会话接的是私聊还是群另写）。 */
 const WAIT_GUIDANCE = [
@@ -31,6 +34,9 @@ const WAIT_GUIDANCE = [
     `如果你判断对方的话还没说完，可以整条只回复 \`${WAIT_MARKERS[0]}\`，不写其他任何内容：这条不会发给对方，`,
     '渠道会等对方继续；对方一段时间没有新消息时你会收到提醒，那时必须正常回复。拿不准时就正常回复，不要滥用等待。',
 ].join('\n')
+
+/** 一轮跑着时用户新说的话怎么交、怎么回。 */
+const STEER_GUIDANCE = '一轮跑着时用户新说的话会插进这一轮（下一次工具调用后或下一步交给你，只交一次，之后不会再单独开一轮）：要回他，就在这一轮里用 `assistant_channel_send` 先回，或者写进这一轮最后的回复（这一轮的回复照常发给他）。'
 
 /**
  * 接着渠道的会话都要知道的发送约定（图片、分片、中途发送、没送到的提示、交付文档）。由渠道经会话开头段落自己交代：
@@ -66,7 +72,12 @@ export function channelGuidance(runtime, sessionId, quiet) {
     if (group !== null) {
         return [
             `本会话接着用户的${group.label ?? ''}群「${group.name}」（群号 ${group.groupId}）：群里用户本人说的话进这个会话，你的回复发回这个群。`,
+            '每一轮最后的那段文字发不发到群里，看这一轮由什么开始：用户在群里或桌面上说的话、派活完成、持续工作、后台任务完成这类程序开的轮，都发到群里；'
+                + `程序开的轮在休息时段（${quiet}）里攒到时段结束再发。中枢转来的话（除非开头写明回复会发到群里）、team 消息、外部调用方开的轮，回复只留在这个会话里，不进群。`,
+            `这一轮不需要用户看到时（例如内部进度、验收的中间步骤、已经用 \`assistant_channel_send\` 说过），整条只回复 \`${NO_SEND_MARKERS[0]}\`，不写其他任何内容。`
+                + '回复不进群的轮里要让用户知道什么，用 `assistant_channel_send` 发到这个群。',
             WAIT_GUIDANCE,
+            STEER_GUIDANCE,
             '用户要解绑这个群、或把它改接到别的会话时，请用户在中枢里说（`assistant_channel_group` 只有中枢能用）。',
             CHANNEL_RULES,
         ].join('\n')
@@ -81,8 +92,9 @@ export function channelGuidance(runtime, sessionId, quiet) {
         '本会话每一轮最后的那段文字都会发到用户手机，不论这一轮由什么开始：用户在手机或桌面上说的话、转交、后台一轮、别的会话或外部调用方转来的话。'
             + `用户从手机发来的，回到用户发来的渠道；${route}`,
         `这一轮不需要告诉用户时（例如只是记下了什么、处理完一条转交、或已经用 \`assistant_channel_send\` 说过），整条只回复 \`${NO_SEND_MARKERS[0]}\`，不写其他任何内容。`,
-        `休息时段（${quiet}）里默认用户不在：不是用户自己说话开始的那一轮，回复攒到时段结束再发；这时候确实要告诉用户，就调 \`assistant_channel_send\`，这是打破休息的唯一方式。攒着的回复到点时，如果用户之后说过话，或者之后已经有话发给用户，就过时了，不再发。`,
+        `休息时段（${quiet}）里默认用户不在：核心判断用户醒着时，各轮回复照常立即发；否则不是用户自己说话开始的轮，回复先攒着。用户在任何入口开口，会先放出仍未过时的旧回复，再发回他这一句的新回复。过时判断只豁免触发放出的那一条原件；之后另说的话、同批第二条或已经发出的新回复仍会让旧回复过时。时段结束也会补发未过时的回复。确实要立即告诉用户时仍可调 \`assistant_channel_send\`。`,
         WAIT_GUIDANCE,
+        STEER_GUIDANCE,
         ...groupLabel === null ? [] : [`用户的${groupLabel}群可以各接一个会话（一个会话只接一个群）；用户要查看、绑定、解绑时用 \`assistant_channel_group\`。`],
         CHANNEL_RULES,
     ].join('\n')
@@ -91,6 +103,7 @@ import { createQQPlatform } from './platforms/qq.js'
 import { createWeixinPlatform } from './platforms/weixin.js'
 import { acquireChannelLease } from './lease.js'
 import { registerChannelRoutes } from './routes.js'
+
 
 /**
  * The Host namespace this plugin provides.
@@ -125,10 +138,14 @@ export const Config = Schema.object({
         .description('中枢发到手机时渠道的先后（平台名，如 [weixin, qq]）；空就发到用户最近说话的渠道'),
     rerouteNote: Schema.boolean().default(false)
         .description('中枢的话没走 replyOrder 第一位时，在消息开头注明是从哪个渠道改发的'),
-    mergeWaitSeconds: Schema.natural().default(20)
-        .description('手机上分几条发的话合成一条再交：最后一条之后安静这么多秒才交给会话，来一条顺延一次，从第一条起最多等 2 分钟。按用户打字的节奏调：分条发得慢就调大，嫌回得慢就调小；0 不等。平台可以自己声明（比如读消息本身就慢的平台）'),
+    mergeWaitSeconds: Schema.natural()
+        .description('手机上分几条发的话合成一条再交：最后一条之后安静这么多秒才交给会话，来一条顺延一次，从第一条起最多等 2 分钟。按用户打字的节奏调：分条发得慢就调大，嫌回得慢就调小；0 不等。不配是 20 秒，平台自己声明了的按平台的；配了就所有平台都按这里的'),
+    mergeWaitPlatforms: Schema.dict(Schema.natural()).default({})
+        .description('按平台单独配合并等待（平台名 → 秒），比 mergeWaitSeconds 优先，例如 { qq-account: 45 }'),
     downAlarmMinutes: Schema.natural().default(10)
         .description('一个平台断开多久后经别的渠道告诉用户一次（短暂重连不算）；0 不告诉'),
+    busyNoticeMinutes: Schema.natural().default(10)
+        .description('用户本人的话在会话一轮里排着、过了这么多分钟还没交进会话时，渠道先回一句“收到了”；0 不发；最多 1440（再多按 1440 算）'),
     quotaNotices: Schema.object({
         usageWarnLevels: Schema.array(Schema.number()).default([...QUOTA_NOTICE_DEFAULTS.usageWarnLevels])
             .description('用量提前提醒的几档（占比）；每个窗口每档提醒一次'),
@@ -145,6 +162,14 @@ export const Config = Schema.object({
         rejects: Schema.natural().default(2).description('同一个绑定连着几片被平台确定没发出就暂停它（中间发出一片就重数）；0 不暂停'),
         minutes: Schema.natural().default(15).description('暂停多久：这段时间选路跳过它；到点后下一片先试它，发出就恢复，又没发出再停这么久'),
     }).default({}).description('连续发不出时暂停（例如某个平台的连接不稳时）：平台确定没发出的片改走别的渠道，暂停、恢复经框架核心报'),
+    orderStallMs: Schema.natural().default(90_000)
+        .description('往同一个对象（一个私聊或一个群）发消息按批排队：前面那批这么久没有进展（一片发完以后一直没动，或者交给平台以后一直没回来）就让后面的批发，报 channels/send-order-timeout；毫秒'),
+    orderMaxHoldMs: Schema.natural().default(600_000)
+        .description('一批占着同一个对象最多这么久：超过就让后面的批发（一直有进展也让），报 channels/send-order-timeout；毫秒'),
+    pushReturnMs: Schema.natural().default(120_000)
+        .description('一轮之中立即发送（assistant_channel_send）从调用起最多等这么久就交回结果：还没发完就先告诉模型“已交给渠道、还在发”，发送在后台接着发，结果之后经渠道提示告诉会话；毫秒'),
+    pushWaitMs: Schema.natural().default(20_000)
+        .description('一轮之中立即发送（assistant_channel_send）排在别的批后面时最多等这么久：没轮到就先告诉模型“还没发出”，发送在后台接着排，结果之后经渠道提示告诉会话；毫秒，0 表示不等（没排在别人后面就照常发完再返回）'),
 })
 
 /** The service name the routes and the client agree on. */
@@ -178,10 +203,23 @@ export function voiceOutput(runtime) {
         },
         async deliver(session, file) {
             const pushed = await runtime.push({ sessionId: session.id, voice: file, by: { kind: 'program', plugin: 'tts-say' } })
-            if (pushed?.status === 'sent' && pushed.sent > 0) {
-                return { ok: true, detail: `已作为语音发到${typeof runtime.voiceWord === 'function' ? runtime.voiceWord(pushed.platform) : pushed.platform}` }
+            const piece = pushed?.status === 'sent' ? pushed.pieces[0] : undefined
+            const outcome = piece?.outcome
+            if (piece?.kind === 'voice' && outcome === 'sent') {
+                const { platform } = piece
+                return { ok: true, detail: `已作为语音发到${typeof runtime.voiceWord === 'function' ? runtime.voiceWord(platform) : platform}` }
             }
-            return { ok: false, detail: `没有发到渠道：${pushed?.reason ?? (pushed?.failed ? '发送失败' : '放不下')}` }
+            // 还在队里排着：没发出去，但会自己发，不用再走别的去向。
+            if (pushed?.status === 'queued') return { ok: true, detail: QUEUED_VOICE_DETAIL }
+            if (pushed?.status === 'sending') return { ok: true, detail: SENDING_VOICE_DETAIL }
+            const waiting = outcome === 'held' ? '等对方下一条消息时补发' : outcome === 'unknown' ? '结果未确认' : null
+            if (piece?.kind === 'voice' && waiting !== null) return { ok: true, detail: waiting }
+            if (piece?.kind === 'text') {
+                if (outcome === 'sent') return { ok: false, detail: '没有发到渠道：只发了语音文件在电脑上的位置' }
+                const detail = waiting ?? (outcome === 'failed' ? '确定没发出去' : '放不下')
+                return { ok: false, detail: `没有发到渠道：只转成了语音文件在电脑上的位置，路径文字${detail}` }
+            }
+            return { ok: false, detail: `没有发到渠道：${pushed?.reason ?? (pushed?.failed ? '确定没发出去' : '放不下')}` }
         },
     }
 }
@@ -268,6 +306,29 @@ async function sessionTitleOf(ctx, sessionId) {
 /** 会话之间互相转交的话的来源；登记在插件入口：别的会话说的，核心加来源标注。 */
 export const SESSION_SOURCE = 'galatea-session'
 
+/** 回复语言核对在 `core.hooks` 里的 id。 */
+export const REPLY_LANGUAGE_CHECK = 'channels-reply-language'
+
+/** 回复语言核对拦下时交给模型的要求；核心在前后加上“程序检查”的开头和“整段重写”的结尾。 */
+export const REPLY_LANGUAGE_REASON = '这段回复主要是英文，可用户是用中文跟你说话的，发到手机上他会看到一段英文。用中文写：代码、命令、路径、文件名和引用的原文照原样保留，只把你自己说的话改成中文。用户要的本来就是一段英文（比如让你写的英文稿）时，那段英文原样放进引用或代码块，外面的话用中文写。'
+
+/**
+ * 回复语言核对（`turnEnd`）：接渠道的会话（中枢、接群的会话）要交出的回复主要是英文（`replyLanguageOf`），
+ * 而用户本人最近一条看得出语言的消息有汉字时，拦下，要求用中文重写，不许照发。
+ * 先看草稿，主要是英文才去读会话记录。渠道没起来、读不了会话、找不到用户的话，都不拦。
+ * @param runtime - 渠道运行态（`exitSessions`、`latestUserLanguage`），没起来时为 null。
+ * @param input - `turnEnd` 的输入（`sessionId`、`draft`）。
+ */
+export async function replyLanguageCheck(runtime, input) {
+    if (runtime == null || typeof input?.draft !== 'string') return undefined
+    const sessionId = String(input.sessionId)
+    if (!runtime.exitSessions().some(item => item.sessionId === sessionId)) return undefined
+    const counts = replyLanguageOf(input.draft)
+    if (!counts.english) return undefined
+    if (await runtime.latestUserLanguage(sessionId) !== 'cjk') return undefined
+    return { reason: REPLY_LANGUAGE_REASON, sentinel: false, data: { words: counts.words, cjk: counts.cjk } }
+}
+
 /**
  * 执行 `assistant_session_send`：别的会话只能发给中枢；中枢按 `to` 找目标（会话 id、会话标题、项目标题、群号或群名）。
  * 经核心的入口 `core.deliver` 交出：出处记成调用的会话，同一次工具调用重试不重复。
@@ -279,7 +340,6 @@ export async function runSessionSend(ctx, runtime, core, args, exec) {
     const agent = exec?.agent
     const caller = String(agent?.session?.id ?? '')
     if (caller === '') return '没有发出：无法确定调用会话。'
-    if (agent.parentAgent !== undefined || agent.session?.header?.origin === 'subagent') return '没有发出：子代理不能给别的会话发消息。'
     const text = String(args.text ?? '').trim()
     if (text === '') return '没有发出：text 不能为空。'
     if (args.reply !== undefined && args.reply !== 'group') return '没有发出：reply 只能是 "group"，或者不填。'
@@ -340,13 +400,14 @@ export async function runSessionSend(ctx, runtime, core, args, exec) {
             ...toGroup ? { reply: { to: 'exit' } } : {},
         })
     } catch (error) {
-        return `没有发出：${error?.message ?? error}。`
+        return `没有发出：${describeError(error)}。`
     }
     const name = target === main ? '中枢' : `「${await sessionTitleOf(ctx, target) ?? target}」`
     if (result.status === 'unavailable') return `没有发出：${name}现在收不到（${result.reason}）。`
     if (result.status === 'unknown') return `不确定交到没有：${name}的会话没能落盘（${result.reason}）。重试同一次调用不会重复交。`
     const reply = target === main ? '它的回复照常发到用户手机。' : toGroup ? '它这一轮的回复会发到它接的群里。' : '它的回复留在它自己的会话里，不会转回给你，也不外发。'
     if (result.status === 'duplicate') return `这一条之前已经交给${name}了，没有再交。${reply}（编号 ${link}）`
+    if (result.status === 'held') return `已收下，正在部署前排空：部署完（或排空取消后）按先后交给${name}。${reply}（编号 ${link}）`
     return `已交给${name}：它空闲时马上处理，正在回复时排在这一轮之后。${reply}（编号 ${link}）`
 }
 
@@ -392,7 +453,6 @@ export async function runGroupTool(ctx, runtime, args, exec) {
     const agent = exec?.agent
     const caller = String(agent?.session?.id ?? '')
     if (caller === '') return '没有执行：无法确定调用会话。'
-    if (agent.parentAgent !== undefined || agent.session?.header?.origin === 'subagent') return '没有执行：子代理不能改群的绑定。'
     const action = String(args.action ?? '')
     const group = typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined
     const label = typeof runtime.groupLabel === 'function' ? runtime.groupLabel() : null
@@ -466,7 +526,7 @@ function qrToSvg(text) {
  *
  * @returns 交给 `storageDomain.open` 的域 spec。
  */
-function buildChannelDomainSpec() {
+export function buildChannelDomainSpec() {
     const tables = {}
     for (const table of Object.keys(channelTableSchemas)) {
         tables[table] = { valueSchema: channelTableSchemas[table] }
@@ -514,10 +574,12 @@ export async function apply(ctx, config = {}) {
         order: 9_500,
         // 只描述这个会话接着哪个渠道、回复怎么发：所有执行方开对话都要。
         audience: 'opening',
+        nativeTarget: 'section',
         text: ({ sessionId }) => channelGuidance(state.runtime, String(sessionId), ctx.core.quietHours.describe()),
     }), 'message-channels-framework: wait segment')
 
     const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
+
 
     // 经历库在时，中途发送注册成它的推送式来源：一次发送一条，发完就交。
     let pushSource = null
@@ -553,6 +615,8 @@ export async function apply(ctx, config = {}) {
         notify: request => (state.runtime === null ? { status: 'failed', reason: '渠道还没起来' } : state.runtime.notify(request)),
         sentBetween: (sessionId, from, to) => (state.runtime === null ? null : state.runtime.sentBetween(sessionId, from, to)),
     }), 'message-channels-framework: exit')
+    // 回复语言核对：登记在核心的 `turnEnd`，插件停用时注销。
+    ctx.effect(() => core.hooks.on('turnEnd', input => replyLanguageCheck(state.runtime, input), { id: REPLY_LANGUAGE_CHECK }), 'message-channels-framework: reply language check')
     // 换了中枢：私聊的消息按新中枢准入、回复，马上对一次账（攒着没交的私聊消息也是这时交进去）。
     ctx.effect(() => core.sessions.on('changed', ({ from, to }) => {
         if (from !== 'hub' && to !== 'hub') return
@@ -625,6 +689,10 @@ export async function apply(ctx, config = {}) {
             const sessionId = who.kind === 'external' ? core.sessions.hub() ?? '' : sessionOf(who) ?? ''
             if (sessionId === '') return '没有发出：认不出是哪个会话在发。'
             const result = await runtime.push({ sessionId, text: String(args?.text ?? ''), files: args?.files ?? [], by: who })
+            // 排在同一个对象的别的批后面、这次还没轮到：告诉模型它还没发出，不要当作已送达、也不要重发。
+            if (result.status === 'queued') return QUEUED_PUSH_TEXT
+            // 交给平台了、到点还没确认发完：说清还在发、结果稍后告诉，不要重发。
+            if (result.status === 'sending') return sendingPushText(result.pushId)
             if (result.status !== 'sent') {
                 if (result.reason === 'NOT_BOUND') return '没有发出：这个会话没有绑定 QQ 或微信。'
                 if (result.reason === 'NO_REPLIES_LEFT') {
@@ -632,16 +700,13 @@ export async function apply(ctx, config = {}) {
                 }
                 return '没有发出：对方还没有在 QQ 或微信上发过消息。'
             }
-            const left = result.repliesLeft === null ? '' : `这条消息还剩 ${result.repliesLeft} 次回复。`
-            const unsent = result.unsent > 0 ? `${result.unsent} 片放不下，没有发。` : ''
-            const failed = result.failed > 0 ? `${result.failed} 片发送失败。` : ''
-            // 这个渠道发不了的内容改了发法：照实说明。
-            const routed = (result.routed ?? []).map(note => `${note}。`).join('')
-            return `已发到${state.runtime?.labelOf?.(result.platform) ?? result.platform}：${result.sent} 片。${failed}${unsent}${left}${routed}`
+            return pushedText(result, state.runtime?.labelOf?.(result.platform) ?? result.platform)
         },
     }), {
         effect: 'write',
         alwaysLoad: true,
+        // team 成员只能用 team: true 的工具；谁能调仍由 allow 管，所以 team 里只有接群的成员（制作人）拿得到。
+        team: true,
         allow: who => (who?.kind === 'session' && (who.role === 'hub' || servesGroup(who.sessionId))) || (who?.kind === 'external' && who.readOnly !== true),
     })
 
@@ -706,6 +771,9 @@ export async function apply(ctx, config = {}) {
                 // 从第一条起最多攒 2 分钟。等多久因人而异，装好以后请用户按自己的节奏调（见 README）。
                 mergeTextMs: (config.mergeWaitSeconds ?? 20) * 1000,
                 mergeImageMs: (config.mergeWaitSeconds ?? 20) * 1000,
+                // 用户配过的压过平台自己声明的：分清“用户配了”和“默认值”。
+                mergeUserSet: config.mergeWaitSeconds !== undefined && config.mergeWaitSeconds !== null,
+                mergeOverrideMs: Object.fromEntries(Object.entries(config.mergeWaitPlatforms ?? {}).map(([platform, seconds]) => [platform, seconds * 1000])),
                 mergeCapMs: 120_000,
                 // 助手回复等待标记后最多再等 3 分钟。
                 waitTimeoutMs: 180_000,
@@ -722,12 +790,27 @@ export async function apply(ctx, config = {}) {
                 // 连着被平台确定没发出就暂停这个绑定一阵。
                 pauseRejects: config?.sendPause?.rejects ?? 2,
                 pauseMs: (config?.sendPause?.minutes ?? 15) * 60_000,
+                // 往同一个对象发消息按批排队：前面那批停滞多久、占着多久以后，后面的批接管这个对象的队。
+                orderStallMs: config?.orderStallMs ?? 90_000,
+                orderMaxHoldMs: config?.orderMaxHoldMs ?? 600_000,
+                // 一轮之中的中途发送排在别人后面时最多等这么久，没轮到就先回 queued，发送在后台接着排。
+                pushWaitMs: config?.pushWaitMs ?? 20_000,
+                pushReturnMs: config?.pushReturnMs ?? 120_000,
                 // 一条回复里相邻的几张图拼成一张无损大图再发。
                 // 放在消息渠道自己的目录：框架的内容库是 git 仓库，缓存放进去会一直显示未跟踪。
                 compositeDir: join(dshHomePath(COMPOSITE_DIRECTORY), 'composites'),
                 // 一个平台断开这么久仍未恢复，经别的渠道告诉对方一次；回复先后与改道说明照配置。
                 downAlarmMs: (config?.downAlarmMinutes ?? 10) * 60_000,
+                // 用户本人的话插进了正在跑的一轮，排过这么多分钟还没交进会话，渠道直接回用户一句“收到了”。分钟数有上限 1440（setTimeout 的上限）。
+                busyNoticeMs: Math.min(config?.busyNoticeMinutes ?? 10, 1440) * 60_000,
                 replyOrder: config?.replyOrder ?? [],
+                log: text => ctx.logger.warn(`galatea-channels: ${text}`),
+                // 插进正在跑的一轮的话、那一轮整条不发又没中途回他：一行一笔记进渠道目录，按周数（中枢每周看一次）。
+                recordSteered: async (entry) => {
+                    const directory = dshHomePath(COMPOSITE_DIRECTORY)
+                    await mkdir(directory, { recursive: true })
+                    await appendFile(join(directory, 'steered-unanswered.jsonl'), `${JSON.stringify(entry)}\n`, 'utf8')
+                },
                 rerouteNote: config?.rerouteNote === true,
                 // 群接的会话归档了没有（宿主项目登记表）：归档后群里的话转到中枢。
                 isArchived: sessionId => isArchivedSession(ctx, sessionId),
@@ -776,8 +859,8 @@ export async function apply(ctx, config = {}) {
          *
          * 只认真实 `turn/end`：子 agent 的回合结束不是本渠道的回复时机；是否属于
          * 渠道绑定由 runtime 按 bindings.sessionId 筛。另认 `llm/retry` 的第一回，
-         * 交给 runtime.noticeStall 告诉对方在等恢复（断网与短暂限流）；以错误结束的一轮，看一次额度现状
-         * （是不是额度用完由 runtime 问框架核心），需要就发固定说明。
+         * 交给 runtime.noticeStall 告诉对方在等恢复（断网与短暂限流）；以错误结束的一轮，看一次额度现状，
+         * 再交给 runtime.noticeFailedTurn 核对是否有用户本人未获回答的渠道输入，需要就发失败说明（额度失败由核心区分）。
          */
         const onSessionEvent = (eventSession, event) => {
             try {
@@ -802,7 +885,14 @@ export async function apply(ctx, config = {}) {
                 }
                 if (event.type !== 'turn/end' || typeof runtime.wake !== 'function') return
                 runtime.markSessionBusy?.(sessionId, false)
-                if (event.data?.reason?.kind === 'error') sweepQuota()
+                if (event.data?.reason?.kind === 'error') {
+                    sweepQuota()
+                    if (typeof runtime.noticeFailedTurn === 'function') {
+                        runtime.noticeFailedTurn({ sessionId, turn: event.data.turn, code: event.data.reason.error?.code }).catch((error) => {
+                            ctx.logger.warn(`galatea-channels: failed turn notice failed (${codeOf(error)})`)
+                        })
+                    }
+                }
                 const result = runtime.wake(sessionId)
                 if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
                     result.then(noop, (error) => {

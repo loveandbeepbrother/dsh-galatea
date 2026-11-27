@@ -13,6 +13,7 @@
  * @module @loveandbeepbrother/dsh-galatea/external
  */
 
+import { describeError } from '../executor/errors.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -100,7 +101,7 @@ export async function apply(ctx, config) {
                     const payload = await request.json()
                     return json(200, bridgeConfig(String(payload?.name ?? '')))
                 } catch (error) {
-                    return json(400, { error: error?.message ?? String(error) })
+                    return json(400, { error: describeError(error) })
                 }
             },
         })
@@ -127,7 +128,11 @@ export async function apply(ctx, config) {
             const body = String(args?.text ?? '').trim()
             if (body === '') throw new Error('text 不能为空')
             const key = `external-${who.name}-${randomUUID()}`
-            const result = await core.deliver(String(args?.to ?? 'hub'), { key, text: body, source: { kind: SAY_SOURCE, key }, speaker: { kind: 'external', name: who.name }, link: key })
+            const to = String(args?.to ?? 'hub')
+            // 接群的会话里，外部调用方开的轮回复不进群：开头写明，它要让用户看到就自己发。
+            const group = core.exits.servedBy(to).some(item => item.as === 'group')
+            const text = group ? `（这一轮的回复不发到你接的群里；要让用户在群里看到，用 assistant_channel_send。）\n${body}` : body
+            const result = await core.deliver(to, { key, text, source: { kind: SAY_SOURCE, key }, speaker: { kind: 'external', name: who.name }, link: key })
             return JSON.stringify({ status: result.status, ...result.reason === undefined ? {} : { reason: result.reason }, link: key }, null, 1)
         },
     }), { effect: 'write', allow: granted })

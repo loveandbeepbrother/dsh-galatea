@@ -8,7 +8,7 @@
 
 给 DeepSeek Harness（DSH）装上一个长期陪着你的助手：记得你说过的事，有自己稳定的性格，在手机上也能找到它。
 
-> **预览版（四个包都是 0.1.0-preview.4）。** 只在 Windows、单用户、DSH 0.2.2-rc.1 上验证过。这是我们的一次尝试，还很粗糙，欢迎指正。
+> **预览版（七个包都是 0.1.0-preview.5）。** 只在 Windows、单用户、DSH 0.2.2-rc.5 上验证过。这是我们的一次尝试，还很粗糙，欢迎指正。
 
 English summary: [below](#english).
 
@@ -36,7 +36,7 @@ English summary: [below](#english).
 
 ## 快速开始
 
-**准备：** DSH 0.2.2-rc.1 或之后的 0.2.x（0.2.1 系列不行，见下面的要求）。想用 Agent SDK 执行方的，本机先装好 Claude Code，并在执行方的配置里选好登录方式（推荐 API key，见[执行方的说明](agent-sdk/)）。
+**准备：** DSH 0.2.2-rc.5 或之后的 0.2.x（0.2.1 系列不行，见下面的要求）。想用 Agent SDK 执行方的，本机先装好 Claude Code，并在执行方的配置里选好登录方式（推荐 API key，见[执行方的说明](agent-sdk/)）。
 
 1. **安装。** 用命令行装进你在用的 profile（桌面版用桌面安装自带的 `dsh` 命令，profile 写 `desktop`）：
 
@@ -54,7 +54,7 @@ English summary: [below](#english).
 
 ## 常见问题
 
-**要不要全装？** 不用。只装框架就能用；另外三个包按需要加，关掉哪一个，其余照常。
+**要不要全装？** 不用。只装框架就能用；另外六个包按需要加，关掉哪一个，其余照常。
 
 **数据在哪里？** 人格、认知、记忆、便签都是内容库里的普通文件，可以直接打开看、直接改；装了 git 时每次改动都会留痕，可以回退。会话记录和经历库在 DSH 自己的数据目录（DSH home）。备份或换电脑，复制这两处就行。
 
@@ -74,8 +74,11 @@ English summary: [below](#english).
 | [`@loveandbeepbrother/dsh-galatea-agent-sdk`](agent-sdk/) | 经官方的 Claude Agent SDK 让会话跑在本机的 Claude Code 上；登录方式要在配置里选（推荐 API key） | 用 Agent SDK 时 |
 | [`@loveandbeepbrother/dsh-galatea-channels`](message-channels/) | 经 QQ 官方机器人、微信和助手说话；渠道是出口的一种实现，可以换成别的渠道插件 | 可选 |
 | [`@loveandbeepbrother/dsh-galatea-project-tasks`](project-tasks/) | 中枢把任务派给 DSH 项目里的会话，做完把报告交回中枢验收 | 可选 |
+| [`@loveandbeepbrother/dsh-galatea-delegate`](delegate/) | 把写清了规格的活交给另一个模型去做（写代码、跑命令、出复核意见），做完把结果交回派活的会话 | 可选 |
+| [`@loveandbeepbrother/dsh-galatea-team`](team/) | 一组分工协作的角色，用来并行推进一个复杂项目；每个角色有自己的人格、记忆和便签 | 可选 |
+| [`@loveandbeepbrother/dsh-galatea-cli`](cli/) | 经命令行的编码代理跑会话，现在支持 Google 的 agy（Antigravity CLI） | 可选 |
 
-框架本身就能用：会话跑在 DSH 原生的模型上，上下文、记忆、后台思考都照常。另外三个都是可选的，各自经框架的接口接进来，关掉或换掉哪一个，框架照样成立。
+框架本身就能用：会话跑在 DSH 原生的模型上，上下文、记忆、后台思考都照常。另外六个都是可选的，各自经框架的接口接进来，关掉或换掉哪一个，框架照样成立。
 
 别的聊天软件可以写成插件，经渠道包的 `registerPlatform` 接进来；群也要靠这样接进来、支持群的平台。详见[渠道包的说明](message-channels/)。
 
@@ -83,7 +86,7 @@ English summary: [below](#english).
 
 ## 要求
 
-- DeepSeek Harness 0.2.2-rc.1 或之后的 0.2.x（不含 0.3 的预发布版），在 0.2.2-rc.1 上验证过。0.2.1 系列不行。Node 24.9 以上（DSH 0.2.2 本身的要求），桌面版自带。
+- DeepSeek Harness 0.2.2-rc.5 或之后的 0.2.x（不含 0.3 的预发布版），在官方 npm 的 0.2.2-rc.5 上验证过。0.2.1 系列不行。Node 24.9 以上（DSH 0.2.2 本身的要求），桌面版自带。
 - git：内容库（人格、认知、记忆）每次写入都提交一次，可以回看、回退。没有 git 也能用，只是不留痕，第一次写入时会报一条。
 - 用 Agent SDK 执行方时：本机装好 Claude Code，并在执行方的配置里写 `auth`：`api-key`（推荐，在 `env` 里给 `ANTHROPIC_API_KEY`），或 `existing-login`（用本机 Claude Code 已有的登录，请自己确认你的账号条款允许）。没写时执行方的每一轮都会失败并写明怎么改。执行方带着官方的 Claude Agent SDK。
 
@@ -98,8 +101,8 @@ dsh plugin --profile web add @loveandbeepbrother/dsh-galatea
 # 框架 + Agent SDK 执行方
 dsh plugin --profile web add @loveandbeepbrother/dsh-galatea @loveandbeepbrother/dsh-galatea-agent-sdk
 
-# 四个都装
-dsh plugin --profile web add @loveandbeepbrother/dsh-galatea @loveandbeepbrother/dsh-galatea-agent-sdk @loveandbeepbrother/dsh-galatea-channels @loveandbeepbrother/dsh-galatea-project-tasks
+# 七个都装
+dsh plugin --profile web add @loveandbeepbrother/dsh-galatea @loveandbeepbrother/dsh-galatea-agent-sdk @loveandbeepbrother/dsh-galatea-channels @loveandbeepbrother/dsh-galatea-project-tasks @loveandbeepbrother/dsh-galatea-delegate @loveandbeepbrother/dsh-galatea-team @loveandbeepbrother/dsh-galatea-cli
 ```
 
 `--profile` 写你在用的 profile。桌面版的 `desktop` profile 由桌面应用管理，要用桌面安装自带的 `dsh` 命令。装完重启 DSH。
@@ -188,14 +191,15 @@ Codex CLI 暂时不能作执行方跑会话；它可以作外部客户端，用�
 
 上下文和记忆是这个框架的核心，也是我们觉得做得最不够的地方。每条的来龙去脉和我们的想法见[设计说明](docs/design.md#还没做好的以及我们怎么想)。
 
-- **记得住，不等于想得起来。** 每段对话开头只放人格、长期认知、常驻记忆和记忆目录；便签、记忆正文和经历要助手自己想到去查。用得越久，该想起来却没想起来的情况越多。现在问题类型的消息，程序会要求中枢先搜一次（只有 Agent SDK 执行方），回放里有帮助但不多。
+- **记得住，不等于想得起来。** 每段对话开头只放人格、长期认知、常驻记忆和记忆目录；便签、记忆正文和经历要助手自己想到去查。用得越久，该想起来却没想起来的情况越多。现在问题类型的消息，程序会要求中枢先搜一次（只有 Agent SDK 执行方），回放里有帮助但不多。中枢的回复里有说现状的话（还没做、已部署、看不出……），发出前程序会拦一下，要它逐句查过再发（也只有 Agent SDK 执行方），效果要用一段时间的记录再看。
 - **知识放错了层，就等于丢了。** 放在哪一层是助手当时判断的，"一个事实只放一处"还只是约定，没有程序把关。
 - **交接靠中枢自己判断。** 什么时候换新对话、交接写什么由中枢定；写漏了什么，事后才会发现。
 - **现在还是一个中枢在路由一切。** 面向人是对的；执行上项目一大，进度细节都堆在中枢那里，它就成了瓶颈。
-- 一轮因为网络中断失败以后，带着的输入会交给下一轮，但不会自己再开一轮。
+- 网络中断时，Agent SDK 执行方会等着重试这一轮（默认最长约 6 小时）；重试用完后，没答的话等下一次触发再一起答，不会自己再开一轮。
 - 外部调用方的登记还没有设置页，要在浏览器控制台调接口。
 - 每个会话固定带的说明（渠道约定、角色说明、工具用法）每一轮都占上下文，还没有系统地压缩过。
 - 预览版，只在 Windows、单用户上验证过；面向模型的说明和工具描述以中文为主。
+- 在官方 npm 的 DSH 0.2.2-rc.5 上有 8 条行为差异，比如助手收尾时才到的插话可能接进当前轮，原生子代理收到的第一份任务作者显示为未知，Windows 上 Team 的原生成员不开轮。逐条见[框架说明](framework/README.md#在官方-dsh-上的差异)。
 
 ## 开发与测试
 
@@ -214,11 +218,10 @@ node test-support/run-tests.mjs               # 全部；或者写包的目录�
 大致的先后，会随使用中的发现调整；每一条的想法见[设计说明](docs/design.md#后续演进)：
 
 1. **召回**：回复前按草稿里的断言核对，补查询那一头。回放的结果见设计说明。
-2. **网络中断恢复后自动补开一轮**，不用等下一条消息。
-3. **条目按使用频率调整所在的层。**
-4. **项目任务往"项目自己盯进度、小组加任务板"的方向演进**，建立在 DSH 已有的智能体团队和任务板之上。
-5. **压缩各会话固定带的说明。**
-6. **外部调用方登记的设置页**，不用再开浏览器控制台。
+2. **条目按使用频率调整所在的层。**
+3. **项目任务往"项目自己盯进度、小组加任务板"的方向演进**，建立在 DSH 已有的智能体团队和任务板之上。
+4. **压缩各会话固定带的说明。**
+5. **外部调用方登记的设置页**，不用再开浏览器控制台。
 
 ## 许可
 
@@ -233,7 +236,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 **Galatea** gives DeepSeek Harness (DSH) an assistant that stays with you for the long run: it remembers what you have told it, keeps a stable character, and is there on your phone too.
 
-> **Preview (all four packages are 0.1.0-preview.4).** Tested only on Windows, single user, DSH 0.2.2-rc.1. This is an experiment and still rough; feedback is welcome.
+> **Preview (all seven packages are 0.1.0-preview.5).** Tested only on Windows, single user, DSH 0.2.2-rc.5. This is an experiment and still rough; feedback is welcome.
 
 ### What it does for you
 
@@ -253,7 +256,7 @@ One more layer is not in the picture: **standing memory**, the long-lasting fact
 
 ### Quick start
 
-**Before you start:** DSH 0.2.2-rc.1 or a later 0.2.x (the 0.2.1 line does not work). To use the Agent SDK executor, install Claude Code and choose an auth mode in the executor's config (an API key is recommended; see [the executor's README](agent-sdk/)).
+**Before you start:** DSH 0.2.2-rc.5 or a later 0.2.x (the 0.2.1 line does not work). To use the Agent SDK executor, install Claude Code and choose an auth mode in the executor's config (an API key is recommended; see [the executor's README](agent-sdk/)).
 
 1. **Install** into the profile you use (on the desktop app, use the `dsh` command that ships with it and the `desktop` profile):
 
@@ -279,7 +282,7 @@ The Codex CLI cannot run sessions as an executor yet; it can connect as an exter
 
 ### FAQ
 
-**Do I need all four packages?** No. The framework works on its own; add the other three as you need them, and turning any of them off leaves the rest working.
+**Do I need all seven packages?** No. The framework works on its own; add the other six as you need them, and turning any of them off leaves the rest working.
 
 **Where is my data?** Persona, cognition, memories and notes are plain files in the content library: open them, edit them; with git installed every change is committed and can be rolled back. Conversation records and the experience archive are in DSH's own data directory (DSH home). To back up or move to another machine, copy those two places.
 
@@ -289,9 +292,11 @@ The Codex CLI cannot run sessions as an executor yet; it can connect as an exter
 
 ### Known limitations and roadmap
 
-**Known limitations.** Context and memory are the core of this framework and also where we think it falls shortest (details, in Chinese: [docs/design.md](docs/design.md)). Remembering is not recalling: each conversation opens with the persona, long-term cognition, standing memory and the memory index only, and the assistant has to think of looking up notes, memory bodies and past experience itself. For question-like messages a program now makes the hub search first (Agent SDK executor only); in our replays this helped, but not by much. Which layer a piece of knowledge lands in is the assistant's own call, with no program checking it. Handoffs between conversations rely on the hub's judgement. One hub still routes everything, so progress details pile up there. A turn that fails on a network outage passes its input to the next turn but does not start one by itself. Registering an outside CLI still needs the browser console. The fixed instructions each session carries have not been compressed systematically. Preview release, tested on Windows only; prompts and tool descriptions are mostly in Chinese.
+**Known limitations.** Context and memory are the core of this framework and also where we think it falls shortest (details, in Chinese: [docs/design.md](docs/design.md)). Remembering is not recalling: each conversation opens with the persona, long-term cognition, standing memory and the memory index only, and the assistant has to think of looking up notes, memory bodies and past experience itself. For question-like messages a program now makes the hub search first (Agent SDK executor only); in our replays this helped, but not by much. When the hub's reply makes claims about the current state (not done yet, deployed, cannot tell…), the program stops it before sending and asks it to check each sentence one by one (Agent SDK executor only); the effect needs to be judged from records collected over time. Which layer a piece of knowledge lands in is the assistant's own call, with no program checking it. Handoffs between conversations rely on the hub's judgement. One hub still routes everything, so progress details pile up there. During a network outage the Agent SDK executor keeps retrying the turn (about 6 hours by default); once the retries run out, unanswered input waits for the next trigger and is answered then, without a turn starting by itself. Registering an outside CLI still needs the browser console. The fixed instructions each session carries have not been compressed systematically. Preview release, tested on Windows only; prompts and tool descriptions are mostly in Chinese.
 
-**Roadmap**, roughly in this order and open to change: recall (checking the claims in a draft before replying, and better queries; replay results are in the design doc); start a new turn automatically after a network outage; entries moving between layers by how often they are used; project tasks that track their own progress, moving towards teams plus a task board on top of DSH's agent teams; compressing the fixed per-session instructions; a settings page for registering outside callers.
+**On the official DSH.** On the official npm DSH 0.2.2-rc.5 there are 8 behavior differences: for example, an interjection that arrives as the assistant is finishing may be taken into the current turn, the first task a native subagent receives shows an unknown author, and native Team members on Windows do not start turns. Each is listed in the framework README (in Chinese): [在官方 DSH 上的差异](framework/README.md#在官方-dsh-上的差异).
+
+**Roadmap**, roughly in this order and open to change: recall (checking the claims in a draft before replying, and better queries; replay results are in the design doc); entries moving between layers by how often they are used; project tasks that track their own progress, moving towards teams plus a task board on top of DSH's agent teams; compressing the fixed per-session instructions; a settings page for registering outside callers.
 
 Galatea is an experiment in the "long-term" and "personal" directions; it is still rough and some of it may be wrong. Feedback and discussion are welcome.
 

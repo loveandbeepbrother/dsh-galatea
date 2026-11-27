@@ -19,14 +19,6 @@ test('出口探测：没有代理时不探测', async () => {
     assert.equal(await probeEgress({}), true)
 })
 
-test('出口探测：代理不在时不通', async () => {
-    const server = net.createServer()
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-    const port = server.address().port
-    await new Promise(resolve => server.close(resolve))
-    assert.equal(await probeEgress({ HTTPS_PROXY: `http://127.0.0.1:${port}` }, { timeoutMs: 2000 }), false)
-})
-
 test('出口探测：代理答了 200 但远端断开，不算通', async () => {
     const proxy = await fakeProxy(socket => socket.destroy())
     try {

@@ -28,6 +28,7 @@ function minutesOf(clock) {
 /**
  * 配置里的时区：不给就用本机时区；给了不认识的名字直接报错，不悄悄退回本机时区。
  */
+import { describeError } from '../executor/errors.js'
 export function resolveTimezone(timezone) {
     if (timezone === undefined || timezone === null || timezone === '') return Intl.DateTimeFormat().resolvedOptions().timeZone
     try {
@@ -105,7 +106,7 @@ export function createExits({ report }) {
             try {
                 list = exit.sessions() ?? []
             } catch (error) {
-                report('core/exit-sessions-failed', { text: `出口 ${exit.id} 交不出它接的会话（${error?.message ?? error}），这次当它没接` })
+                report('core/exit-sessions-failed', { text: `出口 ${exit.id} 交不出它接的会话（${describeError(error)}），这次当它没接` })
                 continue
             }
             for (const item of list) {
@@ -147,7 +148,7 @@ export function createExits({ report }) {
         try {
             result = await exit.notify({ sessionIds: mine, key, text, ...at === undefined ? {} : { at } })
         } catch (error) {
-            const reason = `出口 ${exit.id} 出错（${error?.message ?? error}）`
+            const reason = `出口 ${exit.id} 出错（${describeError(error)}）`
             undeliverable(reason, { exit: exit.id })
             return { status: 'failed', exit: exit.id, reason }
         }
@@ -172,7 +173,7 @@ export function createExits({ report }) {
                 else sends.push(...got)
             } catch (error) {
                 unread = true
-                report('core/exit-sends-failed', { text: `出口 ${exit.id} 交不出中途发送（${error?.message ?? error}）`, data: { subject: exit.id } })
+                report('core/exit-sends-failed', { text: `出口 ${exit.id} 交不出中途发送（${describeError(error)}）`, data: { subject: exit.id } })
             }
         }
         return { sends: sends.sort((left, right) => left.at - right.at), unread }

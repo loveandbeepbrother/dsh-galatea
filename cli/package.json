@@ -1,0 +1,81 @@
+{
+    "name": "@loveandbeepbrother/dsh-galatea-cli",
+    "version": "0.1.0-preview.5",
+    "description": "Galatea executor for command-line coding agents (Google's agy for now): runs DSH sessions through a per-turn CLI process with its own config directory, DSH hooks and tools, and a local model forwarder that keeps the API key out of the CLI. 经命令行编码代理跑 DSH 会话。",
+    "keywords": [
+        "dsh-plugin",
+        "dsh",
+        "deepseek-harness",
+        "agy",
+        "galatea"
+    ],
+    "license": "MIT",
+    "homepage": "https://github.com/loveandbeepbrother/dsh-galatea/tree/main/cli#readme",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/loveandbeepbrother/dsh-galatea.git",
+        "directory": "cli"
+    },
+    "bugs": {
+        "url": "https://github.com/loveandbeepbrother/dsh-galatea/issues"
+    },
+    "type": "module",
+    "main": "./index.js",
+    "exports": {
+        ".": "./index.js",
+        "./package.json": "./package.json"
+    },
+    "files": [
+        "index.js",
+        "adapter.js",
+        "config.js",
+        "store.js",
+        "run.js",
+        "capacity.js",
+        "prompt.js",
+        "forward.js",
+        "version.js",
+        "hook.mjs",
+        "agy/events.js",
+        "agy/failure.js",
+        "agy/home.js",
+        "agy/hooks.js",
+        "agy/tools.js",
+        "cordis.patch.yml",
+        "README.md",
+        "LICENSE"
+    ],
+    "engines": {
+        "node": ">=24.9.0",
+        "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+    },
+    "dsh": {
+        "bundle": {
+            "patch": "./cordis.patch.yml"
+        }
+    },
+    "scripts": {
+        "test": "node --test test/*.test.mjs"
+    },
+    "dependencies": {
+        "zod": "4.4.3"
+    },
+    "devDependencies": {
+        "@deepseek-ai/cordis": ">=4.0.5",
+        "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/schemastery": ">=3.18.5"
+    },
+    "peerDependencies": {
+        "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.5 <0.2.0",
+        "@deepseek-ai/cordis": ">=4.0.5",
+        "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.5 <0.3.0-0",
+        "@deepseek-ai/schemastery": ">=3.18.5"
+    },
+    "publishConfig": {
+        "access": "public"
+    }
+}

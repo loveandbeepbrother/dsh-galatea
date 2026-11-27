@@ -17,11 +17,12 @@
  * @module @loveandbeepbrother/dsh-galatea/core/content
  */
 
+import { describeError } from '../executor/errors.js'
 import { spawn, execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 
 const IGNORED = ['*.lock', '*.tmp', '.mind-framework-*.tmp', 'workspace/', '*.bak-*']
 const GIT_TIMEOUT_MS = 30_000
@@ -123,7 +124,21 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
         return new Promise((resolve, reject) => {
             let child
             try {
-                child = spawn(gitCommand, ['-C', base, '-c', `user.name=${authorName}`, '-c', 'user.email=assistant@mind-framework.local', ...args], { windowsHide: true })
+                let env = process.env
+                if (args[0] !== 'init') {
+                    // Git 按真实路径查找仓库；链接的字面父目录和真实父目录都设 ceiling，自己的 .git 消失时不借用外层仓库。
+                    const ceilings = new Set([dirname(base)])
+                    try {
+                        ceilings.add(dirname(realpathSync.native(base)))
+                    } catch {
+                        // 目录尚不存在或无法解析时，仍保留字面父目录这道边界。
+                    }
+                    env = {
+                        ...process.env,
+                        GIT_CEILING_DIRECTORIES: [process.env.GIT_CEILING_DIRECTORIES, ...ceilings].filter(Boolean).join(delimiter),
+                    }
+                }
+                child = spawn(gitCommand, ['-C', base, '-c', `user.name=${authorName}`, '-c', 'user.email=assistant@mind-framework.local', ...args], { windowsHide: true, env })
             } catch (error) {
                 reject(error)
                 return
@@ -182,7 +197,13 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
         if (repository !== undefined) return repository
         try {
             await mkdir(base, { recursive: true })
-            if (!existsSync(join(base, '.git'))) {
+            let ownRepository = false
+            if (existsSync(join(base, '.git'))) {
+                const found = await runGit(['rev-parse', '--show-prefix'], { allowFailure: true })
+                // Git 自己按真实路径判断仓库根：前缀为空就是内容库根，不另算一遍路径来比较。
+                ownRepository = found.code === 0 && found.stdout.trim() === ''
+            }
+            if (!ownRepository) {
                 await runGit(['init', '-q', '-b', 'main'])
                 if (!existsSync(join(base, '.gitignore'))) await writeFile(join(base, '.gitignore'), `${IGNORED.join('\n')}\n`, 'utf8')
                 // 起步模板只在第一次建成仓库时写，已经有的文件不碰。
@@ -206,7 +227,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             }
             repository = { ok: true }
         } catch (error) {
-            repository = { ok: false, why: error?.gitMissing ? '找不到 Git' : (error?.message ?? String(error)) }
+            repository = { ok: false, why: error?.gitMissing ? '找不到 Git' : (describeError(error)) }
         }
         return repository
     }
@@ -327,7 +348,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             if (after !== before && after !== null) return { hashes, commit: after.slice(0, 12) }
             await restore(originals)
             await git(['reset', '-q', '--', ...paths], { allowFailure: true }).catch(() => {})
-            throw new Error(`内容库提交失败，文件已退回写入前的样子（${error?.message ?? error}）`, { cause: error })
+            throw new Error(`内容库提交失败，文件已退回写入前的样子（${describeError(error)}）`, { cause: error })
         }
         const after = await head()
         return { hashes, ...after !== null && after !== before ? { commit: after.slice(0, 12) } : {} }

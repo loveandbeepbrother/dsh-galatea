@@ -82,6 +82,86 @@ test('工具：搜索给出版本和行号；更新、删除要带版本；每�
     assert.equal(commits(), before + 1, '被拒的写入不动文件、不提交')
 })
 
+test('便签按片段改：edit 只动这一条、别的条不变；old 在别的条也出现也算这一条；对不上的整批拒、文件不动', async (t) => {
+    const h = await makeHarness(t)
+    const content = h.coreConfig.contentDirectory
+    await mkdir(content, { recursive: true })
+    await mkdir(join(content, 'notes'), { recursive: true })
+    await writeFile(join(content, 'notes', 'hub.md'), `# 便签\n\n## ${A}\n\n甲句。乙句。\n\n## ${B}\n\n丙句。甲句。\n`)
+    const fiber = await h.ctx.plugin(MemoryModule, {})
+    t.after(() => fiber.dispose())
+    await h.createSession('main')
+    await h.ctx.core.sessions.setHub('main', { by: { kind: 'program', plugin: 'test' } })
+    const endpoint = await h.ctx.core.toolEndpoint.open('main')
+    const call = async (name, args) => {
+        const response = await fetch(endpoint.url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        const body = JSON.parse(await response.text())
+        const text = body.result.content[0].text
+        return body.result.isError ? { error: text } : JSON.parse(text)
+    }
+
+    const first = await call('assistant_note_write', { action: 'edit', noteId: A, edits: [{ old: '乙句', new: '乙句（改）' }] })
+    assert.equal(first.noteId, A)
+    let file = await readFile(join(content, 'notes', 'hub.md'), 'utf8')
+    assert.match(file, /乙句（改）/)
+    assert.match(file, /丙句。甲句。/, '别的条不变')
+
+    const third = await call('assistant_note_write', { action: 'edit', noteId: A, edits: [{ old: '甲句', new: '甲句（改）' }] })
+    assert.equal(third.noteId, A)
+    file = await readFile(join(content, 'notes', 'hub.md'), 'utf8')
+    assert.match(file, /甲句（改）。乙句（改）。/)
+    assert.match(file, /丙句。甲句。/, 'B 里的甲句不动')
+
+    const before = await readFile(join(content, 'notes', 'hub.md'), 'utf8')
+    const rejected = await call('assistant_note_write', { action: 'edit', noteId: A, edits: [{ old: '不存在的句子', new: 'x' }] })
+    assert.match(rejected.error, /第 1 条的 old 在当前文本里找不到/)
+    assert.match(rejected.error, /当前版本是 [0-9a-f]{64}/)
+    assert.match(rejected.error, /甲句（改）。乙句（改）。/)
+    assert.equal(await readFile(join(content, 'notes', 'hub.md'), 'utf8'), before, '对不上不动文件')
+})
+
+test('便签 edit 不看整本版本；update 仍要整本版本一致', async (t) => {
+    const h = await makeHarness(t)
+    const content = h.coreConfig.contentDirectory
+    await mkdir(content, { recursive: true })
+    await mkdir(join(content, 'notes'), { recursive: true })
+    await writeFile(join(content, 'notes', 'hub.md'), `# 便签\n\n## ${A}\n\n甲的正文。\n\n## ${B}\n\n乙的正文。\n`)
+    const fiber = await h.ctx.plugin(MemoryModule, {})
+    t.after(() => fiber.dispose())
+    await h.createSession('main')
+    await h.ctx.core.sessions.setHub('main', { by: { kind: 'program', plugin: 'test' } })
+    const endpoint = await h.ctx.core.toolEndpoint.open('main')
+    const call = async (name, args) => {
+        const response = await fetch(endpoint.url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        const body = JSON.parse(await response.text())
+        const text = body.result.content[0].text
+        return body.result.isError ? { error: text } : JSON.parse(text)
+    }
+
+    const found = await call('assistant_notes_search', { query: '甲' })
+    const oldHash = found.fileHash
+    await call('assistant_note_write', { action: 'edit', noteId: B, edits: [{ old: '乙的正文', new: '乙的正文（改）' }] })
+    const edited = await call('assistant_note_write', { action: 'edit', noteId: A, fileHash: oldHash, edits: [{ old: '甲的正文', new: '甲的正文（改）' }] })
+    assert.equal(edited.noteId, A)
+    let file = await readFile(join(content, 'notes', 'hub.md'), 'utf8')
+    assert.match(file, /甲的正文（改）/)
+    assert.match(file, /乙的正文（改）/)
+
+    const current = await call('assistant_notes_search', { query: '甲' })
+    const hashBefore = current.fileHash
+    await call('assistant_note_write', { action: 'edit', noteId: A, edits: [{ old: '甲的正文（改）', new: '甲的正文（再改）' }] })
+    const rejected = await call('assistant_note_write', { action: 'update', noteId: A, body: 'x', fileHash: hashBefore })
+    assert.match(rejected.error, /已经变了/, 'update 仍要整本版本一致')
+})
+
 test('便签的时间：创建从编号里解出来；最后修改取它那几行的最后一次提交；有没提交的改动时取文件修改时间并写明', async (t) => {
     const h = await makeHarness(t, { coreConfig: { timezone: 'Asia/Shanghai' } })
     const content = h.coreConfig.contentDirectory
@@ -138,32 +218,6 @@ test('篇幅上限：超了照样写入，返回值写明字数和上限；装�
     assert.ok(stored.includes('很长的一条'), '照样写入')
     const [line] = await contributed.get('便签')()
     assert.match(line, /超出上限 120 字/)
-})
-
-test('以前根下的 notes.md：启动时挪成中枢那一本，一次提交；两边都有时不动', async (t) => {
-    const h = await makeHarness(t)
-    const content = h.coreConfig.contentDirectory
-    await mkdir(content, { recursive: true })
-    await writeFile(join(content, 'notes.md'), SAMPLE)
-    const fiber = await h.ctx.plugin(MemoryModule, {})
-    t.after(() => fiber.dispose())
-    await waitForNotes(h, A)
-    assert.equal(await readFile(join(content, 'notes', 'hub.md'), 'utf8'), SAMPLE)
-    await assert.rejects(readFile(join(content, 'notes.md'), 'utf8'), { code: 'ENOENT' })
-    assert.match(execFileSync('git', ['-C', content, 'log', '-1', '--format=%s'], { encoding: 'utf8' }), /便签挪到 notes\/hub\.md/)
-})
-
-test('两边都有时不动：中枢那本已经有了，根下的 notes.md 留着', async (t) => {
-    const h = await makeHarness(t)
-    const content = h.coreConfig.contentDirectory
-    await mkdir(join(content, 'notes'), { recursive: true })
-    await writeFile(join(content, 'notes.md'), '# 便签\n')
-    await writeFile(join(content, 'notes', 'hub.md'), SAMPLE)
-    const fiber = await h.ctx.plugin(MemoryModule, {})
-    t.after(() => fiber.dispose())
-    await waitForNotes(h, A)
-    assert.equal(await readFile(join(content, 'notes.md'), 'utf8'), '# 便签\n')
-    assert.equal(await readFile(join(content, 'notes', 'hub.md'), 'utf8'), SAMPLE)
 })
 
 test('篇幅提醒按本算：每本超了各交一行，写明是哪一本', async (t) => {

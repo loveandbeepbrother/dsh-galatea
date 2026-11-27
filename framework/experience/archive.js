@@ -14,6 +14,7 @@
  * @module @loveandbeepbrother/dsh-galatea/experience/archive
  */
 
+import { describeError } from '../executor/errors.js'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -85,6 +86,30 @@ create table if not exists usage (
     first_at integer not null,
     primary key (source, ref, role)
 ) without rowid;
+create table if not exists reply_checks (
+    id text primary key,
+    session_id text not null,
+    at integer not null,
+    origin text not null,
+    source text not null,
+    triggered integer not null,
+    words text not null,
+    draft text,
+    draft_chars integer not null,
+    blocks text not null,
+    tool_calls text not null,
+    final text,
+    outcome text not null,
+    duration_ms integer not null,
+    usage text,
+    ok integer not null,
+    error text,
+    search_first integer not null default 0,
+    mid_sends integer not null default 0,
+    mid_sends_hit integer not null default 0,
+    context_tokens integer
+);
+create index if not exists reply_checks_at on reply_checks(at);
 `
 
 /** 参与向量的角色：说的话与发出的消息；标记与系统转交不算。 */
@@ -136,16 +161,20 @@ export function openArchive(path) {
             kind = :kind, text = :text, link = :link, party = :party, model = :model, turn = :turn, tkey = :tkey, hash = :hash,
             vhash = :vhash where id = :id`),
         scopeIds: db.prepare('select id from entries where session_id = ? and origin = ? and tie >= ?'),
+        dshRows: db.prepare("select id, at, tie from entries where session_id = ? and origin = 'dsh-events' order by tie, id"),
+        dshOps: db.prepare("select id, at, tie from ops where session_id = ? and origin = 'dsh-events' order by tie, id"),
         remove: db.prepare('delete from entries where id = ?'),
         putOp: db.prepare(`insert into ops (id, session_id, origin, at, tie, tool, detail, link) values (?, ?, ?, ?, ?, ?, ?, ?)
             on conflict(id) do update set at = excluded.at, tie = excluded.tie, tool = excluded.tool, detail = excluded.detail, link = excluded.link`),
         removeOps: db.prepare('delete from ops where session_id = ? and origin = ? and tie >= ?'),
         retitle: db.prepare('update entries set title = ? where session_id = ? and (title is null or title <> ?)'),
         cursor: db.prepare('select value from cursors where key = ?'),
+        cursorsLike: db.prepare('select key, value from cursors where key like ?'),
         setCursor: db.prepare('insert into cursors (key, value) values (?, ?) on conflict(key) do update set value = excluded.value'),
-        clearCursors: db.prepare("delete from cursors where key like 'v2:%'"),
         after: db.prepare(`select * from entries where session_id = :session and (at, tie, id) > (:at, :tie, :id)
             order by at, tie, id limit :limit`),
+        laterContent: db.prepare(`select * from entries where session_id = :session and (at, tie, id) > (:at, :tie, :id)
+            and kind not in ${NOT_INPUT} order by at, tie, id limit :limit`),
         before: db.prepare(`select * from entries where session_id = :session and (at, tie, id) < (:at, :tie, :id)
             order by at desc, tie desc, id desc limit :limit`),
         position: db.prepare(`select count(*) as n from entries where session_id = :session and (at, tie, id) <= (:at, :tie, :id)`),
@@ -255,16 +284,17 @@ export function openArchive(path) {
      * 一个来源的若干条目与操作一次写入。
      * @param scope - `{ source, sessionId, origin, title?, place?, replaceFrom? }`；给了 `replaceFrom` 时，同一会话、同一来源中
      *   `tie >= replaceFrom` 而这次没有给出的条目与操作删掉（重新解析进行中的一段时，旧的“回复”可能已变成过程说明）。
+     * @param options.keep - 冻结的编号集合；收藏的条目视同冻结，避免替换或重收时改写、删除收藏所引用的内容。
      * @returns `{ changed, rejected }`：有变化的条目数、被拒收的（编号重复）说明。
      */
-    function write(scope, entries, ops = []) {
+    function write(scope, entries, ops = [], { keep = new Set() } = {}) {
         return transaction(() => {
             let changed = 0
             const rejected = []
             if (scope.replaceFrom !== undefined) {
-                const keep = new Set(entries.map(entry => entry.id))
+                const keepBatch = new Set(entries.map(entry => entry.id))
                 for (const { id } of statements.scopeIds.all(scope.sessionId, scope.origin, scope.replaceFrom)) {
-                    if (!keep.has(id)) {
+                    if (!keep.has(id) && !keepBatch.has(id)) {
                         statements.remove.run(id)
                         statements.removeVector.run(id)
                         removed.push(id)
@@ -274,11 +304,12 @@ export function openArchive(path) {
                 statements.removeOps.run(scope.sessionId, scope.origin, scope.replaceFrom)
             }
             for (const entry of entries) {
+                if (keep.has(entry.id)) continue
                 try {
                     if (put(entry, scope)) changed++
                 } catch (error) {
                     if (error?.code !== 'EXPERIENCE_DUPLICATE_ID') throw error
-                    rejected.push(error.message)
+                    rejected.push(describeError(error))
                 }
             }
             for (const op of ops) statements.putOp.run(op.id, scope.sessionId, scope.origin, op.at, op.tie ?? 0, op.tool, op.detail ?? '', op.link ?? null)
@@ -389,9 +420,36 @@ export function openArchive(path) {
         usedRefs: (source, roles = null) => new Set(usage({ sources: [source], roles, limit: Number.MAX_SAFE_INTEGER }).map(row => row.ref)),
         /** 统计从什么时候开始记（最早一条的时刻），还没有记录时是 `null`。 */
         usageSince: () => db.prepare('select min(first_at) as at from usage').get()?.at ?? null,
+        /** 回复前核对断言的一轮记录（字段见 search/check.js）。重建经历库不清它。 */
+        putCheck: row => db.prepare(`insert or replace into reply_checks (id, session_id, at, origin, source, triggered, words, draft, draft_chars, blocks, tool_calls,
+            final, outcome, duration_ms, usage, ok, error, search_first, mid_sends, mid_sends_hit, context_tokens)
+            values (:id, :session_id, :at, :origin, :source, :triggered, :words, :draft, :draft_chars, :blocks, :tool_calls,
+            :final, :outcome, :duration_ms, :usage, :ok, :error, :search_first, :mid_sends, :mid_sends_hit, :context_tokens)`).run(row),
+        /** 一段时间的核对记录，按时间先后；`triggered` 给了就只要拦过（1）或没拦（0）的。 */
+        checks: ({ since = 0, until = Number.MAX_SAFE_INTEGER, sessionId = null, triggered = null, outcome = null, limit = 10_000 } = {}) => {
+            const where = ['at >= :since', 'at < :until']
+            const params = { since, until, limit }
+            if (sessionId !== null) {
+                where.push('session_id = :sessionId')
+                params.sessionId = sessionId
+            }
+            if (triggered !== null) {
+                where.push('triggered = :triggered')
+                params.triggered = triggered ? 1 : 0
+            }
+            if (outcome !== null) {
+                where.push('outcome = :outcome')
+                params.outcome = outcome
+            }
+            return db.prepare(`select * from reply_checks where ${where.join(' and ')} order by at limit :limit`).all(params)
+        },
+        check: id => db.prepare('select * from reply_checks where id = ?').get(String(id)),
+        checkCount: () => db.prepare('select count(*) as n from reply_checks').get().n,
         get: id => statements.get.get(id),
         /** 同一会话里这一条之后（不含）的若干条，按顺序。 */
         after: (row, limit) => statements.after.all({ ...key(row), limit }),
+        /** 同 `after`，但跳过标记和渠道的自动提醒：只看对话往前走了没有。 */
+        laterContent: (row, limit) => statements.laterContent.all({ ...key(row), limit }),
         /** 同一会话里这一条之前（不含）的若干条，按顺序（由近到远）。 */
         before: (row, limit) => statements.before.all({ ...key(row), limit }),
         /** 这一条是会话里的第几条（从 1 开始）。 */
@@ -437,19 +495,15 @@ export function openArchive(path) {
         sessionInfo: sessionId => statements.sessionInfo.get(sessionId),
         /** 某条时间线里属于某个来源、`tie` 不小于给定值的条目编号（重算前看会删掉哪些）。 */
         idsFrom: (sessionId, origin, tie) => statements.scopeIds.all(sessionId, origin, tie).map(row => row.id),
+        dshCoordinates: sessionId => ({ entries: statements.dshRows.all(sessionId), ops: statements.dshOps.all(sessionId) }),
         /** 会话标题变化时更新已保存的条目。 */
         retitle: (sessionId, title) => statements.retitle.run(title, sessionId, title),
         cursor: (name) => {
             const row = statements.cursor.get(name)
             return row === undefined ? undefined : JSON.parse(row.value)
         },
+        cursorsLike: pattern => statements.cursorsLike.all(pattern).map(row => ({ key: row.key, value: JSON.parse(row.value) })),
         setCursor: (name, value) => statements.setCursor.run(name, JSON.stringify(value)),
-        /** 从原始来源整体重建：清空条目、操作与收录位置（向量按指纹复用，内容没变的不必重算）。 */
-        reset: () => transaction(() => {
-            removed = []
-            db.exec('delete from entries; delete from ops;')
-            statements.clearCursors.run()
-        }),
         /** 还没有当前向量的条目。 */
         stale: (model, limit) => statements.stale.all(model, limit),
         staleCount: model => statements.stale.all(model, Number.MAX_SAFE_INTEGER).length,

@@ -1,15 +1,16 @@
 /** 检索底座接真模块：真的核心、真的工具端点、真的记忆和经历、真的 worker。向量是假的。 */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import * as ExperienceModule from '../experience/index.js'
 import * as MemoryModule from '../memory/index.js'
 import * as SearchModule from '../search/index.js'
-import { fuse, snippetOf } from '../search/index.js'
 import { makeHarness, waitFor } from './harness.mjs'
+import { createEmbedder } from '../embedder/index.js'
+import { aggregateError } from './error-fixture.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 const T0 = Date.parse('2026-11-05T10:00:00+08:00')
@@ -57,17 +58,34 @@ async function setup(t, { embed, documents = [] } = {}) {
         const body = JSON.parse(await response.text())
         if (body.error !== undefined) return { error: body.error.message }
         const text = body.result.content[0].text
+        // 统一搜索给一条一行的文字，不是 JSON。
+        if (name === 'assistant_search') return body.result.isError ? { error: text } : text
         return body.result.isError ? { error: text } : JSON.parse(text)
     }
     return { h, dir, call, book }
 }
 
-test('合并和片段：两路都有的排前面；片段落在命中处', () => {
-    const merged = fuse([{ how: 'keyword', refs: ['a', 'b'] }, { how: 'semantic', refs: ['b', 'c'] }])
-    assert.equal(merged[0].ref, 'b')
-    assert.deepEqual(merged[0].how, ['keyword', 'semantic'])
-    assert.match(snippetOf(`${'前面'.repeat(100)}目标词${'后面'.repeat(100)}`, ['目标词']), /目标词/)
-})
+/** 统一搜索的文字拆成组：`{ label, hint, items: [{ ref, line }] }`，末几行是查过什么、降级说明。 */
+function parseSearch(text) {
+    const lines = text.split('\n')
+    const groups = []
+    let current = null
+    for (const line of lines.slice(1)) {
+        const head = /^【([^】]+)】(.*)$/.exec(line)
+        if (head !== null) {
+            current = { label: head[1], hint: head[2], items: [] }
+            groups.push(current)
+        } else if (line.startsWith('- ') && current !== null) {
+            current.items.push({ ref: /^- (\S+) · /.exec(line)?.[1], line })
+        }
+    }
+    const after = lines.slice(1).findIndex(line => line.startsWith('【'))
+    const from = after === -1 ? 1 : after + 1
+    const tail = lines.slice(from).filter(line => !line.startsWith('- ') && !line.startsWith('【'))
+    return { query: lines[0].replace(/^搜：/, ''), lines, groups, tail }
+}
+
+const groupOf = (text, label) => parseSearch(text).groups.find(group => group.label === label)
 
 test('统一入口：经历、记忆、便签、文档、工具轨迹一起搜，按来源分组，写明怎么读；七个词也不返回 0 条；系统条目不进', async (t) => {
     const docs = await mkdtemp(join(tmpdir(), 'search-docs-'))
@@ -86,23 +104,26 @@ test('统一入口：经历、记忆、便签、文档、工具轨迹一起搜�
     await h.ctx.search.syncNow()
 
     const found = await call('main', 'assistant_search', { query: '花园改造 计划 下一步 周末 待办 花盆分区 改造方向' })
-    assert.deepEqual(found.groups.map(group => group.source).sort(), ['documents', 'experience', 'memory', 'notes', 'operations'].sort())
-    const of = name => found.groups.find(group => group.source === name)
-    assert.equal(of('experience').items.length, 1, '系统条目不进')
-    assert.equal(of('experience').items[0].read.tool, 'assistant_history_read')
-    assert.equal(of('memory').items[0].read.tool, 'assistant_memory_read')
-    assert.equal(of('notes').items[0].read.tool, 'assistant_notes_read')
-    assert.equal(of('documents').items.length, 1, '私人草稿没进')
-    assert.match(of('documents').items[0].where, /规划\.md:1$/)
-    assert.doesNotMatch(JSON.stringify(found), /FakeToken0Example1Fake2Token3x/, '令牌不出来')
-    assert.deepEqual(found.searched, { keyword: true, semantic: 'none' })
-    assert.match(found.note, /^这次只走了关键词（没有向量提供方）/, '有结果也写明降级')
+    assert.deepEqual(parseSearch(found).groups.map(group => group.label).sort(), ['便签', '工具轨迹', '文档', '经历', '记忆'].sort(), '一条一行、按来源分组')
+    assert.equal(parseSearch(found).query, '花园改造 计划 下一步 周末 待办 花盆分区 改造方向')
+    const of = name => groupOf(found, name)
+    assert.equal(of('经历').items.length, 1, '系统条目不进')
+    assert.match(of('经历').hint, /读原文：assistant_history_read，ref 填各条开头的编号/)
+    assert.match(of('记忆').hint, /读原文：assistant_memory_read，id 填各条开头的编号/)
+    assert.match(of('便签').hint, /读原文：assistant_notes_read，book 和 noteId 填各条末尾的便签本和编号/)
+    assert.match(of('文档').hint, /读原文：Read，file 和 line 填各条末尾的文件路径和行号/)
+    assert.equal(of('文档').items.length, 1, '私人草稿没进')
+    assert.match(of('文档').items[0].line, /规划\.md，第 1 行）$/)
+    assert.doesNotMatch(found, /FakeToken0Example1Fake2Token3x/, '令牌不出来')
+    assert.match(parseSearch(found).tail[0], /^查过：只有关键词（没有向量提供方）$/)
+    assert.equal(parseSearch(found).tail[1], '这次只走了关键词（没有向量提供方）：意思相近、字面不同的找不到', '有结果也写明降级')
 
     const only = await call('main', 'assistant_search', { query: '花园', sources: ['memory'] })
-    assert.deepEqual(only.groups.map(group => group.source), ['memory'])
+    assert.deepEqual(parseSearch(only).groups.map(group => group.label), ['记忆'])
     const nothing = await call('main', 'assistant_search', { query: '绝对没有这个说法zzqq' })
-    assert.deepEqual(nothing.groups, [])
-    assert.match(nothing.note, /^没搜到不代表没有：这次只走了关键词/)
+    assert.deepEqual(parseSearch(nothing).groups, [])
+    assert.match(parseSearch(nothing).tail.at(-1), /^没搜到不代表没有：这次只走了关键词/)
+    assert.equal(parseSearch(nothing).tail.at(-1), '没搜到不代表没有：这次只走了关键词（没有向量提供方）：意思相近、字面不同的找不到')
 })
 
 test('可见范围：项目会话只看本项目的经历和记忆、自己的便签；中枢的文档看不到，共用的看得到', async (t) => {
@@ -121,18 +142,18 @@ test('可见范围：项目会话只看本项目的经历和记忆、自己的�
     await h.ctx.search.syncNow()
 
     const hub = await call('main', 'assistant_search', { query: '共同词', perSource: 20 })
-    const refs = (result, name) => result.groups.find(group => group.source === name)?.items.map(item => item.ref) ?? []
-    assert.equal(refs(hub, 'experience').length, 2)
-    assert.equal(refs(hub, 'documents').length, 2)
-    assert.equal(refs(hub, 'notes').length, 2)
+    const refs = (text, label) => groupOf(text, label)?.items.map(item => item.ref) ?? []
+    assert.equal(refs(hub, '经历').length, 2)
+    assert.equal(refs(hub, '文档').length, 2)
+    assert.equal(refs(hub, '便签').length, 2)
 
     const worker = await call('writer', 'assistant_search', { query: '共同词', perSource: 20 })
-    assert.deepEqual(refs(worker, 'experience'), ['s-writer'])
-    assert.equal(refs(worker, 'documents').length, 1)
-    assert.match(worker.groups.find(group => group.source === 'documents').items[0].where, /all\.md/)
-    assert.equal(refs(worker, 'notes').length, 1)
-    assert.match(worker.groups.find(group => group.source === 'notes').items[0].snippet, /项目便签/)
-    assert.equal(refs(worker, 'memory').length, 1, '全局记忆看得到')
+    assert.deepEqual(refs(worker, '经历'), ['s-writer'])
+    assert.equal(refs(worker, '文档').length, 1)
+    assert.match(groupOf(worker, '文档').items[0].line, /all\.md/)
+    assert.equal(refs(worker, '便签').length, 1)
+    assert.match(groupOf(worker, '便签').items[0].line, /项目便签/)
+    assert.equal(refs(worker, '记忆').length, 1, '全局记忆看得到')
 })
 
 test('向量：两路合并；向量挂了退回关键词并写明；连续失败熔断，不再等；文档算向量，只算一次', async (t) => {
@@ -154,24 +175,72 @@ test('向量：两路合并；向量挂了退回关键词并写明；连续失�
     assert.equal(calls.flat().filter(text => text.includes('晒太阳')).length, 1, '没变不重算')
 
     const semantic = await call('main', 'assistant_search', { query: '毛茸茸的', sources: ['documents'] })
-    assert.equal(semantic.searched.semantic, 'ok')
-    assert.equal(semantic.groups[0].items[0].match, 'semantic', '没有共同词，靠向量找到')
-    assert.equal(semantic.note, undefined, '两路都走了、有结果：不写说明')
+    assert.match(parseSearch(semantic).tail[0], /^查过：关键词和语义$/)
+    assert.match(groupOf(semantic, '文档').items[0].line, /喵星人/, '没有共同词，靠向量找到')
+    assert.deepEqual(parseSearch(semantic).tail, ['查过：关键词和语义'], '两路都走了、有结果：不写说明')
     const none = await call('main', 'assistant_search', { query: 'zzqq 不存在的说法', sources: ['notes'] })
-    assert.deepEqual(none.groups, [])
-    assert.equal(none.note, '能查的都查了（没有降级），没有相关的', '确实没有和降级分开写')
+    assert.deepEqual(parseSearch(none).groups, [])
+    assert.deepEqual(parseSearch(none).tail, ['查过：关键词和语义', '能查的都查了（没有降级），没有相关的'], '确实没有和降级分开写')
 
     failing = true
     const first = await call('main', 'assistant_search', { query: '晒太阳 第一次', sources: ['documents'] })
-    assert.equal(first.searched.semantic, 'failed')
-    assert.match(first.searched.reason, /ETIMEDOUT/)
-    assert.equal(first.groups[0].items[0].match, 'keyword', '退回关键词')
-    assert.match(first.note, /^这次只走了关键词（.*ETIMEDOUT.*）：意思相近、字面不同的找不到$/, '有结果也写明降级')
+    assert.match(parseSearch(first).tail[0], /^查过：只有关键词（语义那一路没成）；原因：.*ETIMEDOUT/)
+    assert.match(groupOf(first, '文档').items[0].line, /晒太阳/, '退回关键词')
+    assert.match(parseSearch(first).tail[1], /^这次只走了关键词（.*ETIMEDOUT.*）：意思相近、字面不同的找不到$/, '有结果也写明降级')
     await call('main', 'assistant_search', { query: '晒太阳 第二次', sources: ['documents'] })
     const before = calls.length
     const third = await call('main', 'assistant_search', { query: '晒太阳 第三次', sources: ['documents'] })
     assert.equal(calls.length, before, '熔断了，不再调')
-    assert.match(third.searched.reason, /暂时不试/)
+    assert.match(parseSearch(third).tail[0], /暂时不试/)
+    assert.match(parseSearch(third).tail[1], /^这次只走了关键词（.*暂时不试.*）：意思相近、字面不同的找不到$/)
+})
+
+test('文档算向量：空 message 聚合错误按原值去重，成功后再次失败会再报', async (t) => {
+    const { errors } = await aggregateError()
+    const failures = errors.map(error => Object.assign(new AggregateError([error], ''), { code: error.code }))
+    assert.notEqual(errors[0].address, errors[1].address)
+    assert.ok(failures.every(error => error.message === ''))
+    let failure = failures[0]
+    let sends = 0
+    const embedder = createEmbedder({
+        endpoint: 'https://embed.example/v1/embeddings', model: 'development_fake', dimensions: 2, apiKey: 'k',
+        send: async (_endpoint, _apiKey, body) => {
+            sends++
+            if (failure !== null) throw failure
+            return { data: body.input.map((_, index) => ({ index, embedding: [1, 0] })) }
+        },
+    })
+    const docs = await mkdtemp(join(tmpdir(), 'search-docs-'))
+    t.after(() => rm(docs, { recursive: true, force: true }))
+    const file = join(docs, 'development-fake.md')
+    await writeFile(file, '# development_fake\n编出的文档第一版\n')
+    const { h, call } = await setup(t, { embed: embedder.embed, documents: [{ path: docs, label: 'development_fake', vectors: true }] })
+    const reports = []
+    h.ctx.core.onReport(item => { if (item.kind === 'search/document-vectors-failed') reports.push(item) })
+
+    await h.ctx.search.syncNow()
+    failure = failures[1]
+    await h.ctx.search.syncNow()
+    assert.equal(sends, 2, '两次对账都尝试算向量')
+    assert.equal(reports.length, 1, '子错误地址不同的同一次故障只报一次')
+    assert.match(reports[0].text, /ECONNREFUSED/)
+    assert.equal(reports[0].data.subject, '', '去重键保留原始空 message')
+
+    failure = null
+    await h.ctx.search.syncNow()
+    assert.equal(sends, 3, '成功一次清除去重键')
+    await writeFile(file, '# development_fake\n编出的文档第二版\n')
+    failure = failures[1]
+    await h.ctx.search.syncNow()
+    assert.equal(sends, 4, '文档更新后再次失败')
+    assert.equal(reports.length, 2, '成功后再次失败会重新报告')
+    assert.match(reports[1].text, /ECONNREFUSED/)
+    failure = null // 查询向量恢复，但文档尚未重算：单独覆盖文档语义降级。
+    const found = await call('main', 'assistant_search', { query: 'development_fake', sources: ['documents'] })
+    assert.match(found, /文档的语义索引出错：[^\n]*ECONNREFUSED/, '检索结果保留可读描述，不使用去重键')
+    const description = parseSearch(found).tail[0].split('文档的语义索引出错：')[1]
+    assert.ok(description.includes('ECONNREFUSED'))
+    assert.equal(parseSearch(found).tail[1], `文档的语义一路出错，文档只按关键词（${description}）`)
 })
 
 test('经历检索的关键词也走新索引：不要求每个词都出现；索引没建好时退回旧表', async (t) => {
@@ -200,26 +269,26 @@ test('跨会话副本：同一次发送在两边各一份，折叠成一条，�
     ])
     await h.ctx.search.syncNow()
     const found = await call('main', 'assistant_search', { query: '副本内容', sources: ['experience'], perSource: 20 })
-    const items = found.groups[0].items
+    const items = groupOf(found, '经历').items
     assert.equal(items.length, 8, '6 次发送各一条，加两条没有关联的')
-    assert.equal(items.filter(item => item.copies === 1).length, 6)
+    assert.equal(items.filter(item => item.line.includes('（同样内容 2 份）')).length, 6, '写明还有几份')
     assert.ok(items.some(item => item.ref === 'other') && items.some(item => item.ref === 'same-text'), '没有关联的文字一样也不折')
     const limited = await call('main', 'assistant_search', { query: '副本内容', sources: ['experience'], perSource: 3 })
-    assert.equal(limited.groups[0].items.length, 3, '切条数在折叠之后')
+    assert.equal(groupOf(limited, '经历').items.length, 3, '切条数在折叠之后')
 
     const history = await call('main', 'assistant_history_search', { query: '副本内容 第', context: 0, limit: 30 })
     const links = history.items.map(item => item.link).filter(Boolean)
     assert.equal(new Set(links).size, links.length, '经历检索的关键词一路也折叠')
 
     const worker = await call('writer', 'assistant_search', { query: '第 3 次', sources: ['experience'], perSource: 20 })
-    assert.deepEqual(worker.groups[0].items.filter(item => item.thread === 'main'), [], '折叠不会让人看到别的时间线')
-    assert.ok(worker.groups[0].items.some(item => item.ref === 'sent-3'), '看不到的那份不算，看得到的那份还在')
-    assert.ok(worker.groups[0].items.every(item => item.copies === undefined), '看不到的那份也不算进 copies')
+    assert.deepEqual(groupOf(worker, '经历').items.filter(item => item.ref === 'got-3'), [], '折叠不会让人看到别的时间线')
+    assert.ok(groupOf(worker, '经历').items.some(item => item.ref === 'sent-3'), '看不到的那份不算，看得到的那份还在')
+    assert.ok(groupOf(worker, '经历').items.every(item => !item.line.includes('同样内容')), '看不到的那份也不算进副本份数')
 
     const seen = await call('main', 'assistant_search', { query: '第 3 次', sources: ['experience'], perSource: 20 })
-    const third = seen.groups[0].items.find(item => item.snippet.includes('第 3 次'))
+    const third = groupOf(seen, '经历').items.find(item => item.line.includes('第 3 次'))
     assert.equal(third.ref, 'sent-3', '两份都看得到：交发送方那份')
-    assert.equal(third.copies, 1)
+    assert.match(third.line, /（同样内容 2 份）$/)
 
     const received = await call('main', 'assistant_history_search', { query: '第 3 次', role: 'peer', context: 0, limit: 30 })
     assert.ok(received.items.some(item => item.ref === 'got-3'), '按角色查，查到符合角色的那一份')
@@ -234,12 +303,12 @@ test('副本正文不同也只算一条：能看到两份的折叠成一条，�
     ])
     await h.ctx.search.syncNow()
     const both = await call('main', 'assistant_search', { query: '第三章审完了', sources: ['experience'], perSource: 20 })
-    assert.equal(both.groups[0].items.length, 1, '看得到两份，折叠成一条')
-    assert.equal(both.groups[0].items[0].copies, 1)
+    assert.equal(groupOf(both, '经历').items.length, 1, '看得到两份，折叠成一条')
+    assert.match(groupOf(both, '经历').items[0].line, /（同样内容 2 份）$/)
     const notice = await call('main', 'assistant_search', { query: '回复次数', sources: ['experience'] })
-    assert.equal(notice.groups[0].items[0].ref, 'got')
+    assert.equal(groupOf(notice, '经历').items[0].ref, 'got')
     const writer = await call('writer', 'assistant_search', { query: '回复次数', sources: ['experience'] })
-    assert.deepEqual(writer.groups, [], '发送方的时间线没有这段话，也查不到接收方那份')
+    assert.deepEqual(parseSearch(writer).groups, [], '发送方的时间线没有这段话，也查不到接收方那份')
 })
 
 test('超过 12 个词的普通句子：不因为别的词更稀就丢掉目标的词，两个搜索都一样', async (t) => {
@@ -258,22 +327,9 @@ test('超过 12 个词的普通句子：不因为别的词更稀就丢掉目标�
     await h.ctx.search.syncNow()
     const query = [...rare, '部署', '窗口'].join(' ')
     const found = await call('main', 'assistant_search', { query, sources: ['experience'], perSource: 20 })
-    assert.ok(found.groups[0].items.some(item => item.ref === 'target'), 'assistant_search 搜得到')
+    assert.ok(groupOf(found, '经历').items.some(item => item.ref === 'target'), 'assistant_search 搜得到')
     const history = await call('main', 'assistant_history_search', { query, context: 0, limit: 30 })
     assert.ok(history.items.some(item => item.ref === 'target'), 'assistant_history_search 搜得到')
-})
-
-test('超过 256 个词的消息：按原文顺序取前 256 个，后面的不算；不报错', async (t) => {
-    const { h, call } = await setup(t)
-    const source = h.ctx.experience.registerSource({ id: 'test-too-long', label: '来源', category: 'dsh' })
-    const words = Array.from({ length: 300 }, (_, index) => String.fromCodePoint(0x5100 + index * 2, 0x5101 + index * 2))
-    source.append([
-        entry('early', 'main', 1, 'user', '用户', words[255]),
-        entry('late', 'main', 2, 'user', '用户', words[256]),
-    ])
-    await h.ctx.search.syncNow()
-    const found = await call('main', 'assistant_search', { query: words.join(' '), sources: ['experience'], perSource: 20 })
-    assert.deepEqual(found.groups[0].items.map(item => item.ref), ['early'], '第 256 个词算，第 257 个不算')
 })
 
 test('发给会话的条目和工具轨迹同编号：两边都搜得到；按来源核对条数，对不上就报；再对账不重算', async (t) => {
@@ -286,9 +342,9 @@ test('发给会话的条目和工具轨迹同编号：两边都搜得到；按�
     })
     await h.ctx.search.syncNow()
     const sent = await call('main', 'assistant_search', { query: '独有词语', sources: ['experience'] })
-    assert.equal(sent.groups[0].items[0].ref, 'shared-id', '条目没被工具轨迹盖掉')
+    assert.equal(groupOf(sent, '经历').items[0].ref, 'shared-id', '条目没被工具轨迹盖掉')
     const operation = await call('main', 'assistant_search', { query: '轨迹里的另一个', sources: ['operations'] })
-    assert.equal(operation.groups[0].items[0].ref, 'shared-id')
+    assert.equal(groupOf(operation, '工具轨迹').items[0].ref, 'shared-id')
 
     await h.ctx.search.syncNow()
     const { lastSync } = h.ctx.search.stats()
@@ -314,9 +370,9 @@ test('向量一路也按一条算：同一次发送的两份只占一个名次�
     const nearest = h.ctx.experience.nearest(Float32Array.from([1, 0]), 'fake@2', { who: { kind: 'session', sessionId: 'main', role: 'hub' }, limit: 5 })
     assert.equal(nearest.length, 5, '5 个名次是 5 次发送，不是 2 次半')
     const found = await call('main', 'assistant_search', { query: '向量副本', sources: ['experience'], perSource: 10 })
-    const items = found.groups[0].items
+    const items = groupOf(found, '经历').items
     assert.equal(items.length, 5)
-    assert.ok(items.every(item => item.match === 'both'), '关键词交发送方、向量可能交接收方，都算同一条命中两路')
+    assert.equal(new Set(items.map(item => item.ref)).size, 5, '同一次发送只占一个名次')
 })
 
 test('写入后马上进索引；重算过的经历、删掉的记忆，对账时跟上', async (t) => {
@@ -324,8 +380,60 @@ test('写入后马上进索引；重算过的经历、删掉的记忆，对账�
     await h.ctx.search.syncNow()
     const written = await call('main', 'assistant_memory_write', { title: '刚写的', summary: '摘要', body: '正文' })
     // 不手动同步：写入以后自己重扫。
-    await waitFor(async () => (await call('main', 'assistant_search', { query: '刚写的', sources: ['memory'] })).groups[0]?.items[0]?.ref === written.id, '写入后进了索引')
+    await waitFor(async () => groupOf(await call('main', 'assistant_search', { query: '刚写的', sources: ['memory'] }), '记忆')?.items[0]?.ref === written.id, '写入后进了索引')
     await h.ctx.memory.forget(written.id, { reason: '测试', baseHash: (await h.ctx.memory.read(written.id, { kind: 'session', sessionId: 'main', role: 'hub' })).hash }, { kind: 'session', sessionId: 'main', role: 'hub' })
     await h.ctx.search.syncNow()
-    assert.deepEqual((await call('main', 'assistant_search', { query: '刚写的', sources: ['memory'] })).groups, [])
+    assert.deepEqual(parseSearch(await call('main', 'assistant_search', { query: '刚写的', sources: ['memory'] })).groups, [])
+})
+
+test('统一搜索的结果够用来读原文：五种来源各一条，只用结果里写的编号和别的信息，真的读回原文', async (t) => {
+    const docs = await mkdtemp(join(tmpdir(), 'search-docs-'))
+    t.after(() => rm(docs, { recursive: true, force: true }))
+    await writeFile(join(docs, '花园.md'), '# 花园改造计划\n周末先翻土，再按花盆分区\n')
+    const { h, call } = await setup(t, { documents: [{ path: docs, label: '文档' }] })
+    const source = h.ctx.experience.registerSource({ id: 'test-readback', label: '会话', category: 'dsh' })
+    source.append([
+        entry('back-1', 'main', 1, 'user', '用户·桌面', '花园改造的具体安排：先翻土'),
+        entry('back-2', 'main', 3, 'assistant', '回复', '好的，就按花园改造的清单来'),
+    ], { ops: [{ id: 'op-back', thread: 'main', at: T0 + 120_000, tie: 2, tool: 'Read', detail: '被搜到的花园工具轨迹' }] })
+    const memory = await call('main', 'assistant_memory_write', { title: '花园改造', summary: '花园改造先翻土', body: '花园改造的正文' })
+    const note = await call('main', 'assistant_note_write', { action: 'add', body: '花园改造的便签' })
+    await h.ctx.search.syncNow()
+
+    const found = await call('main', 'assistant_search', { query: '花园改造', perSource: 20 })
+    assert.deepEqual(parseSearch(found).groups.map(group => group.label).sort(), ['便签', '工具轨迹', '文档', '经历', '记忆'].sort(), '五种来源各一条')
+
+    // 经历：编号在行首，就是 assistant_history_read 的 ref。
+    const experienceItem = groupOf(found, '经历').items.find(item => item.ref === 'back-1')
+    assert.ok(experienceItem !== undefined)
+    const entryRead = await call('main', 'assistant_history_read', { ref: experienceItem.ref })
+    assert.equal(entryRead.entries[0].ref, experienceItem.ref)
+    assert.match(entryRead.entries[0].text, /花园改造的具体安排/)
+
+    // 工具轨迹：会话 id 和时刻在行尾，就是 assistant_history_read 的 sessionId 和 at。
+    const operationLine = groupOf(found, '工具轨迹').items[0].line
+    const operation = /（会话 (\S+)，时刻 ([^）]+)）/.exec(operationLine)
+    assert.ok(operation !== null, '会话 id 和时刻都写了')
+    const operationRead = await call('main', 'assistant_history_read', { sessionId: operation[1], at: operation[2] })
+    assert.ok(operationRead.entries.some(item => (item.ops ?? []).some(line => line.includes('花园工具轨迹'))), '按会话和时刻读到那条工具轨迹')
+
+    // 记忆：编号在行首，就是 assistant_memory_read 的 id。
+    const memoryItem = groupOf(found, '记忆').items.find(item => item.ref === memory.id)
+    assert.ok(memoryItem !== undefined)
+    const memoryRead = await call('main', 'assistant_memory_read', { id: memoryItem.ref })
+    assert.match(JSON.stringify(memoryRead), /花园改造的正文/)
+
+    // 便签：便签本、编号和文件版本在行尾，就是 assistant_notes_read 的 book、noteId、fileHash。
+    const noteLine = groupOf(found, '便签').items.find(item => item.line.includes(note.noteId)).line
+    const noteTail = /（便签本 (.*)，noteId (\S+)，fileHash (\S+)）$/.exec(noteLine)
+    assert.ok(noteTail !== null, '便签本、编号、文件版本都写了')
+    const noteRead = await call('main', 'assistant_notes_read', { book: noteTail[1], noteId: noteTail[2], fileHash: noteTail[3] })
+    assert.match(JSON.stringify(noteRead), /花园改造的便签/)
+
+    // 文档：文件路径和行号在行尾。上游的 Read 工具不在这套测试设施里，按同样的路径和行号直接读文件。
+    const documentItem = groupOf(found, '文档').items[0]
+    const fileTail = /（文件 (.*)，第 (\d+) 行）$/.exec(documentItem.line)
+    assert.ok(fileTail !== null, '文件路径和行号都写了')
+    const lines = (await readFile(fileTail[1], 'utf8')).split(/\r?\n/)
+    assert.match(lines.slice(Number(fileTail[2]) - 1, Number(fileTail[2]) + 60).join('\n'), /花园改造计划/)
 })

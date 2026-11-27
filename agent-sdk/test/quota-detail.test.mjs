@@ -11,6 +11,10 @@ test('额度闸门的快照换成核心的通用形状：window 是用完的窗�
     assert.deepEqual(quotaDetailOf(snapshot), {
         since: 10, resetsAt: 20, window: 'five_hour', outageId: 'qout1',
         windows: { five_hour: { utilization: 1, resetsAt: 20 }, seven_day: { utilization: 0.4, resetsAt: 99 } },
+        cause: null, reason: null,
     })
-    assert.deepEqual(quotaDetailOf({ state: 'open', windows: {} }), { since: null, resetsAt: null, window: null, outageId: null, windows: {} })
+    assert.deepEqual(quotaDetailOf({ state: 'open', windows: {} }), { since: null, resetsAt: null, window: null, outageId: null, windows: {}, cause: null, reason: null })
+    // 账号用不了：原因和 SDK 的错误码一起交出去。
+    assert.deepEqual(quotaDetailOf({ state: 'limited', backlog: {}, cause: 'account', reason: 'billing_error', windows: {} }),
+        { since: null, resetsAt: null, window: null, outageId: null, windows: {}, cause: 'account', reason: 'billing_error' })
 })

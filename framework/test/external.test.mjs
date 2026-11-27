@@ -10,14 +10,15 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import * as CredentialsLocalModule from '@deepseek-ai/dsh-credentials-local'
 
-import { makeHarness } from './harness.mjs'
+import { makeHarness, waitFor } from './harness.mjs'
 
 const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 
-async function withExtras(t, root) {
+async function withExtras(t, root, { credentialsFirst = true, startupSettled } = {}) {
     const cleanups = []
-    const h = await makeHarness(root === undefined ? t : { after: cleanup => cleanups.push(cleanup) }, { core: false, controller: true, ...root === undefined ? {} : { root } })
-    await h.ctx.plugin(CredentialsLocalModule.default ?? CredentialsLocalModule, { path: join(h.root, 'home', 'credentials.json'), dshHome: join(h.root, 'home'), watch: false })
+    const h = await makeHarness(root === undefined ? t : { after: cleanup => cleanups.push(cleanup) }, { core: false, controller: true, coreDeps: { startupSettled }, ...root === undefined ? {} : { root } })
+    const mountCredentials = () => h.ctx.plugin(CredentialsLocalModule.default ?? CredentialsLocalModule, { path: join(h.root, 'home', 'credentials.json'), dshHome: join(h.root, 'home'), watch: false })
+    if (credentialsFirst) await mountCredentials()
     const routes = new Map()
     await h.ctx.plugin({
         name: 'fake-connection',
@@ -35,7 +36,7 @@ async function withExtras(t, root) {
         const response = await route.fetch(new Request(`http://localhost${route.path}`, { method, ...body === undefined ? {} : { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } }))
         return { status: response.status, body: await response.json() }
     }
-    return { h, call, shutdown: async () => { for (const cleanup of cleanups) await cleanup() } }
+    return { h, call, mountCredentials, shutdown: async () => { for (const cleanup of cleanups) await cleanup() } }
 }
 
 async function rpc(url, token, method, params) {
@@ -91,6 +92,67 @@ test('重启以后令牌不变：按登记从凭据里取回令牌接回端点�
     assert.equal(again.sessionId, 'session-external-claude-dev', '还是原来那个会话')
     assert.equal((await rpc(url, token, 'tools/list')).status, 401, '旧令牌作废')
     assert.equal((await rpc(url, again.token, 'tools/list')).status, 200)
+})
+
+test('凭据服务晚于核心启动时接回已登记的令牌，凭据重载时撤掉旧令牌', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'mind-framework-external-'))
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+    const first = await withExtras(t, root)
+    const callers = []
+    for (const name of ['claude-dev', 'codex']) {
+        const registered = await first.call('POST', 'register', { name })
+        assert.equal(registered.status, 200)
+        callers.push(registered.body)
+    }
+    await first.shutdown()
+
+    const startup = Promise.withResolvers()
+    const { h, mountCredentials, shutdown } = await withExtras(t, root, { credentialsFirst: false, startupSettled: () => startup.promise })
+    t.after(shutdown)
+    const reports = []
+    h.ctx.core.onReport(entry => reports.push(entry))
+    assert.equal(h.ctx.get('credentials'), undefined)
+    assert.equal(h.ctx.core.external.list().length, callers.length)
+    const url = (await h.ctx.core.toolEndpoint.open(callers[0].sessionId)).url
+    for (const { token } of callers) assert.equal((await rpc(url, token, 'tools/list')).status, 401)
+
+    const credentialsFiber = await mountCredentials()
+    startup.resolve()
+    for (const { token } of callers) {
+        await waitFor(async () => (await rpc(url, token, 'tools/list')).status === 200, '凭据就绪后接回令牌')
+    }
+    assert.equal(reports.some(entry => entry.kind === 'core/external-unavailable' && entry.data?.resolved !== true), false)
+    assert.equal(reports.some(entry => entry.kind === 'core/external-unavailable' && entry.data?.resolved === true), true)
+    assert.equal(h.warnings.some(warning => warning.includes('core/external-unavailable')), false)
+
+    const [changed, unchanged] = callers
+    const replacement = 'development_fake-reloaded-token'
+    await h.ctx.get('credentials').modifyRecord('mind-framework-core/external-claude-dev', () => ({ kind: 'grant', payload: { token: replacement } }))
+    await credentialsFiber.restart()
+    await waitFor(async () => (await rpc(url, replacement, 'tools/list')).status === 200, '凭据重载后接回新令牌')
+    assert.equal((await rpc(url, changed.token, 'tools/list')).status, 401)
+    assert.equal((await rpc(url, unchanged.token, 'tools/list')).status, 200)
+})
+
+test('启动完成仍无凭据服务时核心可用，后来恢复令牌时关闭告警', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'mind-framework-external-'))
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+    const first = await withExtras(t, root)
+    assert.equal((await first.call('POST', 'register', { name: 'codex' })).status, 200)
+    await first.shutdown()
+
+    const startup = Promise.withResolvers()
+    const { h, mountCredentials, shutdown } = await withExtras(t, root, { credentialsFirst: false, startupSettled: () => startup.promise })
+    t.after(shutdown)
+    const reports = []
+    h.ctx.core.onReport(entry => { if (entry.kind === 'core/external-unavailable') reports.push(entry) })
+    assert.equal(h.ctx.core.external.list()[0].name, 'codex')
+    startup.resolve()
+    await waitFor(() => reports.length === 1, '启动完成仍无凭据服务')
+    assert.equal(reports[0].data?.resolved, undefined)
+    await mountCredentials()
+    await waitFor(() => reports.length === 2, '凭据恢复后关闭告警')
+    assert.equal(reports[1].data.resolved, true)
 })
 
 test('改已登记的工具清单：令牌不变、旧令牌照样能用；端点按新清单筛；重启以后还是新清单；没写的不动', async (t) => {

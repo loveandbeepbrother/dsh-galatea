@@ -26,6 +26,7 @@ export const mindDomainSpec = defineDomain({
                 cognitionHash: z.string(),
                 standing: z.string().optional(),
                 standingHash: z.string().optional(),
+                scope: z.string().optional(),
             }).strict(),
         },
         bindings: {
@@ -43,7 +44,8 @@ export const mindDomainSpec = defineDomain({
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 
-export const versionIdOf = (personaHash, cognitionHash, standingHash) => sha256([personaHash, cognitionHash, ...standingHash === undefined ? [] : [standingHash]].join('\u0000')).slice(0, 32)
+// 中枢那一套（`hub`）的算法不变，已经存着的版本编号照旧对得上；别的套把键算进去，内容相同也是不同的版本。
+export const versionIdOf = (personaHash, cognitionHash, standingHash, scope = 'hub') => sha256([...scope === 'hub' ? [] : [scope], personaHash, cognitionHash, ...standingHash === undefined ? [] : [standingHash]].join('\u0000')).slice(0, 32)
 const bindingKey = (sessionId, kind, anchor) => sha256(`${sessionId}\u0000${kind}\u0000${anchor}`)
 
 /** 段里的正文：人格、长期认知、常驻记忆，中间空一行，空的那段省掉。 */
@@ -62,20 +64,20 @@ export function createVersions(domain) {
         if (record === undefined) throw new Error(`心智：${origin}指向的版本 ${versionId} 正文缺失`)
         if (sha256(record.persona) !== record.personaHash || sha256(record.cognition) !== record.cognitionHash
             || (record.standing !== undefined && sha256(record.standing) !== record.standingHash)
-            || versionIdOf(record.personaHash, record.cognitionHash, record.standingHash) !== versionId) {
+            || versionIdOf(record.personaHash, record.cognitionHash, record.standingHash, record.scope ?? 'hub') !== versionId) {
             throw new Error(`心智：版本 ${versionId} 的正文和哈希对不上`)
         }
         return { ...record, standing: record.standing ?? '' }
     }
 
-    async function ensure({ persona, cognition, standing = '' }) {
+    async function ensure({ persona, cognition, standing = '', scope = 'hub' }) {
         const personaHash = sha256(persona)
         const cognitionHash = sha256(cognition)
         const standingHash = standing === '' ? undefined : sha256(standing)
-        const id = versionIdOf(personaHash, cognitionHash, standingHash)
+        const id = versionIdOf(personaHash, cognitionHash, standingHash, scope)
         if (versions().get(id) !== undefined) return load(id, `版本 ${id} `)
-        await versions().put(id, { id, persona, cognition, personaHash, cognitionHash, ...standing === '' ? {} : { standing, standingHash } })
-        return { id, persona, cognition, personaHash, cognitionHash, standing, standingHash }
+        await versions().put(id, { id, persona, cognition, personaHash, cognitionHash, ...standing === '' ? {} : { standing, standingHash }, scope })
+        return { id, persona, cognition, personaHash, cognitionHash, standing, standingHash, scope }
     }
 
     const anchorOf = (kind, { turnStartSeq, goalId }) => (kind === 'turn' ? turnStartSeq : kind === 'goal' ? goalId : 'session')

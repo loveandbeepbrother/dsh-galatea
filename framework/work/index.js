@@ -11,10 +11,10 @@
  *   交给发起会话，写明"这是工作会话的报告，不代表用户验收"，并发 `work/changed`。
  * - **Goal 被停下以后谁接着推**（工作会话的 `turn/end`）：额度用完（执行方闸门的错误码）等额度不是 `limited` 再 resume；
  *   别的出错退避以后 resume，连着 3 次出错改成 `blocked` 并回报，写明错误码。
- * - **`pausedBy` 在 Goal 变成暂停的那一刻记**：本模块正在卸下（Host 关机）记"关机"，重启后照常继续；别的一律记
- *   "用户或会话"，不自动继续。`work.pause` 记调用方。
+ * - **`pausedBy` 在 Goal 变成暂停的那一刻记**：本模块正在卸下（Host 关机）记"关机"，重启后照常继续；部署前排空记
+ *   "排空"，重启后和关机一样自动继续，排空取消时恢复；别的一律记"用户或会话"，不自动继续。`work.pause` 记调用方。
  * - **跨重启**：启动后对没结束的工作冷读 Goal：已经 `complete`、`blocked` 的补发回报；`active`、`paused` 又没有
- *   `pausedBy`（或是关机停的）的恢复工作会话、`resume`，告诉发起会话"Host 重启后已自动继续"。上游把 `resume` 写成
+ *   `pausedBy`（或是关机、排空停的）的恢复工作会话、`resume`，告诉发起会话"Host 重启后已自动继续"。上游把 `resume` 写成
  *   由人授权，这里按用户事先的决定（自动继续，暂停过的除外）代为 resume。
  * - 重启后续跑前，先撤掉收件箱里这个 Goal 活过重启的旧续跑消息（上游 goal-round-driver 不看恢复回来的收件箱，
  *   resume 以后会再排一条，两条都跑）。
@@ -23,6 +23,7 @@
  * @module @loveandbeepbrother/dsh-galatea/work
  */
 
+import { describeError } from '../executor/errors.js'
 import { createHash, randomUUID } from 'node:crypto'
 import Schema from '@deepseek-ai/schemastery'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -86,6 +87,8 @@ export class WorkError extends Error {
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 export const SHUTDOWN = '关机'
+// 部署前排空时暂停的，重启后和关机停的一样自动继续，排空取消时恢复。
+export const DRAIN = '排空'
 export const USER_OR_SESSION = '用户或会话'
 
 export async function apply(ctx, config) {
@@ -205,8 +208,17 @@ export async function apply(ctx, config) {
      * @param by - 调用方（要是会话）。
      * @param options.callId - 调用编号（没给 key 时和发起会话一起当编号）。
      */
+    /**
+     * 部署前排空时不开 Goal 的新一轮：开工、补充、继续都要 resume Goal，上游的 round-driver 会马上开轮，核心拦不到。
+     * 明确报错，由调用方部署完再调（排空最多十来分钟）。
+     */
+    function refuseWhileDraining() {
+        if (core.drain.active) throw new WorkError('部署前排空中（十来分钟内部署完），这会儿不开工作的新一轮；部署完再调')
+    }
+
     async function start(args, by, { callId } = {}) {
         if (by?.kind !== 'session') throw new WorkError('工作只能由会话发起')
+        refuseWhileDraining()
         const objective = String(args?.objective ?? '').trim()
         const deliverables = (Array.isArray(args?.deliverables) ? args.deliverables : []).map(String).map(item => item.trim()).filter(Boolean)
         const workspaceId = String(args?.workspace ?? '')
@@ -243,7 +255,7 @@ export async function apply(ctx, config) {
                     const snap = await mind.snapshot(by.sessionId)
                     if (snap !== null && snap.suppressed !== true) await mind.pin(sessionId, 'session', snap.versionId)
                 } catch (error) {
-                    core.report('work/mind-pin-failed', { sessionId, text: `工作 ${workId} 没能固定心智版本（${error?.message ?? error}），照常开工` })
+                    core.report('work/mind-pin-failed', { sessionId, text: `工作 ${workId} 没能固定心智版本（${describeError(error)}），照常开工` })
                 }
             }
             record = await launch(agent, record, inputText(record))
@@ -288,6 +300,10 @@ export async function apply(ctx, config) {
         if (record === undefined || ['complete', 'blocked', 'canceled', 'lost'].includes(record.phase)) return
         const turn = event.data?.turn
         const reason = event.data?.reason ?? {}
+        if (reason.kind === 'blocked' && core.turnGate?.blockedTurn(sessionId, turn)) {
+            // 准入拦下的轮还没跑，输入已放回收件箱，等放行后再处理。
+            return
+        }
         if (record.pendingReport !== null) return sendReport(record, record.pendingReport, await finalText(sessionId, turn))
         if (reason.kind === 'completed') {
             if (record.errors > 0) await patch(record.workId, { errors: 0, lastError: null })
@@ -333,8 +349,40 @@ export async function apply(ctx, config) {
         const sessionId = String(session.id)
         const record = bySession(sessionId)
         if (record === undefined) return
-        serial(record.workId, () => onTurnEnd(sessionId, event)).catch(error => core.report('work/turn-end-failed', { sessionId, text: `工作 ${record.workId} 处理一轮结束时出错（${error?.message ?? error}）` }))
+        serial(record.workId, () => onTurnEnd(sessionId, event)).catch(error => core.report('work/turn-end-failed', { sessionId, text: `工作 ${record.workId} 处理一轮结束时出错（${describeError(error)}）` }))
     }, { global: true })
+
+    // 部署前排空：上游 Goal 自己续跑、不经核心入口，排空期间拦不住，所以排空开始时把在跑的 Goal 停成"排空"。
+    core.drain.onBegin(() => {
+        for (const [, record] of works().entries()) {
+            if (record.phase !== 'running') continue
+            serial(record.workId, async () => {
+                // 排到这里时可能已经被用户停了：重读，不把别人的暂停改成排空（那样重启后会自动继续）。
+                if (get(record.workId)?.phase !== 'running') return
+                // 先记谁停的，goal/changed 那边看到已经有了就不改。
+                await patch(record.workId, { pausedBy: DRAIN, phase: 'paused' })
+                const agent = await resolveAgent(record.sessionId)
+                const view = ctx.goals.get(agent)
+                if (view?.phase === 'active') ctx.goals.pause(agent, { id: view.id, revision: view.revision })
+                emit(get(record.workId))
+            }).catch(error => core.report('work/drain-pause-failed', { text: `工作 ${record.workId} 排空暂停出错（${describeError(error)}）` }))
+        }
+    })
+    core.drain.onEnded(({ reason }) => {
+        // restart 表示 Host 刚重启完：重启后的核对（reconcile）会接着跑，核对之前要先撤掉收件箱里活过重启的旧续跑
+        // 消息，这里抢先 resume 会让两条续跑都跑。所以什么都不做，交给 reconcile。又开始了新的排空也不恢复。
+        if (reason === 'restart' || core.drain.active) return
+        for (const [, record] of works().entries()) {
+            if (record.phase !== 'paused' || record.pausedBy !== DRAIN) continue
+            serial(record.workId, async () => {
+                const current = get(record.workId)
+                if (current?.phase !== 'paused' || current.pausedBy !== DRAIN) return
+                const updated = await patch(record.workId, { pausedBy: null, phase: 'running', waitingQuota: false })
+                await resumeGoal(updated)
+                emit(updated)
+            }).catch(error => core.report('work/drain-resume-failed', { text: `工作 ${record.workId} 排空恢复出错（${describeError(error)}）` }))
+        }
+    })
 
     /* ------------------------------------------------------------------ 定时核对 */
 
@@ -366,7 +414,7 @@ export async function apply(ctx, config) {
     async function tick() {
         if (closing) return
         for (const [, record] of works().entries()) {
-            await serial(record.workId, () => checkOne(get(record.workId))).catch(error => reportOnce('work/check-failed', `${record.workId}:${error?.message ?? error}`, { text: `工作 ${record.workId} 核对出错（${error?.message ?? error}）` }))
+            await serial(record.workId, () => checkOne(get(record.workId))).catch(error => reportOnce('work/check-failed', `${record.workId}:${error?.message ?? error}`, { text: `工作 ${record.workId} 核对出错（${describeError(error)}）` }))
         }
     }
 
@@ -387,7 +435,7 @@ export async function apply(ctx, config) {
                     await sendReport(record, view.phase, lastTurn === undefined ? '' : await finalText(record.sessionId, lastTurn))
                     return
                 }
-                if (record.pausedBy !== null && record.pausedBy !== SHUTDOWN) return
+                if (record.pausedBy !== null && record.pausedBy !== SHUTDOWN && record.pausedBy !== DRAIN) return
                 await patch(record.workId, { pausedBy: null, phase: 'running' })
                 // 收件箱活过了重启、里面还有这个 Goal 的旧续跑消息：goal-round-driver 在 Agent 建好时把"有别的在排"清零、
                 // 不看恢复回来的收件箱，resume 以后它会再排一条，两条都会跑。先撤掉旧的，由它重新排。
@@ -400,7 +448,7 @@ export async function apply(ctx, config) {
                     text: `（持续工作，不是用户发言）Host 重启后，工作 ${record.workId}（${record.objective.slice(0, 60)}）已自动继续。`,
                     source: { kind: REPORT_SOURCE, intent: 'context' }, speaker: SPEAKER, link: record.workId, wake: 'none',
                 })
-            }).catch(error => core.report('work/reconcile-failed', { text: `工作 ${stored.workId} 重启后核对出错（${error?.message ?? error}）` }))
+            }).catch(error => core.report('work/reconcile-failed', { text: `工作 ${stored.workId} 重启后核对出错（${describeError(error)}）` }))
         }
     }
 
@@ -421,9 +469,17 @@ export async function apply(ctx, config) {
         return record
     }
 
+    const resolveWork = (workId) => {
+        const record = get(String(workId ?? ''))
+        if (record === undefined) throw new Error(`找不到持续工作 ${workId}`)
+        const labels = { running: '进行中', paused: '已暂停', complete: '做完了', blocked: '卡住了', canceled: '已取消', lost: '已丢失' }
+        return { state: record.phase, line: `${labels[record.phase] ?? record.phase} · ${record.objective.slice(0, 40)}`, at: record.updatedAt }
+    }
+
     async function followup(workId, { text, by } = {}) {
         const body = String(text ?? '').trim()
         if (body === '') throw new WorkError('text 不能为空')
+        refuseWhileDraining()
         return serial(String(workId), async () => {
             const record = requireWork(workId)
             if (record.phase === 'canceled' || record.phase === 'lost') throw new WorkError(`工作 ${workId} 已${record.phase === 'canceled' ? '取消' : '丢失'}`)
@@ -450,6 +506,7 @@ export async function apply(ctx, config) {
     }
 
     async function resume(workId, { by } = {}) {
+        refuseWhileDraining()
         return serial(String(workId), async () => {
             const record = requireWork(workId)
             if (record.phase !== 'paused' && record.phase !== 'running') throw new WorkError(`工作 ${workId} 现在是 ${record.phase}，不能继续；要返修用 followup`)
@@ -492,6 +549,7 @@ export async function apply(ctx, config) {
         },
         tick, reconcile,
     })
+    if (typeof core.refs?.register === 'function') ctx.effect(() => core.refs.register('work', resolveWork), 'mind-framework-work: work refs')
 
     /* ------------------------------------------------------------------ 工具 */
 

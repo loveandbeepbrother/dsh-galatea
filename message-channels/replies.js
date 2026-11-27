@@ -59,23 +59,24 @@ export function channelInputs(incomingRecords) {
 }
 
 /**
- * 一条进了会话的输入从哪来，渠道里认"桌面 / 渠道"只用这一处（按框架核心写进 `source` 的
- * `speaker`、`via` 认，不再按请求号前缀去拼；原来的 `speakerOf` 去掉）：
- * - `channel`：经渠道入口准入的（带请求号）。收件表里有这条请求号的按收件行认 `own`（对方在平台上发的原件为真，
- *   等待到期提醒这类渠道自己放进来的为假）；收件行还没写回请求号时按出处认：带 `via` 的就是渠道准入的，用户本人说的 `own` 为真。
- * - `desktop`：用户本人经 `prompt` 进来、没有 `via`（DSH 桌面上打的字）。
- * - 其余返回 null：经 `core.deliver` 放进来的（没有请求号，哪怕带着 `via`，比如转到中枢的群消息）、外部调用方、程序、认不出的。
- * 以前的消息没有 `speaker`，不算桌面输入。
+ * 带请求号的渠道输入由收件表或 `via` 识别。收件表有记录时，只有平台原件且核心解析为本人才算 `own`。
+ * 收件表还没有记录时，带 `via` 的输入按核心解析结果认 `own`，无 `via` 的本人输入算桌面输入。
  * @param {unknown} source - user/message 的 source
  * @param {Map<string, boolean>} channel - `channelInputs` 的结果
+ * @param {Function} options.resolve - 核心的作者解析函数
  * @returns {{ from: 'channel' | 'desktop', own: boolean } | null}
  */
-export function inputOrigin(source, channel) {
+export function inputOrigin(source, channel, { resolve } = {}) {
+    if (typeof resolve !== 'function') throw new TypeError('inputOrigin 要 core.provenance.resolve 函数')
+    return originOf(source, channel, resolve({ source }).speaker.kind)
+}
+
+function originOf(source, channel, speakerKind) {
     if (!isRecord(source) || !isNonEmptyString(source.rpcId)) return null
-    if (channel.has(source.rpcId)) return { from: 'channel', own: channel.get(source.rpcId) }
-    const speaker = isRecord(source.speaker) ? source.speaker.kind : undefined
-    if (isRecord(source.via)) return { from: 'channel', own: speaker === 'user' }
-    return speaker === 'user' ? { from: 'desktop', own: true } : null
+    const own = speakerKind === 'user'
+    if (channel.has(source.rpcId)) return { from: 'channel', own: channel.get(source.rpcId) === true && own }
+    if (isRecord(source.via)) return { from: 'channel', own }
+    return own ? { from: 'desktop', own: true } : null
 }
 
 /** incoming 指纹域标签：与 runtime 写入时使用同一份计算。 */
@@ -237,21 +238,17 @@ function resolveInput(record, event, surface, splices, originalOf) {
 }
 
 /**
- * 把该回合成批：每个 binding 一份，锚点取该批中最后一条真实 user/message。
- * 发到手机的只是这一轮最后一段文字：最后一条模型消息的最后一个文本块，也就是最后一次工具调用之后写的话。
- * 工具调用之间的过程留在桌面，一轮之中要先告诉对方的走立即发出。整轮全部文字记在 `legacy` 里，
- * 供升级前已经开始投递的批次核对。一个字也没写、也没交付文件的一轮发一句固定说明（`noText`），
- * 免得对方什么都收不到。
+ * 把该回合成批：回复正文与类别只取同步预读表中的核心结果；事件位置只用于来源定位。
+ * 每个 binding 一份，锚点取该批中最后一条真实 user/message。
  */
 function collectTurn(open, endSeq, endTime, batches) {
+    const reply = open.reply
     const last = open.assistants.at(-1)
+    // 一个字也没写、也没交付文件的一轮（核心把空回复算成 silent）：照旧发一句固定说明，免得对方什么都收不到。
+    // 按结构认（这一轮没有任何模型文字），和只写了 `[不发]` 的轮分得开；运行层先认 `noText` 再按类别处理。
     const noText = last === undefined && open.files.length === 0
-    const text = last !== undefined ? last.segments.at(-1) : noText ? NO_TEXT_NOTE : ''
+    const text = reply.kind === 'reply' ? reply.text : noText ? NO_TEXT_NOTE : ''
     const sourceSeqs = last !== undefined ? [last.seq] : noText ? [endSeq] : [...open.fileSeqs]
-    const legacy = {
-        text: open.assistants.map(item => item.text).join('\n'),
-        sourceSeqs: open.assistants.length > 0 ? open.assistants.map(item => item.seq) : [...open.fileSeqs],
-    }
     const perBinding = new Map()
     for (const input of open.inputs) {
         const list = perBinding.get(input.record.bindingId)
@@ -267,8 +264,10 @@ function collectTurn(open, endSeq, endTime, batches) {
             sourceSeqs: [...sourceSeqs],
             inputRequestIds: inputs.map(input => input.record.requestId),
             text,
+            replyKind: reply.kind,
+            ...(reply.kind === 'withheld' ? { notice: reply.notice } : {}),
+            ...(reply.kind === 'reply' && reply.truncated === true ? { truncated: true } : {}),
             ...noText ? { noText: true, endTime } : {},
-            legacy: { text: legacy.text, sourceSeqs: [...legacy.sourceSeqs] },
             files: [...open.files],
             // 合并准入的一组锚定其最后一条原件。
             anchorKey: isNonEmptyString(anchor.record.replyAnchorKey) ? anchor.record.replyAnchorKey : anchor.record.anchorKey,
@@ -277,38 +276,45 @@ function collectTurn(open, endSeq, endTime, batches) {
 }
 
 /**
- * 会话里最近一条桌面输入：来源为用户、带 rpcId、不是渠道准入过的输入，也不是外部调用方说的（框架核心把它的出处标成
- * `speaker.kind === 'external'`）。
+ * 会话里最近一条桌面输入：带请求号、经核心解析为本人，且没有渠道来路。
  * @param {unknown} events - SessionObservation.events
  * @param {unknown} incomingRecords - 已持久 incoming 记录
+ * @param {Function} options.resolve - 核心的作者解析函数
  * @returns {{ seq: number, time: number } | null}
  */
-export function latestDesktopInput(events, incomingRecords) {
+export function latestDesktopInput(events, incomingRecords, { resolve } = {}) {
+    if (typeof resolve !== 'function') throw new TypeError('latestDesktopInput 要 core.provenance.resolve 函数')
     if (!Array.isArray(events) || !Array.isArray(incomingRecords)) return null
     const channel = channelInputs(incomingRecords)
     for (let index = events.length - 1; index >= 0; index -= 1) {
         const event = events[index]
         if (!isRecord(event) || event.type !== 'user/message' || !isSeq(event.seq)) continue
-        // 渠道转入的不算；外部调用方（核心标的出处是 external，不看请求号）经入口说的也不算用户在桌面。
-        if (inputOrigin(isRecord(event.data) ? event.data.source : undefined, channel)?.from !== 'desktop') continue
+        if (originOf(isRecord(event.data) ? event.data.source : undefined, channel, resolve(event.data).speaker.kind)?.from !== 'desktop') continue
         return { seq: event.seq, time: typeof event.time === 'number' ? event.time : 0 }
     }
     return null
 }
 
 /**
- * 提取每个真实 completed 回合的回复批。
+ * 默认提取结束原因为 `completed` 或 `max-tokens` 的回复批；失败说明用 `endKinds: ['error']` 复用同一套输入归属核对。
+ * 正文和类别来自运行层按同一快照
+ * 预读的核心 `replyOf(turn)`，此函数保持同步以保住发送前 cut 复核。
  * @param {unknown} events - SessionObservation.events（只读数组，含真实 seq）
  * @param {unknown} currentSurfaceEvents - readSurface().events（当前 surface，用于排除撤下/替换文本）
  * @param {unknown} incomingRecords - 已持久 incoming 记录（只取 state='accepted'）
  * @param {Function} options.original - 消息的原文内容块（`core.provenance.original`）。
- * @param {Array<object>} [options.blocked] - 给了就收下"完成了、有渠道输入、却因核对不过不发"的轮：
- *   `{ turn, endSeq, endTime, reason }`，`reason` 是 `ambiguous`（同一请求号归属几个绑定）、`unresolved`（原件引用对不上）、
+ * @param {(turn:number)=>object} options.replyOf - 必填同步查表函数，返回核心 `Reply`。
+ * @param {string[]} [options.endKinds] - 要提取的结束原因，默认只取 completed/max-tokens；失败说明只取 error。
+ * @param {Array<object>} [options.blocked] - 给了就收下"完成了、有渠道输入、却因来源或 surface 核对不过不发"的轮：
+ *   `{ turn, endSeq, endTime, reason, text, files }`。这里的 `text` 仅作失败诊断，取最后一条模型消息的最后一个文字块（包含没通过 surface 核对的消息），
+ *   `files` 是本轮 present 交付的文件路径。`reason` 是 `ambiguous`（同一请求号归属几个绑定）、`unresolved`（原件引用对不上）、
  *   `changed`（这条输入进会话前正文被改过）或 `surface`（模型文字和当前会话视图对不上）。这些轮不发，要让人看得见。
- * @returns {Array<{bindingId: string, turn: number, endSeq: number, sourceSeqs: number[]},
- *   inputRequestIds: string[], text: string, files: string[], anchorKey: string}>}
+ * @returns {Array<{bindingId: string, turn: number, endSeq: number, sourceSeqs: number[],
+ *   inputRequestIds: string[], text: string, replyKind: string, notice?: string, truncated?: true,
+ *   files: string[], anchorKey: string}>}
  */
-export function extractReplyBatches(events, currentSurfaceEvents, incomingRecords, { original, blocked } = {}) {
+export function extractReplyBatches(events, currentSurfaceEvents, incomingRecords, { original, blocked, replyOf, endKinds = ['completed', 'max-tokens'] } = {}) {
+    if (typeof replyOf !== 'function') throw new TypeError('extractReplyBatches 要同步 replyOf(turn) 查表函数')
     // 去来源标注的规则只在核心一份（`core.provenance.original`），这里不给就不比，免得悄悄退回不去标注的比法。
     if (typeof original !== 'function') throw new TypeError('extractReplyBatches 要 original：用 core.provenance.original')
     if (!Array.isArray(events) || !Array.isArray(currentSurfaceEvents) || !Array.isArray(incomingRecords)) {
@@ -357,7 +363,7 @@ export function extractReplyBatches(events, currentSurfaceEvents, incomingRecord
         if (event.type === 'turn/start') {
             // 缺 turn/start↔turn/end 边界的事件不成批。
             open = isRecord(data) && isTurn(data.turn)
-                ? { turn: data.turn, inputs: [], assistants: [], files: [], fileSeqs: [], blocked: false, channel: false }
+                ? { turn: data.turn, inputs: [], assistants: [], rawAssistants: [], files: [], fileSeqs: [], blocked: false, channel: false }
                 : null
             continue
         }
@@ -393,12 +399,13 @@ export function extractReplyBatches(events, currentSurfaceEvents, incomingRecord
             const segments = modelSegmentsOf(data.message)
             const text = segments.join('\n')
             if (text.trim() === '') continue
+            open.rawAssistants.push({ segments })
             // 每个模型文本事件必须与观察 cut 的同一 seq/type/id/内容一致，否则该回合不广播。
             if (!sameSurfaceCopy(event, surface.get(event.seq))) {
                 open.blocked ||= 'surface'
                 continue
             }
-            open.assistants.push({ seq: event.seq, text, segments })
+            open.assistants.push({ seq: event.seq })
             continue
         }
         if (event.type === PRESENTED_EVENT) {
@@ -413,10 +420,20 @@ export function extractReplyBatches(events, currentSurfaceEvents, incomingRecord
         if (event.type === 'turn/end') {
             const matched = isRecord(data) && data.turn === open.turn
             const reason = isRecord(data) ? data.reason : undefined
-            const completed = isRecord(reason) && reason.kind === 'completed'
-            if (matched && completed && !open.blocked) collectTurn(open, event.seq, event.time, batches)
-            else if (matched && completed && open.channel && blocked !== undefined) {
-                blocked.push({ turn: open.turn, endSeq: event.seq, endTime: event.time, reason: open.blocked })
+            const eligible = isRecord(reason) && endKinds.includes(reason.kind)
+            if (matched && eligible && !open.blocked) {
+                open.reply = replyOf(open.turn)
+                collectTurn(open, event.seq, event.time, batches)
+            } else if (matched && eligible && open.channel && blocked !== undefined) {
+                const last = open.rawAssistants.at(-1)
+                blocked.push({
+                    turn: open.turn,
+                    endSeq: event.seq,
+                    endTime: event.time,
+                    reason: open.blocked,
+                    text: last?.segments.at(-1) ?? '',
+                    files: [...open.files],
+                })
             }
             open = null
         }
@@ -431,19 +448,25 @@ export function extractReplyBatches(events, currentSurfaceEvents, incomingRecord
 }
 
 /**
- * 会话里没有渠道输入的已完成轮：中枢的这些轮的回复默认也发到用户手机。
- * 有任何一条渠道准入过的输入（真实消息、转交、等待提醒；按原件记下的请求号，或渠道准入请求号的前缀认）的轮
- * 已经由 `extractReplyBatches` 按原逻辑成批，这里一概不取，同一轮不会发两遍。
- * 取的文字与成批相同：最后一条模型消息的最后一个文字块；没有文字也没有交付文件的轮不取（不发固定说明）。
+ * 会话里没有渠道输入的 `completed` / `max-tokens` 轮：正文和类别只取运行层同步预读的核心
+ * `replyOf(turn)` 结果；事件位置只用于归轮、核对 surface 与输入来源。函数保持同步以保住发送前复核。
+ * 有渠道准入输入的轮已经由 `extractReplyBatches` 成批，这里一概不取，同一轮不会发两遍。
+ * @param {(turn:number)=>object} options.replyOf - 必填同步查表函数，返回核心 `Reply`。
+ * @param {Function} options.resolve - 核心的作者解析函数
  *
  * `byUser`：这一轮该不该算用户自己触发（休息时段里只有它立即发，其余攒到时段结束）：
  * - 这一轮里有用户在 DSH 桌面上输入的话（来源为用户、带请求号、不是渠道准入、也不是外部调用方说的）；
  * - 或者在它之前，用户自己说的话（桌面输入或渠道里的真实消息）所在的那一轮没有正常结束，之后也还没有哪一轮正常结束过：
  *   这一轮是在接着回用户的话（例如额度恢复后唤醒的那一轮）。
+ * `speakers`：核心解析的每条输入的作者类型，按消息编号记录；接群会话按开启这一轮的那条定去向。
+ * `desktop`：这一轮里有没有用户在桌面上说的话（`byUser` 的前一半，不含“接着回没回完的话”）。
  * @returns {Array<{turn: number, endSeq: number, endTime: number|undefined, sourceSeqs: number[], text: string,
- *   files: string[], byUser: boolean}>}
+ *   replyKind: string, notice?: string, truncated?: true, files: string[], byUser: boolean, desktop: boolean,
+ *   speakers: Record<string, string>}>}
  */
-export function extractSessionTurns(events, currentSurfaceEvents, incomingRecords) {
+export function extractSessionTurns(events, currentSurfaceEvents, incomingRecords, { replyOf, resolve } = {}) {
+    if (typeof replyOf !== 'function') throw new TypeError('extractSessionTurns 要同步 replyOf(turn) 查表函数')
+    if (typeof resolve !== 'function') throw new TypeError('extractSessionTurns 要 core.provenance.resolve 函数')
     if (!Array.isArray(events) || !Array.isArray(currentSurfaceEvents) || !Array.isArray(incomingRecords)) return []
     const surface = new Map()
     for (const event of currentSurfaceEvents) {
@@ -458,29 +481,33 @@ export function extractSessionTurns(events, currentSurfaceEvents, incomingRecord
         const data = event.data
         if (event.type === 'turn/start') {
             open = isRecord(data) && isTurn(data.turn)
-                ? { turn: data.turn, assistants: [], files: [], fileSeqs: [], channel: false, desktop: false, userInput: false, blocked: false }
+                ? { turn: data.turn, assistants: [], files: [], fileSeqs: [], channel: false, desktop: false, userInput: false, blocked: false, speakers: {} }
                 : null
             continue
         }
         if (open === null) continue
         if (event.type === 'user/message') {
-            const origin = inputOrigin(isRecord(data) ? data.source : undefined, channel)
+            if (!isRecord(data)) continue
+            const { speaker } = resolve(data)
+            if (data.id !== undefined) open.speakers[String(data.id)] = speaker.kind
+            const origin = originOf(data.source, channel, speaker.kind)
             if (origin === null) continue
             if (origin.from === 'channel') open.channel = true
-            if (origin.from === 'desktop') open.desktop = true
-            if (origin.own) open.userInput = true
+            // 自己声明了回复不去出口的（team 面板里对成员说的话）不算这一轮由用户触发。
+            const local = data.source?.reply?.to === 'none'
+            if (origin.from === 'desktop' && !local) open.desktop = true
+            if (origin.own && !local) open.userInput = true
             continue
         }
         if (event.type === 'assistant/message') {
             if (!isRecord(data) || data.interrupted === true) continue
             if (isTurn(data.turn) && data.turn !== open.turn) continue
             const segments = modelSegmentsOf(data.message)
-            if (segments.join('\n').trim() === '') continue
             if (!sameSurfaceCopy(event, surface.get(event.seq))) {
                 open.blocked = true
                 continue
             }
-            open.assistants.push({ seq: event.seq, segments })
+            open.assistants.push({ seq: event.seq, text: segments.join('\n') })
             continue
         }
         if (event.type === PRESENTED_EVENT) {
@@ -494,28 +521,64 @@ export function extractSessionTurns(events, currentSurfaceEvents, incomingRecord
         if (event.type === 'turn/end') {
             const matched = isRecord(data) && data.turn === open.turn
             const reason = isRecord(data) ? data.reason : undefined
-            const completed = matched && isRecord(reason) && reason.kind === 'completed'
-            if (completed && !open.blocked && !open.channel) {
+            const eligible = matched && isRecord(reason) && ['completed', 'max-tokens'].includes(reason.kind)
+            if (eligible && !open.blocked && !open.channel) {
+                const reply = replyOf(open.turn)
                 const last = open.assistants.at(-1)
-                const text = last === undefined ? '' : last.segments.at(-1)
-                if (text.trim() !== '' || open.files.length > 0) {
-                    turns.push({
-                        turn: open.turn,
-                        endSeq: event.seq,
-                        endTime: typeof event.time === 'number' ? event.time : undefined,
-                        sourceSeqs: last === undefined ? [...open.fileSeqs] : [last.seq],
-                        text,
-                        files: [...open.files],
-                        byUser: open.desktop || userPending,
-                    })
-                }
+                const text = reply.kind === 'reply' ? reply.text : ''
+                if (reply.kind !== 'reply' || text.trim() !== '' || open.files.length > 0) turns.push({
+                    turn: open.turn,
+                    endSeq: event.seq,
+                    endTime: typeof event.time === 'number' ? event.time : undefined,
+                    sourceSeqs: last === undefined ? open.fileSeqs.length > 0 ? [...open.fileSeqs] : [event.seq] : [last.seq],
+                    text,
+                    replyKind: reply.kind,
+                    ...(reply.kind === 'withheld' ? { notice: reply.notice } : {}),
+                    ...(reply.kind === 'reply' && reply.truncated === true ? { truncated: true } : {}),
+                    files: [...open.files],
+                    byUser: open.desktop || userPending,
+                    desktop: open.desktop,
+                    speakers: open.speakers,
+                })
             }
-            if (completed) userPending = false
+            if (eligible) userPending = false
             else if (open.userInput) userPending = true
             open = null
         }
     }
     return turns
+}
+
+/**
+ * 轮末投递对账的候选：只记有渠道输入、有模型文字的完成轮及其绑定，不选正文、不绕过发送核对。
+ * 即使原件或 surface 核对挡住投递，这份只读诊断也保留该轮；是否明确不发仍问核心。
+ */
+export function replyObligations(events, incomingRecords) {
+    const inputs = new Map()
+    for (const row of incomingRecords) {
+        if (row.state !== 'accepted' || !isNonEmptyString(row.requestId)) continue
+        const bindings = inputs.get(row.requestId) ?? new Set()
+        bindings.add(row.bindingId)
+        inputs.set(row.requestId, bindings)
+    }
+    const obligations = []
+    let open = null
+    for (const event of events) {
+        const data = event?.data
+        if (event?.type === 'turn/start') {
+            open = isTurn(data?.turn) ? { turn: data.turn, bindings: new Set(), hasText: false } : null
+        } else if (open !== null && event?.type === 'user/message' && data?.source?.kind === 'user') {
+            for (const bindingId of inputs.get(data.source.rpcId) ?? []) open.bindings.add(bindingId)
+        } else if (open !== null && event?.type === 'assistant/message' && data?.turn === open.turn && data.interrupted !== true) {
+            open.hasText ||= modelSegmentsOf(data.message).length > 0
+        } else if (open !== null && event?.type === 'turn/end' && data?.turn === open.turn) {
+            if (open.hasText && ['completed', 'max-tokens'].includes(data.reason?.kind) && typeof event.time === 'number') {
+                for (const bindingId of open.bindings) obligations.push({ bindingId, turn: open.turn, endSeq: event.seq, endTime: event.time })
+            }
+            open = null
+        }
+    }
+    return obligations
 }
 
 /** 中日韩文字与全角标点：出口检查里一段话只要含有它们就不算英文旁白。 */
@@ -556,6 +619,63 @@ export function englishAsides(text) {
         found.push(joined)
     }
     return found
+}
+
+/** 回复语言核对：去掉代码、引文这些以后，英文单词至少这么多个，才可能算英文回复。 */
+export const ENGLISH_MIN_WORDS = 8
+/**
+ * 回复语言核对：英文单词多于汉字（含全角标点）的这么多倍，算主要是英文。按单词比、不按字母比：
+ * 一个汉字大致顶半个到一个英文单词，按字母比会把中文里夹的一段英文报错、提交说明这类内容算成英文回复。
+ */
+export const ENGLISH_RATIO = 2
+/** 回复语言核对只看草稿开头这么多个字符：判语言够了，几个正则在超长、病态的输入上也拖不住进程。 */
+export const LANGUAGE_SAMPLE_CHARS = 10_000
+
+/**
+ * 回复语言核对（`turnEnd`）：一段要交出的回复是不是主要是英文。
+ * 只看开头 `LANGUAGE_SAMPLE_CHARS` 个字符。先去掉不算模型自己说的话的部分：成对的代码块（围栏在行首，没闭合的不算）、
+ * 行内代码、引用行（`>`）、同一行里加引号的原文（中英文双引号、‘’、「」『』）、链接的地址（链接文字留着）、
+ * 网址和路径（带 `/` 或 `\` 的词、`www.` 开头的词）、像标识符的词（带数字、下划线、点、`@`、`#`、冒号、驼峰的）和全大写的缩写；
+ * 再数剩下的英文单词和汉字。
+ * @param {unknown} text - 模型这一段要交出的文字
+ * @returns {{ words: number, cjk: number, english: boolean }}
+ */
+export function replyLanguageOf(text) {
+    if (typeof text !== 'string') return { words: 0, cjk: 0, english: false }
+    const prose = text.slice(0, LANGUAGE_SAMPLE_CHARS)
+        .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '\n')
+        .split('\n')
+        .filter(line => !/^\s*>/.test(line))
+        .join('\n')
+        .replace(/`[^`\n]*`/g, ' ')
+        .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+        .replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』/g, ' ')
+        .replace(/\S+/g, token => (/[\\/]|^www\./i.test(token) ? ' ' : token))
+        .replace(/[A-Za-z0-9_.@#:+'’-]+/g, word => (/[0-9_@#:]|[A-Za-z][.][A-Za-z]|[a-z][A-Z]/.test(word) || /^[A-Z]{2,}s?$/.test(word) ? ' ' : word))
+    const words = (prose.match(/[A-Za-z][A-Za-z'’-]*/g) ?? []).length
+    const cjk = (prose.match(new RegExp(CJK_PATTERN.source, 'g')) ?? []).length
+    return { words, cjk, english: words >= ENGLISH_MIN_WORDS && words > ENGLISH_RATIO * cjk }
+}
+
+/** 回复语言核对：用户一条消息没有汉字时，至少这么多个拉丁字母才算他用拉丁文字写的。 */
+const USER_LATIN_MIN = 8
+
+/**
+ * 回复语言核对：用户一条消息是用什么文字写的。有汉字（含全角标点）算 `cjk`；没有汉字、去掉行内代码、网址和路径以后
+ * 至少 8 个拉丁字母算 `latin`；别的（只有图片、表情、数字、一两个字母）看不出来，交回 null。
+ * 开头渠道加的引用行（`〔引用…〕`）不算他自己写的。
+ * @param {unknown} text - 用户一条消息的原文
+ * @returns {'cjk' | 'latin' | null}
+ */
+export function userLanguageOf(text) {
+    if (typeof text !== 'string') return null
+    const own = text.replace(/^〔引用[^\n]*〕\n?/, '')
+    if (CJK_PATTERN.test(own)) return 'cjk'
+    const plain = own
+        .replace(/`[^`\n]*`/g, ' ')
+        .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ')
+        .replace(/\S*[\\/]\S*/g, ' ')
+    return (plain.match(/[A-Za-z]/g) ?? []).length >= USER_LATIN_MIN ? 'latin' : null
 }
 
 /**

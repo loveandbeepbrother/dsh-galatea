@@ -1,0 +1,7 @@
+# Galatea 的 CLI 执行方：注册 cli-agy 模型提供方，会话每轮起一个 Google 的 agy（Antigravity CLI）进程跑完。
+# 要在 profile 里给 cli-executor 写 drivers.agy.path（DSH 专用的、钉住版本的 agy 副本），Gemini API key 放在 DSH 凭据的
+# drivers.agy.credential（默认 llm-pi-ai/google）。DSH 跑在 Electron 里时还要写 node（跑钩子命令用的 node 程序）。
+# 没配好时执行方照样登记，每一轮写明原因失败。
+- insert:
+    - id: cli-executor
+      name: '@loveandbeepbrother/dsh-galatea-cli'

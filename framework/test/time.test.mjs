@@ -5,8 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { agoText, arrivalText, clockSecondsText, clockText, parseTimeText } from '../core/time.js'
-import { ulidTime, ulid } from '../memory/store.js'
+import { agoText, arrivalStamp, arrivalText, clockSecondsText, clockText, parseTimeText, spanText } from '../core/time.js'
 
 const AT = Date.parse('2026-11-08T01:24:05Z')
 
@@ -48,7 +47,32 @@ test('解析：我们给出的串原样传回来是同一刻；Z、+0800、T 都
     assert.ok(Number.isNaN(parseTimeText('不是时间', 'UTC')))
 })
 
-test('ULID 里能解出生成时刻（便签的创建时间从这里来）', () => {
-    assert.equal(ulidTime(ulid(AT)), AT)
-    assert.ok(Number.isNaN(ulidTime('不是编号')))
+test('时长文字：不到一小时按分钟（四舍五入），满一小时带小时，满 48 小时按天', () => {
+    assert.equal(spanText(0), '0 分钟')
+    assert.equal(spanText(4 * 60_000 + 29_000), '4 分钟', '四舍五入到分钟')
+    assert.equal(spanText(59 * 60_000), '59 分钟')
+    assert.equal(spanText(60 * 60_000), '1 小时')
+    assert.equal(spanText(101 * 60_000), '1 小时 41 分钟')
+    assert.equal(spanText(47 * 60 * 60_000 + 59 * 60_000), '47 小时 59 分钟')
+    assert.equal(spanText(48 * 60 * 60_000), '2 天', '满 48 小时按天（向下取整）')
+    assert.equal(spanText(50 * 60 * 60_000), '2 天')
+})
+
+test('标注时刻：转来的话排队超过一分钟写明发出时刻和等了多久；用户本人的话、排得不久的照旧只写时刻', () => {
+    const at = Date.parse('2026-11-08T01:24:00Z')
+    const tz = 'Asia/Shanghai'
+    assert.equal(arrivalStamp(at, at + 30_000, tz, { owner: false }), '11-08 周日 09:24 +08:00')
+    assert.equal(arrivalStamp(at, at + 7 * 60_000, tz, { owner: false }), '发于 11-08 周日 09:24 +08:00，排队 7 分钟后才交到')
+    assert.equal(arrivalStamp(at, at + 125 * 60_000, tz, { owner: false }), '发于 11-08 周日 09:24 +08:00，排队 2 小时 5 分钟后才交到')
+    assert.equal(arrivalStamp(at, at + 120 * 60_000, tz, { owner: false }), '发于 11-08 周日 09:24 +08:00，排队 2 小时后才交到')
+    assert.equal(arrivalStamp(at, at + 7 * 60_000, tz, { owner: true }), '11-08 周日 09:24 +08:00', '用户本人的话不写')
+    assert.equal(arrivalStamp(at, at + 7 * 60_000, tz), '11-08 周日 09:24 +08:00', '不说是谁的按本人')
+})
+
+test('本人晚到时间头按渠道收件时刻算，不按核心入箱时刻', () => {
+    const spokeAt = Date.parse('2026-11-24T01:22:05Z')
+    const receivedAt = spokeAt + 26 * 60_000
+    const arrivedAt = receivedAt + 2 * 60_000
+    assert.equal(arrivalStamp(arrivedAt, arrivedAt + 5 * 60_000, 'Asia/Shanghai', { owner: true, spokeAt, receivedAt }),
+        '发于 11-24 周二 09:22 +08:00，26 分钟后才收到')
 })

@@ -7,8 +7,8 @@
  * 目标会话是 binding 固定的那条普通会话。`sessionQuery.observeSession(sessionId)` 只读
  * 观察同一个 id：header.id 必须相同，且必须不是子 agent 会话（只按
  * `origin === 'subagent'`；普通 fork 的 parentSession 合法）。
- * 目标永远不由调用者或 UI 焦点指定；输入只走公开的 `sessionController.prompt`，由它
- * 恢复准确 Agent。本模块不调用 create，不取得、取消或释放 Agent handle。只使用 Node
+ * 目标永远不由调用者或 UI 焦点指定；输入和作者一起交给框架核心的 `core.prompt`（排空时先不交），
+ * 由上游恢复准确 Agent。本模块不调用 create，不取得、取消或释放 Agent handle。只使用 Node
  * 内置库，不安装平台连接或 UI。
  *
  * 结果语义：
@@ -19,13 +19,14 @@
  *     已核对过一次真实证据，但持久屏障无法确认为真（或 prompt 失败且无证据）。
  *     调用方不得因此自动重发，应先对账。
  *
- * 抛出的 IngressError：参数类 INVALID_CONTEXT / INVALID_BINDING /
- * INVALID_MESSAGE（先于任何 Host 调用）；SESSION_UNAVAILABLE（目标 id 不符、子 agent
+ * 抛出的 IngressError：INVALID_CONTEXT（Host 依赖或准入接口缺失）、INVALID_BINDING、
+ * INVALID_MESSAGE（输入形状、作者或上游入箱前的内容校验失败）；SESSION_UNAVAILABLE（目标 id 不符、子 agent
  * 会话）；OBSERVATION_UNAVAILABLE
  * （预读失败，绝不盲读准入）；INPUT_CONFLICT（同一 requestId 的原生原件有歧义，
  * 不重发也不报成功）；INGRESS_CLOSED。
  */
 
+import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createHash } from 'node:crypto';
 import { IMAGE_MEDIA_TYPES } from './media.js';
 import { CHANNEL_RELAY_PREFIX, CHANNEL_REQUEST_PREFIX, userInputOf } from './replies.js';
@@ -97,9 +98,9 @@ function normalizeHost(ctx) {
     if (!isRecord(ctx)) {
         fail('INVALID_CONTEXT', 'ctx 必须是 Host 依赖对象');
     }
-    const { sessionController, sessionQuery, sessions, core } = ctx;
-    if (!isRecord(sessionController) || typeof sessionController.prompt !== 'function') {
-        fail('INVALID_CONTEXT', 'ctx.sessionController.prompt 缺失');
+    const { sessionQuery, sessions, core } = ctx;
+    if (!isRecord(core) || typeof core.prompt !== 'function') {
+        fail('INVALID_CONTEXT', 'ctx.core.prompt 缺失：渠道要接框架核心');
     }
     if (!isRecord(sessionQuery) || typeof sessionQuery.observeSession !== 'function') {
         fail('INVALID_CONTEXT', 'ctx.sessionQuery.observeSession 缺失');
@@ -111,12 +112,8 @@ function normalizeHost(ctx) {
     ) {
         fail('INVALID_CONTEXT', 'ctx.sessions.get / ctx.sessions.flush 缺失');
     }
-    // 谁说的由入口在 prompt 之前向框架核心声明，不再靠请求号前缀事后去认。
-    if (!isRecord(core) || typeof core.provenance?.declare !== 'function') {
-        fail('INVALID_CONTEXT', 'ctx.core.provenance.declare 缺失：渠道要接框架核心');
-    }
     // 只借用引用：不创建、不恢复、不关闭、不替换任何借用服务，也不持有 Agent handle。
-    return Object.freeze({ sessionController, sessionQuery, sessions, core });
+    return Object.freeze({ sessionQuery, sessions, core });
 }
 
 /**
@@ -124,7 +121,7 @@ function normalizeHost(ctx) {
  * 加前缀。正文与 senderId 一律不进入 ID；messageId 保持渠道原始字符串。
  * 渠道代为放进来的（转交、等待到期提醒，`relayed`）用另一个前缀，进了会话日志也和用户本人的话分得开。
  */
-function computeRequestId(binding, messageId, relayed) {
+export function computeRequestId(binding, messageId, relayed) {
     const digest = createHash('sha256')
         .update(JSON.stringify([
             REQUEST_VERSION,
@@ -172,8 +169,11 @@ function normalizeMessage(message, binding) {
     if (message.relayed !== undefined && typeof message.relayed !== 'boolean') {
         fail('INVALID_MESSAGE', 'message.relayed 只能是布尔值');
     }
+    if (message.steer !== undefined && typeof message.steer !== 'boolean') {
+        fail('INVALID_MESSAGE', 'message.steer 只能是布尔值');
+    }
     if (!isRecord(message.origin) || !isRecord(message.origin.speaker) || typeof message.origin.speaker.kind !== 'string') {
-        fail('INVALID_MESSAGE', 'message.origin 要写明 { speaker, via? }：谁说的由入口声明');
+        fail('INVALID_MESSAGE', 'message.origin 要写明 { speaker, via?, link?, reply? }');
     }
     if (typeof message.text !== 'string' || (message.text.trim() === '' && images.length === 0)) {
         fail('INVALID_MESSAGE', 'message.text 必须是非空白字符串（只有图片时可为空串）');
@@ -183,7 +183,16 @@ function normalizeMessage(message, binding) {
         messageId: message.messageId,
         text: message.text,
         images,
-        origin: Object.freeze({ speaker: Object.freeze({ ...message.origin.speaker }), ...message.origin.via === undefined ? {} : { via: Object.freeze({ ...message.origin.via }) } }),
+        // 会话在跑一轮时插进这一轮（上游 steer，只交一次），否则排成新的一轮。
+        mode: message.steer === true ? 'steer' : 'queue',
+        origin: Object.freeze({
+            speaker: Object.freeze({ ...message.origin.speaker }),
+            ...message.origin.via === undefined ? {} : { via: Object.freeze({ ...message.origin.via }) },
+            ...message.origin.link === undefined ? {} : { link: message.origin.link },
+            ...message.origin.reply === undefined ? {} : { reply: Object.freeze({ ...message.origin.reply }) },
+            ...message.origin.spokeAt === undefined ? {} : { spokeAt: message.origin.spokeAt },
+            ...message.origin.receivedAt === undefined ? {} : { receivedAt: message.origin.receivedAt },
+        }),
     });
 }
 
@@ -423,15 +432,15 @@ class MainTextIngress {
                 : unknownResult(sessionId, request);
         }
 
-        // 先声明这条是谁说的、从哪来：核心在这一步的 pre-step 按请求号写进 source.speaker、source.via。
-        // 同一个请求号重复声明、内容相同算一次（结果不明重试时会再来一次）。放在 prompt 的 try 外面：
-        // 声明失败是写错了，要报出来，不能当成 prompt 失败、悄悄落成"结果不明"。
-        this.#host.core.provenance.declare(request.requestId, request.origin);
         try {
             await this.#promptOnce(sessionId, request, signal);
         } catch (error) {
-            // 取消/关闭不吞；其余 prompt 失败留给下面“一次真实证据核对”决定结论。
+            // 取消/关闭不吞；部署前排空也不吞：确定没交上游，原件照旧 queued，不落成"结果不明"。
             this.#rethrowIfAborted(error);
+            if (error instanceof IngressError && error.code === 'DRAINING') throw error;
+            if (error?.code === 'INVALID_PROMPT_ATTRIBUTION') fail('INVALID_MESSAGE', describeError(error), { cause: error });
+            if (error?.code === 'PROMPT_WITH_SOURCE_UNAVAILABLE') fail('INVALID_CONTEXT', describeError(error), { cause: error });
+            // 投递结果不明时由下面的一次证据核对决定结论。
         }
         this.#assertOpen();
 
@@ -525,30 +534,33 @@ class MainTextIngress {
     }
 
     /**
-     * 原生 prompt 请求形状固定；source {kind:'user', rpcId:requestId} 由现有
-     * controller 保存。内部复用官方 requestId 去重，但不 flush，也不调用 create。
+     * 原生 prompt 请求形状固定。控制器将作者与 {kind:'user', rpcId:requestId} 一起保存，
+     * 并复用官方 requestId 去重。
      */
     async #promptOnce(sessionId, request, signal) {
         const payload = Object.freeze({
             requestId: request.requestId,
             sessionId,
-            mode: 'queue',
+            mode: request.mode,
             content: Object.freeze([
                 ...request.text === '' ? [] : [Object.freeze({ type: 'text', text: request.text })],
                 ...request.images.map(image => Object.freeze({ type: 'image', mediaType: image.mediaType, data: image.data })),
             ]),
         });
-        const result = await this.#host.sessionController.prompt(payload, signal);
+        const result = await this.#host.core.prompt(payload, request.origin, signal);
         this.#assertOpen();
+        if (isRecord(result) && result.draining === true) {
+            throw new IngressError('DRAINING', '部署前排空中：先留在渠道里，排空结束再准入');
+        }
         if (!isRecord(result) || result.accepted !== true) {
-            throw new IngressError('PROMPT_NOT_ACCEPTED', 'sessionController.prompt 未返回 {accepted:true}');
+            throw new IngressError('PROMPT_NOT_ACCEPTED', 'core.prompt 未返回 {accepted:true}');
         }
     }
 }
 
 /**
  * 创建主助手私聊文本准入 helper。
- * @param {object} ctx Host 依赖：sessionController/sessionQuery/sessions
+ * @param {object} ctx Host 依赖：core（prompt）/sessionQuery/sessions
  * @param {object} binding 渠道所有者已配对确认的本人与固定会话
  *   {platform,accountId,conversationId,senderId,sessionId}
  * @returns {{admit(message: object): Promise<object>, close(): Promise<void>}}

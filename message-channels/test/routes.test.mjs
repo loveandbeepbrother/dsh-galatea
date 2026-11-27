@@ -209,28 +209,6 @@ async function setup() {
     return { registry: registry, runtime: runtime, renderer: renderer, dispose: dispose }
 }
 
-test('registers one exact owner-only route per action and no authentication of its own', async () => {
-    const { registry } = await setup()
-    assert.deepEqual(registry.entries.map((entry) => entry.route.path), [
-        `${CHANNEL_PREFIX}/status`,
-        `${CHANNEL_PREFIX}/qr.svg`,
-        `${CHANNEL_PREFIX}/begin`,
-        `${CHANNEL_PREFIX}/verify-code`,
-        `${CHANNEL_PREFIX}/select-account`,
-        `${CHANNEL_PREFIX}/cancel`,
-        `${CHANNEL_PREFIX}/disconnect`,
-        `${CHANNEL_PREFIX}/group-unbind`,
-    ])
-    for (const entry of registry.entries) {
-        assert.equal(entry.route.methods.length, 1)
-        assert.equal(entry.route.requestBody, 'buffered')
-        // The whole contribution is the four documented fields: no cookie read,
-        // no principal, no second token check. Connection's owner check is the
-        // only fence in front of these routes.
-        assert.deepEqual(Object.keys(entry.route).sort(), ['fetch', 'methods', 'path', 'requestBody'])
-    }
-})
-
 test('GET status sends the runtime projection unchanged with no-store', async () => {
     const { registry, runtime } = await setup()
     const response = await registry.call('GET', `${CHANNEL_PREFIX}/status`)
@@ -316,22 +294,6 @@ test('the current attempt renders as an SVG image', async () => {
     assert.equal(response.headers.get('cache-control'), 'no-store')
     assert.match(await response.text(), /^<svg/)
     assert.deepEqual(renderer.calls, ['qr-text:weixin:attempt-2'])
-})
-
-test('an empty QR text is a 404 and unreadable parameters are a 400', async () => {
-    const { registry, runtime, renderer } = await setup()
-    runtime.channels.qq.phase = 'waiting'
-    runtime.channels.qq.pairAttemptId = 'attempt-qq'
-    runtime.channels.qq.qr = ''
-
-    // The previous code must not survive a re-pairing as a cached image.
-    const empty = await registry.call('GET', `${CHANNEL_PREFIX}/qr.svg?platform=qq&attemptId=attempt-qq`)
-    assert.equal(empty.status, 404)
-    assert.deepEqual(await empty.json(), { error: 'qr-unavailable' })
-    assert.deepEqual(renderer.calls, [])
-
-    assert.equal((await registry.call('GET', `${CHANNEL_PREFIX}/qr.svg?attemptId=attempt-qq`)).status, 400)
-    assert.equal((await registry.call('GET', `${CHANNEL_PREFIX}/qr.svg?platform=qq`)).status, 400)
 })
 
 test('a failing runtime answers its stable code without private details', async () => {

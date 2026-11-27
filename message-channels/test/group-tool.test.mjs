@@ -6,7 +6,8 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CHANNEL_RULES, channelGuidance, findSession, isArchivedSession, runGroupTool } from '../index.js'
+import { CHANNEL_RULES, channelGuidance, runGroupTool } from '../index.js'
+import { createTools } from '../../framework/core/tools.js'
 
 /** 宿主的项目登记表与会话列表。 */
 function fakeCtx({ archived = [] } = {}) {
@@ -57,25 +58,6 @@ function fakeRuntime(answers = {}) {
 
 const execOf = (sessionId, extra = {}) => ({ agent: { session: { id: sessionId, header: {} }, ...extra } })
 
-test('findSession：按会话 id、会话标题、项目标题依次找；归档的不算；同名与找不到时给候选', async () => {
-    const ctx = fakeCtx({ archived: ['s-old'] })
-    assert.deepEqual(await findSession(ctx, 's-voyage'), { sessionId: 's-voyage', title: '示例书·项目会话' })
-    assert.deepEqual(await findSession(ctx, '远航·项目会话'), { sessionId: 's-project', title: '远航·项目会话' })
-    assert.deepEqual(await findSession(ctx, '示例书'), { sessionId: 's-voyage', title: '示例书·项目会话' })
-    // 任务会话按 id 找得到（由运行态说明为什么不行），按标题不算。
-    assert.equal((await findSession(ctx, 'session-task-1')).sessionId, 'session-task-1')
-    assert.equal((await findSession(ctx, '任务·润色')).reason, 'NONE')
-    const dup = await findSession(ctx, '设定')
-    assert.equal(dup.reason, 'AMBIGUOUS')
-    assert.deepEqual(dup.candidates.map(item => item.sessionId), ['s-dup-1', 's-dup-2'])
-    const none = await findSession(ctx, '旧讨论')
-    assert.equal(none.reason, 'NONE')
-    assert.deepEqual(none.candidates, [], '归档的会话不当候选')
-    assert.equal(isArchivedSession(ctx, 's-old'), true)
-    assert.equal(isArchivedSession(ctx, 's-project'), false)
-    assert.equal(isArchivedSession({ get: () => undefined }, 's-project'), undefined)
-})
-
 test('绑定工具：不写 session 就是接到自己；写项目标题时接它的项目会话；replace 原样转交；子代理不能调用', async () => {
     const ctx = fakeCtx()
     const runtime = fakeRuntime()
@@ -88,7 +70,14 @@ test('绑定工具：不写 session 就是接到自己；写项目标题时接�
     await runGroupTool(ctx, runtime, { action: 'bind', group: '888' }, execOf('s-unlisted'))
     assert.deepEqual(runtime.calls[2][1].sessionId, 's-unlisted')
     assert.match(await runGroupTool(ctx, runtime, { action: 'bind', session: '设定' }, execOf('s-main')), /有几个会话都叫「设定」/)
-    assert.match(await runGroupTool(ctx, runtime, { action: 'bind', group: '777' }, execOf('s-main', { parentAgent: {} })), /子代理不能/)
+    const tools = createTools({ roleOf: () => 'hub', headerOf: () => ({}), externalOf: () => undefined })
+    let registered
+    tools.register({ register(definition) { registered = definition; return () => {} } }, {
+        name: 'assistant_channel_group', execute: (args, exec) => runGroupTool(ctx, runtime, args, exec),
+    }, { effect: 'write' })
+    await assert.rejects(registered.execute({ action: 'bind', group: '777' }, execOf('sample-sub', {
+        session: { id: 'sample-sub', header: { origin: 'subagent', parentSession: 's-main' } },
+    })), { message: '子代理不能调这个写工具（assistant_channel_group），请让主会话自己做。' })
     assert.match(await runGroupTool(ctx, runtime, { action: 'other' }, execOf('s-main')), /action 只能是/)
     assert.equal(runtime.calls.length, 3, '找不到会话、子代理、错的 action 都到不了运行态')
 })

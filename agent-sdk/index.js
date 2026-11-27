@@ -14,15 +14,20 @@ import { pathToFileURL } from 'node:url'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { z } from 'zod'
-import { AgentSdkAdapter, IMAGE_REMIND_BYTES, withExtraHooks } from './adapter.js'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { AgentSdkAdapter, EXECUTOR, IMAGE_REMIND_BYTES } from './adapter.js'
+import { describeError, createMemoryJobs, gateRecordSchema } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createProcessParser, entrypointOf, interruptedTurns } from './transcript.js'
 import { DEFAULT_HANDOFF_CHARS, QUOTA_SOURCE, SURFACE_SOURCE } from './plan.js'
-import { QUOTA_DEFAULTS, USAGE_LIMIT, sessionAfter } from './quota.js'
+import { GATE_CODES, QUOTA_DEFAULTS, sessionAfter } from './quota.js'
+
+/** 内存上限助手起不来、受限会话的进程没开时，这一轮失败的错误码。 */
+export const MEMORY_GUARD_DOWN = 'AGENT_SDK_MEMORY_GUARD'
 
 export const name = 'agent-sdk-executor'
 export const inject = ['llm', 'agents', 'storageDomain', 'tools', 'core']
@@ -75,36 +80,6 @@ export const bindingDomainSpec = defineDomain({
     },
 })
 
-/** 一个额度窗口的用量（占比 0–1）与重置时间。 */
-const windowSchema = z.object({
-    utilization: z.number().nullable(),
-    resetsAt: z.number().nullable(),
-    status: z.string().nullable(),
-    at: z.number(),
-}).strict()
-
-/** 一个会话在一次额度用完里的积压记录。 */
-const ledgerSchema = z.object({
-    firstAt: z.number(),
-    lastAt: z.number(),
-    rejected: z.number().int().nonnegative(),
-    delivered: z.number().int().nonnegative(),
-    pending: z.number().int().nonnegative(),
-    sources: z.array(z.string()),
-    interrupted: z.array(z.object({ at: z.number(), cause: z.string() }).strict()),
-    /**
-     * 恢复后的唤醒：`pending` 待唤醒、`delivered` 已交出而这一轮还没完成、`answered` 恢复后答过、`failed` 被唤醒的那一轮没有正常结束、
-     * `deferred` 不唤醒（后台思考）、`unavailable` 交不出去。
-     */
-    wake: z.enum(['pending', 'delivered', 'answered', 'failed', 'deferred', 'unavailable']).nullable(),
-    wokeAt: z.number().nullable(),
-    answeredAt: z.number().nullable(),
-    /** 交过几次唤醒（第几次用第几个转交键）。 */
-    attempts: z.number().int().nonnegative(),
-    /** 恢复后核对时报过"没接上"的时间；没报过的没有这一项。 */
-    reportedAt: z.number().optional(),
-}).strict()
-
 /** 额度闸门：只有一条记录 `gate`。 */
 export const quotaDomainSpec = defineDomain({
     name: 'galatea_agent_sdk_quota',
@@ -112,28 +87,7 @@ export const quotaDomainSpec = defineDomain({
     layout: 'per-record',
     tables: {
         gate: {
-            valueSchema: z.object({
-                state: z.enum(['open', 'limited']),
-                outageId: z.string().nullable(),
-                since: z.number().nullable(),
-                resetsAt: z.number().nullable(),
-                rateLimitType: z.string().nullable(),
-                model: z.string().nullable(),
-                lastProbeAt: z.number().nullable(),
-                probeVia: z.string().nullable(),
-                windows: z.record(z.string(), windowSchema),
-                backlog: z.record(z.string(), ledgerSchema),
-                last: z.object({
-                    outageId: z.string(),
-                    since: z.number(),
-                    recoveredAt: z.number(),
-                    via: z.string(),
-                    rateLimitType: z.string().nullable(),
-                    resetsAt: z.number().nullable(),
-                    sessions: z.record(z.string(), ledgerSchema),
-                }).strict().nullable(),
-                updatedAt: z.number(),
-            }).strict(),
+            valueSchema: gateRecordSchema,
         },
     },
 })
@@ -158,11 +112,55 @@ export function authProblem(config) {
         + '或 auth: existing-login（用本机 Claude Code 已有的登录）。'
 }
 
+/** 绝对路径写成 Claude Code 权限规则用的形式：Windows 的 `D:\a\b` 写成 `//d/a/b`（实测 `//D:/` 那种不生效）。 */
+export function ruleRoot(path) {
+    const full = resolve(path).replace(/\\/g, '/')
+    const drive = /^([A-Za-z]):\/(.*)$/.exec(full)
+    return drive ? `//${drive[1].toLowerCase()}/${drive[2]}`.replace(/\/$/, '') : `/${full}`.replace(/\/$/, '')
+}
+
+/**
+ * 核心收窄策略里和执行方无关的禁止规则（`{ kinds, under }`）翻成 Claude Code 的权限规则：
+ * 读、搜翻成 `Read(<根>/**)`，写、改翻成 `Edit(<根>/**)`；同样的规则只留一条。别的类别（shell、web、mcp 等）
+ * Claude Code 没有按目录写的规则，不翻（这些工具也没有目标路径，核心那边一样挡不住）。
+ */
+export function claudeDeny(deny) {
+    const rules = []
+    for (const { kinds, under } of deny) {
+        const root = ruleRoot(under)
+        if (kinds.includes('read') || kinds.includes('search')) rules.push(`Read(${root}/**)`)
+        if (kinds.includes('write') || kinds.includes('edit')) rules.push(`Edit(${root}/**)`)
+    }
+    return [...new Set(rules)]
+}
+
 /** 进程的环境：`api-key` 时去掉订阅登录的令牌，只按 API key 认证。 */
 export function processEnv(base, config) {
     const env = { ...base, ...config.env }
     if (config.auth === 'api-key') delete env.CLAUDE_CODE_OAUTH_TOKEN
     return env
+}
+
+/** 末端会话环境计划：按真实平台认键，单项请求覆盖父值，重名请求不能声明全保真。 */
+function planSessionEnv(base, requested, platform) {
+    const identity = key => platform === 'win32' ? key.toUpperCase() : key
+    const entries = new Map()
+    // Windows 的 Node 子进程环境按排序后的第一个等价键取值；没有请求的父变量保持该语义。
+    const baseKeys = Object.keys(base)
+    if (platform === 'win32') baseKeys.sort()
+    for (const key of baseKeys) {
+        const name = identity(key)
+        if (!entries.has(name)) entries.set(name, [key, base[key]])
+    }
+    const requestedKeys = new Set()
+    let sessionEnv = true
+    for (const [key, value] of Object.entries(requested)) {
+        const name = identity(key)
+        if (requestedKeys.has(name)) sessionEnv = false
+        requestedKeys.add(name)
+        entries.set(name, [key, value])
+    }
+    return { env: Object.fromEntries(entries.values()), sessionEnv }
 }
 
 export const Config = Schema.object({
@@ -173,8 +171,6 @@ export const Config = Schema.object({
     defaultCwd: Schema.string().default('')
         .description('会话没有工作目录时使用的目录；空就是用户主目录'),
     permissionMode: Schema.union(['auto', 'dontAsk', 'acceptEdits', 'default']).default('auto'),
-    effort: Schema.union(['low', 'medium', 'high', 'xhigh']).default('high')
-        .description('推理强度；经设置覆盖层交给进程，不随共用的 Claude Code 配置目录变化'),
     models: Schema.array(Schema.object({
         id: Schema.string().required(),
         name: Schema.string().required(),
@@ -251,7 +247,7 @@ export function visibleSkills(configDir, pluginSkills, logger) {
             .filter(name => name !== SYNCED_SKILLS && existsSync(join(root, name, 'SKILL.md')))
             .sort()
     } catch (error) {
-        if (error?.code !== 'ENOENT') logger?.warn?.(`galatea-agent-sdk: 读不了 skill 目录 ${root}：${error?.message ?? error}`)
+        if (error?.code !== 'ENOENT') logger?.warn?.(`galatea-agent-sdk: 读不了 skill 目录 ${root}：${describeError(error)}`)
     }
     return [...own, ...pluginSkills.filter(name => !own.includes(name))]
 }
@@ -305,7 +301,8 @@ export function probeEgress(env, { timeoutMs = 15_000, signal } = {}) {
 
 /**
  * 额度闸门的快照换成核心的通用形状（`quotaGate.detail`）：`window` 是用完的那个窗口（Claude 叫 rateLimitType），
- * `windows` 每个窗口只给用量占比和重置时间。状态不在这里给，核心从 `state` 取。
+ * `windows` 每个窗口只给用量占比和重置时间。`cause`、`reason` 说明这次停用是额度用完还是账号用不了（账号时 `reason` 是 SDK 的错误码）。
+ * 状态不在这里给，核心从 `state` 取。
  */
 export function quotaDetailOf(snapshot) {
     const windows = Object.fromEntries(Object.entries(snapshot?.windows ?? {})
@@ -317,16 +314,19 @@ export function quotaDetailOf(snapshot) {
         window: snapshot?.rateLimitType ?? null,
         outageId: snapshot?.outageId ?? null,
         windows,
+        cause: snapshot?.cause ?? null,
+        reason: snapshot?.reason ?? null,
     }
 }
 
 /** 产品工具在 Claude Code 里的 MCP 服务器名；配置里另加的服务器不能用它。 */
 export const PRODUCT_SERVER = 'dsh'
 
-export function apply(ctx, config) {
-    // 另加的服务器和产品工具重名会把产品工具顶掉：启动就报错，不静默覆盖。
-    if (Object.hasOwn(config.mcpServers ?? {}, PRODUCT_SERVER)) {
-        throw new Error(`galatea-agent-sdk: mcpServers 里不能有名为 ${PRODUCT_SERVER} 的服务器，这个名字留给框架的产品工具；请改名`)
+export function apply(ctx, config, { platform = process.platform } = {}) {
+    // 另加的服务器名和产品工具重名或前缀冲突会混淆公开工具名：启动就报错，不静默覆盖。
+    const conflictingServer = Object.keys(config.mcpServers ?? {}).find(server => server === PRODUCT_SERVER || server.startsWith(`${PRODUCT_SERVER}__`))
+    if (conflictingServer !== undefined) {
+        throw new Error(`galatea-agent-sdk: mcpServers 里不能有名为 ${conflictingServer} 的服务器，这个名字留给框架的产品工具；请改名`)
     }
     let sdk
     let domain
@@ -355,7 +355,7 @@ export function apply(ctx, config) {
         processes().then((table) => {
             if (table.get(claudeSessionId) !== undefined) return
             return table.put(claudeSessionId, { sessionId: String(sessionId), at: Date.now() })
-        }).catch(error => ctx.logger?.warn?.(`galatea-agent-sdk: 进程归属没记下（${claudeSessionId} → ${sessionId}）：${error?.message ?? error}`))
+        }).catch(error => ctx.logger?.warn?.(`galatea-agent-sdk: 进程归属没记下（${claudeSessionId} → ${sessionId}）：${describeError(error)}`))
     }
     const attachments = () => {
         const store = ctx.get('attachments')
@@ -363,19 +363,35 @@ export function apply(ctx, config) {
         return store
     }
 
-    // 别的插件给 Claude Code 进程另加钩子：服务 `agentSdk.addHooks(sessionId => ({ 事件名: [匹配项] }))`，交回注销函数；
-    // 下一次打开进程时生效。本包自己不挂这类钩子。
-    const hookProviders = new Set()
-    ctx.provide('agentSdk', {
-        addHooks(provider) {
-            if (typeof provider !== 'function') throw new TypeError('addHooks 要一个函数：sessionId => 钩子')
-            hookProviders.add(provider)
-            return () => hookProviders.delete(provider)
-        },
-    })
+    // 按会话收窄进程：别的插件（team、项目任务）登记在框架核心的 `core.sessionPolicy`，这里每次打开进程时现取。
+    // `skills` 是这个会话还能用的 skill 名单；`deny` 是和执行方无关的禁止规则，这里翻成 Claude Code 的（`claudeDeny`）；
+    // `env` 并进这个会话进程的环境（子进程继承，比如限制数学库的线程数）；`memoryLimitMB` 是整棵进程树的提交内存上限
+    // （Windows 作业对象，见框架的 executor/jobs.js）。几家的怎么合在核心（见核心的 policy.js）；哪一家出错就不开进程：
+    // 收窄失败时宁可不跑，也不带着没收窄的权限跑。
+    // 几道核对（先搜再答、回复前核对、guards 等）登记在框架核心的 `core.hooks`，执行方在 Claude Code 的钩子里调它。
+    const policyOf = sessionId => ctx.core.sessionPolicy.of(sessionId)
+    const sessionEnvPlan = sessionId => planSessionEnv(processEnv(scrubbedParentEnv(), config),
+        sessionId === undefined ? {} : policyOf(sessionId).env, platform)
+    // 声明了内存上限的会话由它起进程、放进作业对象；助手一个执行方一个，插件卸下时关掉。
+    const memoryJobs = createMemoryJobs({ category: 'agent-sdk', label: 'Claude Code', platform, report: (kind, detail) => ctx.core.report(kind, detail) })
+    ctx.effect(() => () => memoryJobs.close(), 'agent-sdk-executor: memory jobs')
+    const { resolve } = ctx.core.provenance
     const adapter = new AgentSdkAdapter(config.defaultCwd === '' ? { ...config, defaultCwd: homedir() } : config, {
         ready: ensureReady,
-        extraHooks: sessionId => [...hookProviders].reduce((hooks, provider) => withExtraHooks(hooks, provider(sessionId)), {}),
+        resolve,
+        // 几道核对在框架核心：执行方在自己的 Claude Code 钩子里调它，判定和合成都在核心那一侧。
+        hooks: {
+            run: (event, input) => ctx.core.hooks.run(event, input),
+            failed: (event, detail) => ctx.core.hooks.failed(event, detail),
+            beginTurn: sessionId => ctx.core.hooks.beginTurn(sessionId),
+            bindTurn: (sessionId, hookTurn, options) => ctx.core.hooks.bindTurn(sessionId, hookTurn, options),
+            detachTurn: (sessionId, hookTurn) => ctx.core.hooks.detachTurn(sessionId, hookTurn),
+            abandonTurn: (sessionId, hookTurn, reason) => ctx.core.hooks.abandonTurn(sessionId, hookTurn, reason),
+            segments: (sessionId, options) => ctx.core.hooks.segments(sessionId, options),
+            SENTINEL: ctx.core.hooks.SENTINEL,
+        },
+        turns: { open: sessionId => ctx.core.turns.open(sessionId) },
+        readFile: path => readFile(path, 'utf8'),
         loadSdk: () => sdk,
         bindings: {
             get: sessionId => table().get(sessionId),
@@ -386,17 +402,40 @@ export function apply(ctx, config) {
         readImage: (ref, target, signal) => attachments().readImageRequest(ref, target, signal),
         imagePath: ref => attachments().imageHostPath(ref),
         // 产品工具经核心的工具端点交：哪些交、谁能调、只读、发起者都在核心那一侧。
-        toolEndpoint: sessionId => ctx.core.toolEndpoint.open(sessionId),
+        toolEndpoint: sessionId => ctx.core.toolEndpoint.open(sessionId, { guarded: EXECUTOR }),
+        mcpIdentityOf: name => ctx.core.mcpIdentityOf(name),
+        subagentAllowed: name => ctx.core.subagentAllowed(name),
         closeToolEndpoint: token => ctx.core.toolEndpoint.close(token),
         // Claude Code 自己开的一轮：经框架核心唯一的入口放进会话，回复往哪去照会话的规矩。
         surface: async (sessionId, { key, text }) => {
             const result = await ctx.core.deliver(sessionId, { key, text, source: { kind: SURFACE_SOURCE, key }, speaker: SPEAKER })
             if (result.status === 'unavailable') throw new Error(`自己开的一轮没交进会话：${result.reason}`)
         },
-        env: () => processEnv(scrubbedParentEnv(), config),
+        // 会话进程的环境再并上各家按会话声明的变量；不带会话的辅助请求只用全局的。
+        env: sessionId => sessionEnvPlan(sessionId).env,
         authProblem: () => authProblem(config),
         // 每次打开进程时现读：用户新装的 skill 下一个进程就能用。
-        skills: () => (config.pluginSkills === undefined ? undefined : visibleSkills(config.env.CLAUDE_CONFIG_DIR, config.pluginSkills, ctx.logger)),
+        skills: (sessionId) => {
+            const limit = policyOf(sessionId).skills
+            if (config.pluginSkills === undefined && limit === undefined) return undefined
+            const base = visibleSkills(config.env.CLAUDE_CONFIG_DIR, config.pluginSkills ?? [], ctx.logger)
+            return limit === undefined ? base : base.filter(name => limit.includes(name))
+        },
+        deny: sessionId => claudeDeny(policyOf(sessionId).deny),
+        // 有内存上限的会话：给 Agent SDK 一个自己起进程的函数；没有上限时不给，照 SDK 的默认起法。
+        spawnFor: async (sessionId) => {
+            const limitMB = policyOf(sessionId).memoryLimitMB
+            // 自己起进程时 SDK 不读标准错误：交给日志，和默认起法一样能看到。
+            if (limitMB === undefined) return undefined
+            try {
+                return await memoryJobs.prepare(sessionId, limitMB, { stderr: line => ctx.logger?.debug?.(`galatea-agent-sdk: ${line}`) })
+            } catch (error) {
+                // 原因带进这一轮的失败（turn-failed 里能看出是一整类会话的问题，不是这一个会话偶发）。
+                throw new LlmError(`内存上限助手起不来（${describeError(error)}）：设了进程内存上限的会话（项目会话、team 成员）现在都开不了轮，这一轮的进程没有开`, MEMORY_GUARD_DOWN)
+            }
+        },
+        // 推理强度按场景定：框架核心汇总核心角色和各包的声明（见 core/effort.js），这里只照着交给进程。
+        effortOf: sessionId => ctx.core.effort.of(sessionId),
         // 去节点那一段偶尔丢包，单次握手可能失败：连探两次都不通才算出口不通。
         reachable: async (signal) => {
             const env = processEnv(scrubbedParentEnv(), config)
@@ -407,7 +446,9 @@ export function apply(ctx, config) {
         // Claude Code 压缩过以后，请框架的上下文模块在 DSH 记录里落边界（没装上下文模块时不落）。
         land: (sessionId, options) => ctx.get('context')?.land?.(sessionId, { ...options, by: ROUTE }) ?? { landed: false, reason: '没装框架的上下文模块' },
         // 交接后的新对话开头带的最近几轮原文（算法在框架的上下文模块；没装时不带）。
-        recentTurns: (sessionId, options) => ctx.get('context')?.recentTurns?.(sessionId, options) ?? '',
+        // 交接后的新对话开头怎么拼，只在上下文模块一处。
+        // 调用时才取服务（构造这里时上下文模块可能还没登记）；没装时交回 null，适配器只交文档本身。
+        handoffOpening: async (sessionId, path, options) => (await ctx.get('context')?.handoffOpening?.(sessionId, path, options)) ?? null,
         // 额度闸门：存在自己的存储域里；恢复后经框架核心的入口唤醒有积压的会话；变化时交给消息渠道发不经模型的提示。
         quotaStore: {
             load: () => quotaDomain?.table('gate').get('gate'),
@@ -428,7 +469,7 @@ export function apply(ctx, config) {
             let observation
             try {
                 observation = await query.observeSession(sessionId, { projectionMode: 'none' })
-                return sessionAfter([...observation.events ?? []], { since, marker })
+                return sessionAfter([...observation.events ?? []], { since, marker, resolve })
             } catch {
                 return null
             } finally {
@@ -441,8 +482,14 @@ export function apply(ctx, config) {
         },
         // 提问还是参考由框架核心认，执行方不维护来源表。
         classify: message => ctx.core.classify(message),
-        attachments: sessionId => ctx.core.attachments(sessionId, { delivering: true }),
+        // 交出前先现算（核心的附提醒现算方，比如交接时等回报的事现在怎样了），再取。
+        attachments: async (sessionId) => {
+            await ctx.core.refreshAttachments?.(sessionId)
+            return ctx.core.attachments(sessionId, { delivering: true })
+        },
         sourceAudience: message => ctx.core.sourceAudience(message),
+        // 轮中插话交给 Claude Code 的文字：核心按 pre-step 的写法加上出处和到达时刻，不改任何状态。
+        preview: (sessionId, message) => ctx.core.preview(sessionId, message),
         // 会话开头上下文由框架核心的上下文段给：开新对话、续接、每轮的变更说明、压缩后补发。
         segments: {
             open: (conversation, sessionId) => ctx.core.segments.open(conversation, sessionId),
@@ -456,7 +503,7 @@ export function apply(ctx, config) {
     ctx.effect(() => ctx.core.declareSource(QUOTA_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'agent-sdk-executor: quota source')
     // 登记成执行方：模型路由是 agent-sdk 的会话归它。能力的值就是实现：换新对话、用量、主动压缩、
     // 兜底压缩线给框架的上下文模块调（核心六，交接、压缩两个工具由它注册）；额度闸门在这里，核心按它答 quota.state，
-    // 额度用完（USAGE_LIMIT）的一轮不算失败，由闸门恢复后唤醒。没有中途插话（steer）：附提醒等下一轮。
+    // 闸门管的两类（额度用完、账号用不了）的一轮不算失败，由闸门恢复后唤醒。不登记中途插话（steer）：轮中只交提问（见下面 agent/inbox/inserted），附提醒仍等下一轮，正是核心说的缺这项时的做法。
     // 经历库在时，把这里拉起的 Claude Code 进程记录注册成它的一个来源：只收发给别的会话的消息、
     // 压缩边界和操作（其余已在 DSH 会话事件里），放进这个进程服务的 DSH 会话。记录格式由执行方自己认（transcript.js），按行读文件用经历库的 parsers.readLines。
     // 归哪个 DSH 会话查进程归属表（进程报出会话编号时写下）；入口是 cli 的是用户直接运行的 Claude Code，不归这里；
@@ -534,12 +581,13 @@ export function apply(ctx, config) {
                 await ctx.core.attach(sessionId, `turn-interrupted:${conversation}`, `（DSH 提示，不是用户发言）${text}。先核对做到了哪一步，再决定要不要接着做。`)
             }
         } catch (error) {
-            ctx.core.report('agent-sdk/interrupted-check-failed', { text: `查重启打断的轮时出错（${error?.message ?? error}）` })
+            ctx.core.report('agent-sdk/interrupted-check-failed', { text: `查重启打断的轮时出错（${describeError(error)}）` })
         }
     }, 5_000)
     interruptedCheck.unref?.()
     ctx.effect(() => () => clearTimeout(interruptedCheck), 'agent-sdk-executor: interrupted check')
 
+    ctx.on('agent/disposed', ({ agent }) => adapter.releaseSession(String(agent.session.id)))
     ctx.core.executors.register({
         id: 'agent-sdk',
         handles: selection => selection?.provider === ROUTE,
@@ -549,14 +597,27 @@ export function apply(ctx, config) {
             usage: sessionId => adapter.usageOf(String(sessionId)),
         },
         optional: {
+            steerSeen: sessionId => adapter.steerSeen(sessionId),
+            resourceGuard: sessionId => {
+                // 与实际 query 共用末端组装计划；策略读取失败直接交核心查询诊断。
+                return { processTreeMemoryLimit: platform === 'win32', sessionMemoryLimit: platform === 'win32', sessionEnv: sessionEnvPlan(sessionId).sessionEnv }
+            },
+            processDeny: true,
             resume: true,
             compact: (sessionId, options) => adapter.compact(String(sessionId), options),
             // Claude Code 的 /compact 收要保留什么的说明。
             compactInstructions: true,
             resendAfterCompaction: true,
-            fallbackThreshold: { set: tokens => adapter.setFallbackThreshold(tokens) },
-            endCheck: true,
-            surface: true,
+            fallbackThreshold: {
+                set: (tokens, sessionId) => adapter.setFallbackThreshold(tokens, sessionId),
+                clear: sessionId => adapter.clearFallbackThreshold(sessionId),
+            },
+            // 五个时机都在 Claude Code 的钩子里调：提问、工具调用前后、一轮结束前的核对、这一轮结束后的记录。
+            hooks: ['turnStart', 'toolBefore', 'toolAfter', 'turnEnd', 'turnSettled'],
+            // 后台自己开的一轮：取回它时盖的来源就是 `surface()` 交进会话用的那个（plan.js 的 SURFACE_SOURCE，值是 'agent-sdk'）；
+            // 核心只对这个执行方、这个来源免判，别的声明都不认。
+            surface: { source: SURFACE_SOURCE },
+            finalDisplay: true,
             skillFilter: true,
             imageAccounting: true,
             // 会话的活动：还在跑的后台任务数、进程最后一次输出的时间；Watchdog 经核心问，看项目任务是不是真的没在动。
@@ -567,7 +628,13 @@ export function apply(ctx, config) {
             },
             // 额度现状：状态只从 state 来；detail 给出口说额度用完、用量提醒要的补充字段（核心的通用形状）。
             // 执行方不再去调消息渠道：渠道自己在一轮结束和定时器上看（执行方不依赖渠道）。
-            quotaGate: { state: () => (adapter.quota.limited() ? 'limited' : 'ok'), codes: [USAGE_LIMIT], detail: () => quotaDetailOf(adapter.quota.snapshot()) },
+            quotaGate: {
+                state: () => (adapter.quota.limited() ? 'limited' : 'ok'),
+                codes: [...GATE_CODES],
+                detail: () => quotaDetailOf(adapter.quota.snapshot()),
+                // 被唤醒的那一轮被准入拦下时，核心调它：闸门记成 handed-over，不再等那一轮、接着唤醒下一个。
+                handedOver: sessionId => adapter.quota.handedOver(String(sessionId)),
+            },
             // DSH 记录里落下的边界：是这段对话已经知道的内容就记下，之后以它为锚续接（交过的最后一条被它换掉时）。
             boundary: { landed: (sessionId, info) => adapter.boundaryLanded(String(sessionId), info) },
             // 切到别的执行方、历史放不下时，先在这段对话里跑一轮看不见的交接（框架的压缩引擎调）。
@@ -579,12 +646,22 @@ export function apply(ctx, config) {
     const unauthenticated = authProblem(config)
     if (unauthenticated !== null) ctx.core.report('agent-sdk/auth-unset', { text: unauthenticated })
 
+    // 轮中插话：会话在跑一轮时插进来的输入（上游 steer，落在收件箱 next-step），是提问的交给执行方，
+    // 它在 Claude Code 下一次工具调用后交过去；参考类（附提醒之类）照旧等下一步。
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        if (!agent?.inbox?.nextStep?.some(item => item.id === message?.id)) return
+        if (message.role !== 'user') return
+        const intent = ctx.core.classify(message)
+        if (intent !== 'prompt') return
+        adapter.noteSteer(String(agent.session.id), { ...message, source: { ...message.source, intent } })
+    })
+
     ctx.effect(() => {
         const registration = ctx.llm.registerAdapter([ROUTE], adapter)
         // 额度闸门在 Host 启动时就读出：上次停在额度用完时立即开始查恢复，上次唤醒没做完的接着做。
         const start = setTimeout(() => {
             ensureReady().then(() => adapter.quota.load())
-                .catch(error => ctx.logger?.warn?.(`galatea-agent-sdk: 额度闸门没读出来：${error?.message ?? error}`))
+                .catch(error => ctx.logger?.warn?.(`galatea-agent-sdk: 额度闸门没读出来：${describeError(error)}`))
         }, 0)
         start.unref?.()
         return () => {

@@ -52,6 +52,8 @@ async function setup(t, { memory = {} } = {}) {
         const body = JSON.parse(await response.text())
         if (body.error !== undefined) return { error: body.error.message }
         const text = body.result.content[0].text
+        // 统一搜索给一条一行的文字，不是 JSON。
+        if (name === 'assistant_search') return body.result.isError ? { error: text } : text
         return body.result.isError ? { error: text } : JSON.parse(text)
     }
     return { h, call, content }
@@ -114,7 +116,9 @@ test('收藏：中枢按编号或原话标、能列、能取消；检索能只�
     const history = await call('main', 'assistant_history_search', { query: '码头', favorites: true })
     assert.deepEqual(history.items.map(item => item.ref), ['e1'], '经历检索只看收藏')
     const unified = await call('main', 'assistant_search', { query: '码头', favorites: true })
-    assert.deepEqual(unified.groups.map(group => [group.source, group.items.map(item => item.ref)]), [['experience', ['e1']]], '统一搜索只看收藏的经历')
+    assert.match(unified, /【经历】/)
+    assert.match(unified, /^- e1 · /m)
+    assert.equal(unified.split('\n').filter(line => line.startsWith('【')).length, 1, '统一搜索只看收藏的经历')
 
     assert.equal((await call('main', 'assistant_favorite', { action: 'remove', ref: 'e1' })).removed, true)
     assert.equal((await call('main', 'assistant_favorite_list', {})).total, 1)

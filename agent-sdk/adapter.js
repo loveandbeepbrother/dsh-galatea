@@ -2,7 +2,7 @@
  * `agent-sdk` 模型提供方：会话的每次模型请求交给该会话常驻的 Claude Code 进程。
  *
  * AgentLoop 照常执行会话并写日志；Claude Code 用自己的工具完成一轮，这一轮写下的文字依次流回
- * AgentLoop，合成一个文字块。每个 DSH 会话对应一个 Claude Code 会话，进程空闲超时后关闭，下一轮按
+ * AgentLoop，各段保留独立文字块。每个 DSH 会话对应一个 Claude Code 会话，进程空闲超时后关闭，下一轮按
  * 执行绑定续接。同一条用户消息只发送一次：重试时重放已得的结果。
  *
  * Claude Code 自己也会开一轮（后台任务有了结果等），所以进程的输出由一个读取者从头读到尾，
@@ -14,24 +14,29 @@
 
 import { randomUUID } from 'node:crypto'
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import { COMPACT_COMMAND, flattenForOneShot, planTurn, surfaceText, surfacedKey, textOf } from './plan.js'
-import { QuotaGate, USAGE_LIMIT, limitSignal, startsWithAny, usageWindows } from './quota.js'
+import { describeError, executorGuidance, PIECE_SEPARATOR, RETRYABLE_CODES, createSerial, streamText, textBlock, textFeed } from '@loveandbeepbrother/dsh-galatea/executor'
+import { COMPACT_COMMAND, commandTextOf, flattenForOneShot, planTurn, surfaceText, surfacedKey, textOf } from './plan.js'
+import { ACCOUNT_UNAVAILABLE, GATE_CODES, QuotaGate, USAGE_LIMIT, limitSignal, startsWithAny, usageWindows } from './quota.js'
+import { isStopFeedback, phaseUsage, refsIn, toolResultText } from './stopcheck.js'
+import { resultOf, serverSegmentOf, toolOf } from './tools.js'
 
-/** DSH 按提供方策略重试的失败类别：断网、短暂限流、服务端错误。额度用完（`USAGE_LIMIT`）不在其中，由额度闸门恢复后唤醒会话。 */
-export const RETRYABLE_CODES = Object.freeze(['TRANSPORT', 'RATE_LIMIT', 'SERVER'])
+/** 执行方编号：交给框架核心 `core.hooks` 的输入里写成 `executor`。 */
+export const EXECUTOR = 'agent-sdk'
 
 /** SDK 用量查询（`/usage` 背后的数据，不经模型）的方法名；SDK 标为实验性，没有这个方法时不用。 */
 export const USAGE_METHOD = 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET'
 
 /**
  * Claude Code 一轮失败的类别。它自己已经对每次 API 请求重试过多次，到这里的是持续的故障。先看结构化信号（`limitSignal`）：
- * 额度用完为 `USAGE_LIMIT`，短暂限流为 `RATE_LIMIT`，过载与服务端错误为 `SERVER`；报错文字以 SDK 的额度用完前缀开头时也算额度用完。
+ * 额度用完为 `USAGE_LIMIT`，账号用不了为 `ACCOUNT_UNAVAILABLE`（闸门的两种，恢复后唤醒会话），短暂限流为 `RATE_LIMIT`，
+ * 过载与服务端错误为 `SERVER`；报错文字以 SDK 的额度用完前缀开头时也算额度用完。
  * 断网只有文字可认。归入 `RETRYABLE_CODES` 的交给 DSH 等一会儿再整轮重试，其余照旧作为本轮失败。
  * @param signal - 这一轮的额度信号（`limitSignal` 的结果），没有时为 `null`。
  * @param prefixes - SDK 的 `USAGE_LIMIT_ERROR_PREFIXES`。
  */
 export function failureCode(text, signal = null, prefixes = []) {
     if (signal?.kind === 'usage' || startsWithAny(text, prefixes)) return USAGE_LIMIT
+    if (signal?.kind === 'account') return ACCOUNT_UNAVAILABLE
     if (signal?.kind === 'rate') return 'RATE_LIMIT'
     if (signal?.kind === 'server' || /API Error: 5\d\d|overloaded|internal server error/i.test(text)) return 'SERVER'
     if (/connection (error|dropped|refused)|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|request timed out/i.test(text)) {
@@ -44,24 +49,11 @@ export function failureCode(text, signal = null, prefixes = []) {
  * 追加在 Claude Code 预设系统提示后的说明：只写执行方自己的事（这一轮的回复是哪一段、开头上下文、换新对话、记忆工具）。
  * 渠道怎么发、项目任务怎么派，由那些插件经框架的会话开头段落自己交代，装了才出现。
  */
-export const SYSTEM_APPEND = [
-    '你同时是用户在 DSH 中的个人助手。用用户的语言写这一轮的文字，工具调用之间的也一样（代码标识符、路径与引用的原文除外）。',
-    '最后一次工具调用之后的那段文字是这一轮的回复；会话接着聊天渠道时，它会发到用户那边，保持自然简洁，少用需要渲染的复杂格式，',
-    '也不必在末尾重述前面说过的话。工具调用之间写的文字只留在 DSH 桌面上，不会发到聊天渠道：那里同样不写“我先看看”“Now read …”之类的过程旁白，',
-    '也不放用户必须看到的内容。DSH 交给你的人格、长期认知、常驻记忆与其他上下文，按它们行事：',
-    '以“（DSH 会话开头上下文”开头的是你的人格、长期认知、常驻记忆、记忆目录、待告知留言和各插件的约定等，在系统提示里，新对话开始时是最新版本；',
-    '以“（DSH 提示”开头的是系统附带的提醒，以“（交接”开头的是你在上一段对话结束前写的交接文档。它们都不是用户的话。',
-    '上下文大了时由你决定何时换新对话：先把该长期保存的写进记忆、便签与项目文档，再写交接文档（只写工作状态：进行中的事和进度、',
-    '还没落档的决定、等用户回复的问题、最近动过的文件、最后几轮在谈什么，并写明接续经历库的哪一段），然后调用 `assistant_context_handoff`。',
-    '放到后台的子代理或命令有了结果时，你会自己接着处理一轮；这一轮最后的那段文字同样是回复，像平常一样说就好。',
-    'DSH 的经历、记忆、便签和文档检索等以 `mcp__dsh__` 开头的工具提供，需要回忆时先用 `assistant_search`，它一次搜全部。',
-    '你的记忆由这些工具维护：用户告诉你值得长期记住的事、作品中定下的设定和约定，用 `assistant_memory_write` 记下并注明来源；',
-    '近期待办与线索写进便签；从经历中形成的概括理解整理进长期认知；长期成立、每段对话都该知道的事实写进常驻记忆，变了就改；人格的稳定变化先成候选，等用户本人回复确认编号。',
-    '定时提醒用 `schedule_` 开头的工具建立；到点时会以“[SCHEDULE REMINDER]”交给你。',
-    '提到本机文件时写成链接 `[文件名](<绝对路径>)`，DSH 桌面里可以点开。',
-    '交给用户看的完整文档（大纲、分析、报告、表格等）用 `mcp__dsh__present` 交付，在 DSH 会话里显示为可预览、可打开的文件卡片；',
-    '回复里讲清要点和需要用户决定的事。只是改过的源文件不用 present。',
-].join('\n')
+export const SYSTEM_APPEND = executorGuidance({
+    opening: '以“（DSH 会话开头上下文”开头的是你的人格、长期认知、常驻记忆、记忆目录、待告知留言和各插件的约定等，在系统提示里，新对话开始时是最新版本；',
+    toolsFrom: '名字都以 `mcp__dsh__` 开头（这里写工具名时省掉了这个前缀）',
+    background: '放到后台的子代理或命令有了结果时，你会自己接着处理一轮；这一轮最后的那段文字同样是回复，像平常一样说就好。',
+})
 
 /** 把 DSH 工具结果转成 MCP 的工具结果。 */
 export function mcpResult(result) {
@@ -148,6 +140,10 @@ export const CONTEXT_LEAD = '（DSH 附加上下文，不是用户发言。）'
 
 /** 每个钩子附加上下文的安全长度：Claude Code 把超过 1 万字的钩子输出截成 2KB 预览，上限按每个钩子算。 */
 export const HOOK_CONTEXT_CHARS = 9_000
+/** 轮中插话交给 Claude Code 时，那段文字的开头。 */
+export const STEER_LEAD = '（这一轮跑着时新交进来的消息，原文和出处在下面。这条不会再交第二次，请在这一轮里处理、回复。）'
+/** 这一轮能不能接轮中插话：在跑、而且不是交接前整理、压缩这类隐藏的轮。 */
+const steerable = waiter => waiter !== null && waiter !== undefined && waiter.hidden !== true && waiter.compact !== true
 
 /** 会话开头上下文最多分几个钩子。 */
 export const OPENING_SLOTS = 4
@@ -162,10 +158,6 @@ export const NOTE_LEAD = '（DSH 提示，不是用户发言）'
 export const OPENING_UPDATE_LEAD = '（DSH 会话开头上下文更新，不是用户发言：系统提示里的人格、长期认知、常驻记忆、记忆目录、渠道约定等在这段对话开始后改过，'
     + '以下几节取代系统提示里的同名旧版本，其余照旧。）'
 
-/** 交接文档随新对话第一条消息发送时的开头。 */
-export const HANDOFF_LEAD = '（交接，不是用户发言：上一段对话结束前你自己写的交接文档，从这里接着做。'
-    + '人格、长期认知、常驻记忆、记忆目录、渠道约定等在系统提示里；原话与细节在经历库里。）'
-
 /**
  * 切到别的执行方之前那一轮看不见的交接（可选能力 `handoffTurn`）：这段对话里的东西切过去以后对方看不到，
  * 请模型把对方需要、开头上下文里又没有的工作状态写下来。整条回复就是正文，由适配器存成文件。
@@ -173,7 +165,7 @@ export const HANDOFF_LEAD = '（交接，不是用户发言：上一段对话结
 export function handoffTurnPrompt(path) {
     return '（DSH 系统请求，不是用户发言，用户看不到这一轮）这个会话要切到别的模型接着做。切过去以后，它看不到你这段对话，'
         + '只看得到系统提示里的人格、长期认知、常驻记忆、记忆目录、渠道约定，和你现在写的交接文档。请写这份交接文档，只写开头上下文里没有的工作状态：'
-        + '进行中的事和它到了哪一步、还没存到别处的决定、在等用户回答的问题、最近改过的文件、最后几轮在谈什么、接着经历库里的哪一段。'
+        + '进行中的事和它到了哪一步、还没存到别处的决定、在等用户回答的问题、最近改过的文件、最后几轮在谈什么（正在谈的事带上来历：谁的作品、谁的主意、材料从哪来）、接着经历库里的哪一段。'
         + `你的整条回复就是交接文档的正文，会原样存到 ${path}，所以不要调用工具，也不要写正文以外的话。`
 }
 
@@ -217,15 +209,15 @@ function openingSlots(hookEventName, pieceOf) {
     }))
 }
 
-/** 可推送、可关闭的异步输入流。 */
-/** 自带的钩子加上 `extraHooks` 给的：同一个事件的匹配项接在自带的后面。 */
-export function withExtraHooks(own, extra) {
-    if (extra === undefined || extra === null) return own
-    const merged = { ...own }
-    for (const [event, groups] of Object.entries(extra)) merged[event] = [...merged[event] ?? [], ...groups]
-    return merged
+/**
+ * 这个会话正在跑的是不是隐藏的轮（交接前的整理、压缩）：它们的输入是程序写的，回复不给用户。
+ * 钩子回调可能早于输出流认领这一轮，所以看等待中的请求。
+ */
+function hiddenTurn(entry) {
+    return entry.waiter?.hidden === true || entry.waiter?.compact === true
 }
 
+/** 可推送、可关闭的异步输入流。 */
 function inputStream() {
     const items = []
     let wake = null
@@ -281,12 +273,11 @@ export function usageOf(usage) {
     return result
 }
 
-/** 一段文字作为一个完整文字块。 */
-function* textBlock(index, text) {
-    yield { type: 'block-start', index, blockType: 'text' }
-    yield { type: 'text-delta', index, text }
-    yield { type: 'block-end', index, block: { type: 'text', text } }
-}
+/** 读会话记录算检查用量前等多久（依次重试）：记录稍后才落盘。 */
+const STOP_USAGE_WAITS_MS = [500, 1500, 3000, 6000]
+
+/** 一次产品工具调用 Claude Code 最多等多久（给 dsh 服务器配的 `timeout`）：比各工具自己的上限都长，手机发送最多等 2 分钟就交回。 */
+const TOOL_TIMEOUT_MS = 600_000
 
 /** 把一段最终文字作为一个完整文字块输出。 */
 function* textChunks(text, usage) {
@@ -295,37 +286,6 @@ function* textChunks(text, usage) {
     if (converted !== undefined) yield { type: 'usage', usage: converted }
     yield { type: 'finish', reason: { kind: 'stop' } }
 }
-
-/** 一轮回复的文字依次到达时的队列：`push` 一段、`close` 结束，读取方按顺序取。 */
-function textFeed() {
-    const items = []
-    let wake = null
-    let closed = false
-    return {
-        push(text) {
-            items.push(text)
-            wake?.()
-        },
-        close() {
-            closed = true
-            wake?.()
-        },
-        async *[Symbol.asyncIterator]() {
-            while (true) {
-                if (items.length > 0) {
-                    yield items.shift()
-                    continue
-                }
-                if (closed) return
-                await new Promise(resolve => { wake = resolve })
-                wake = null
-            }
-        },
-    }
-}
-
-/** 一轮里各段文字连成回复时的分隔。 */
-const PIECE_SEPARATOR = '\n\n'
 
 /** 保存的 Claude Code 自己开的轮的回复上限，取回前 Host 不重启时足够。 */
 const SURFACED_LIMIT = 50
@@ -388,18 +348,24 @@ export function causeOf(origin, summaries) {
  * - `imagePath(ref)`：可选，原图的只读路径；
  * - `toolEndpoint(sessionId)`：可选，核心的工具端点 `{ url, token }`（产品工具经它交给 Claude Code）；
  * - `surface(sessionId, { key, text })`：可选，在 DSH 会话里开一轮，取回 Claude Code 自己开的那一轮的回复；
- * - `env()`：子进程环境；
- * - `skills()`：可选，每次打开进程时给出助手能用的 skill 名单；不给时不限制；
+ * - `env(sessionId?)`：子进程环境；给了会话时并上别的插件为这个会话声明的变量；
+ * - `skills(sessionId)`：可选，每次打开进程时给出这个会话能用的 skill 名单；不给时不限制；
+ * - `deny(sessionId)`：可选，这个会话的 Claude Code 禁止规则（别的插件在核心 `core.sessionPolicy` 登记、执行方翻好的），放进进程的设置；
+ * - `spawnFor(sessionId)`：可选，异步；声明了内存上限的会话给出自己起进程的函数（交给 SDK 的 `spawnClaudeCodeProcess`），没有时为 `undefined`；
  * - `quotaStore`：可选，`{ load(), save(record) }`，额度闸门的存储；不给时只在内存里；
  * - `mainSessionId()`：可选，中枢（额度恢复后先唤醒它）；
  * - `timezone()`：可选，给用户看的时间按哪个时区写（框架核心的 `timezone`）；
  * - `wake(sessionId, { key, text })`：可选，额度恢复后经唯一的转交入口交给有积压的会话；
  * - `sessionState(sessionId, { since, marker })`：可选，按会话里的实际事件判断恢复后答过没有（Host 重启后用）；
- * - `attachments(sessionId)`：可选，框架核心里这个会话还没交到的附提醒 `[{ key, text }]`；
+ * - `attachments(sessionId)`：可选，可以是异步的，框架核心里这个会话还没交到的附提醒 `[{ key, text }]`（交出前先现算过）；
  * - `sourceAudience(message)`：可选，框架核心认的"这条消息给哪些执行方"（`native-only` 的不交）；没有时都交；
  * - `classify(message)`：可选，框架核心的分类（`core.classify`）；没有时按消息里写好的 `source.intent`；
  * - `segments`：可选，框架核心的上下文段 `{ open(对话, 会话), changes(对话, 会话, {compacted}) }`；
- * - `extraHooks(sessionId)`：可选，给这个会话的 Claude Code 进程另加的钩子 `{ 事件名: [匹配项] }`，排在自带的同名钩子后面；
+ * - `turns`：框架核心的开轮查询门面；请求入口同步捕获轮、步，异步等待不改归属。
+ * - `hooks`：可选，框架核心的 `core.hooks`（判定、归属、段身份及审核）；不给时不挂工具调用前后
+ *   和停下这几道钩子，照发标记也不认（等于没有任何核对）；
+ * - `readFile(path)`：可选，读 Claude Code 的会话记录（按阶段算检查的用量）；
+ * - `subagentAllowed(name)`：核心的工具查询，名字不带 SDK 的 `mcp__dsh__` 前缀；
  * - `logger`。
  */
 export class AgentSdkAdapter extends LlmAdapter {
@@ -411,17 +377,27 @@ export class AgentSdkAdapter extends LlmAdapter {
         this.endpoints = new Map()
         /** @type {Map<string, object>} DSH 会话 id → 常驻 Claude Code 进程。 */
         this.live = new Map()
+        /** 共用的适配器按 DSH 会话保存兜底线，跨 query 关闭/重开仍保留。 */
+        this.fallbackWindows = new Map()
         /** 每个会话的上下文换过几代（开新对话、压缩各算一次），给框架的上下文模块判断要不要重计提醒。 */
         this.epochs = new Map()
-        /** @type {Map<string, Promise<unknown>>} 每个会话的串行链。 */
-        this.chains = new Map()
+        /** 每个会话的串行链。 */
+        this.serialize = createSerial()
         /** @type {Map<string, { messageId: string, outcome: object }>} 每个会话最近答过的输入，重试时重放。 */
         this.answered = new Map()
         /** @type {Map<string, object>} Claude Code 自己开的轮：编号 → 回复，等 DSH 那一轮取回。 */
         this.surfaced = new Map()
+        /**
+         * @type {Map<string, Set<string>>} 轮中插话已经交给 Claude Code 的消息编号（会话 → 编号）：上游在这一轮下一步把它们
+         * 记成 `user/message` 时不再交一遍（见 `noteSteer`、`planTurn` 的 `shown`）。不放在进程上：进程换了、续接同一段
+         * Claude Code 对话时也要记得；这一步失败时清掉（见 `stream`）。
+         */
+        this.steerShown = new Map()
         /** 已经记过日志的未归类快照节。 */
         /** 已经报过的未归类消息来源（只当附加上下文）。 */
         this.unknownSources = new Set()
+        /** 实际子代理与工具的首次写入拒绝；跨进程续接仍去重。 */
+        this.subagentWriteDenied = new Set()
         this.closed = false
         /** 额度闸门：额度用完期间所有请求在交给 Claude Code 之前就拒绝。 */
         this.quota = new QuotaGate(config.quota, {
@@ -445,6 +421,11 @@ export class AgentSdkAdapter extends LlmAdapter {
             retryableCodes: [...RETRYABLE_CODES],
             backoff: { initialDelayMs: config.retry.initialSeconds * 1000, maxDelayMs: config.retry.maxMinutes * 60_000 },
         }, 'galatea-agent-sdk.retry')
+    }
+
+    /** 翻 Claude Code 的 MCP 工具名用：端点里套着的上游 MCP 工具，按核心的声明认。 */
+    mcpNaming() {
+        return { mcpIdentityOf: this.deps.mcpIdentityOf ?? (() => null) }
     }
 
     providerInfo(provider) {
@@ -480,59 +461,87 @@ export class AgentSdkAdapter extends LlmAdapter {
         // 登录方式没选对：每一轮一开头就失败、写明怎么改（拉起进程的入口 startQuery 也会拦，这里先拦是为了不做别的准备）。
         const authProblem = this.deps.authProblem?.()
         if (authProblem) throw new LlmError(authProblem, 'AGENT_SDK_AUTH')
+        const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
+        const open = sessionId === undefined ? null : this.deps.turns?.open(sessionId)
+        const dshTurn = open === null || open === undefined ? null : { ...open }
+        const tagInfo = new Map()
+        options = { ...options, dshTurn, tagInfo }
         await this.deps.ready?.()
         await this.quota.load()
         if (options.purpose !== undefined || options.sessionId === undefined) {
             yield* await this.oneShot(options)
             return
         }
-        const sessionId = String(options.sessionId)
         // 这一轮写下的每段文字（两次工具调用之间的一段）到达即作为一个文字块流出：渠道只把最后一块发到手机，
         // 中间的过程留在桌面。重放与取回的回复按保存的各段一次给出。
         const feed = textFeed()
         // 这一轮结束（不论成败）告诉额度闸门：恢复后的唤醒按它判断这个会话答过积压没有、被唤醒的那一轮结束没有。
-        const run = this.serial(sessionId, () => this.converse(sessionId, options, text => feed.push(text)).then(
+        const run = this.serial(sessionId, () => this.converse(sessionId, options, item => feed.push(item)).then(
             (outcome) => {
                 this.quota.turnFinished(sessionId, true)
                 return outcome
             },
             (error) => {
                 this.quota.turnFinished(sessionId, false)
+                // 这一步失败了：说不准 Claude Code 有没有收下轮中交过去的话，不再记着，之后照新输入交（多交一次比丢好）。
+                this.steerShown.delete(sessionId)
                 throw error
             },
         ))
         run.then(() => feed.close(), () => feed.close())
-        let index = 0
-        const streamed = []
-        for await (const piece of feed) {
-            yield* textBlock(index++, piece)
-            streamed.push(piece)
-        }
-        const outcome = await run
-        if (streamed.length === 0) {
-            for (const piece of outcome.pieces) yield* textBlock(index++, piece)
-        } else {
-            const joined = streamed.join(PIECE_SEPARATOR)
-            if (outcome.text.startsWith(joined) && outcome.text.length > joined.length) {
-                yield* textBlock(index++, outcome.text.slice(joined.length).replace(/^\n+/, ''))
-            }
-        }
-        if (index === 0) yield* textBlock(index++, '')
-        const usage = usageOf(outcome.usage)
-        if (usage !== undefined) yield { type: 'usage', usage }
-        yield { type: 'finish', reason: { kind: 'stop' } }
+        let completed
+        yield* streamText({
+            feed, run, tagInfo, usageOf,
+            tail: (outcome, emitted) => {
+                completed = outcome
+                const joined = emitted.map(item => item.text).join(PIECE_SEPARATOR)
+                if (emitted.length > 0 && outcome.text.startsWith(joined) && outcome.text.length > joined.length) {
+                    const item = { text: outcome.text.slice(joined.length).replace(/^\n+/, ''), tag: randomUUID() }
+                    tagInfo.set(item.tag, { role: 'answer', hookTurn: outcome.candidates.at(-1)?.hookTurn ?? null })
+                    outcome.pieces.push(item)
+                    return item
+                }
+                return null
+            },
+            display: (outcome) => {
+                if (options.signal?.aborted) return null
+                const selected = outcome.candidates.at(-1)
+                const decision = selected?.record?.decision
+                if (!decision) return null
+                if (outcome.pieces.some(item => {
+                    const info = tagInfo.get(item.tag)
+                    return info?.role === 'display' && info.hookTurn === selected.hookTurn
+                })) return null
+                const text = decision.withheld ? decision.policy.withheldNotice : decision.text
+                const lastModel = outcome.pieces.findLast(item => tagInfo.get(item.tag)?.role !== 'display')
+                if (!decision.withheld && text === (lastModel?.text ?? '')) return null
+                const item = { text, tag: randomUUID() }
+                tagInfo.set(item.tag, { role: 'display', hookTurn: selected.hookTurn })
+                outcome.pieces.push(item)
+                outcome.text = outcome.pieces.map(piece => piece.text).join(PIECE_SEPARATOR)
+                return item
+            },
+            complete: async (mapping) => {
+                // 外壳以实际出块次序编号；身份在 Stop/反馈处理完以后才定。
+                const pieces = mapping.map(({ piece, tag, ...info }) => ({ piece, ...info, ...tagInfo.get(tag) }))
+                if (completed) {
+                    // 缓存保存本次实际交出的整份轨迹，包括外壳补的空块与显示段。
+                    const byTag = new Map(completed.pieces.map(item => [item.tag, item]))
+                    completed.pieces = mapping.map(({ tag }) => byTag.get(tag) ?? { text: '', tag })
+                    completed.text = completed.pieces.map(item => item.text).join(PIECE_SEPARATOR)
+                    completed.tags = mapping.map(({ tag }, index) => {
+                        const { piece, ...info } = pieces[index]
+                        return [tag, info]
+                    })
+                }
+                if (dshTurn !== null) await this.deps.hooks?.segments(sessionId, { ...dshTurn, pieces })
+            },
+        })
     }
 
     /** 同一会话的轮次串行执行。 */
     serial(sessionId, task) {
-        const previous = this.chains.get(sessionId) ?? Promise.resolve()
-        const run = previous.then(task, task)
-        const settled = run.then(() => {}, () => {})
-        this.chains.set(sessionId, settled)
-        settled.then(() => {
-            if (this.chains.get(sessionId) === settled) this.chains.delete(sessionId)
-        })
-        return run
+        return this.serialize(sessionId, task)
     }
 
     /**
@@ -545,9 +554,10 @@ export class AgentSdkAdapter extends LlmAdapter {
         const handoffChars = this.config.handoffChars
         const classify = this.deps.classify
         const audience = this.deps.sourceAudience
-        const judged = { ...classify === undefined ? {} : { classify }, ...audience === undefined ? {} : { audience } }
+        const judged = { resolve: this.deps.resolve, ...classify === undefined ? {} : { classify }, ...audience === undefined ? {} : { audience } }
         const knownBoundary = binding.knownBoundary ?? null
-        let plan = planTurn(options.messages, { route, lastMessageId: binding.lastMessageId, knownBoundary, handoffChars, ...judged })
+        const shown = message => this.steerShown.get(sessionId)?.has(String(message.id)) === true
+        let plan = planTurn(options.messages, { route, lastMessageId: binding.lastMessageId, knownBoundary, handoffChars, shown, ...judged })
         // 这份请求的最后一条消息：DSH 重试同一个请求时它不变，新开的一轮总会有新进来的消息。
         const requestTail = options.messages.at(-1)?.id ?? null
         // 这一轮有没有真正的提问：参考轮的输入是别的插件放进来的，不算。
@@ -555,36 +565,64 @@ export class AgentSdkAdapter extends LlmAdapter {
         // 消息已发出，但既没有记下 Claude Code 会话 id、进程也不在了（首轮中途退出）：从头交接。
         // 助手自己交接换新对话后不算：新对话从交接文档接续，不从头交接历史。
         if (noQuestion && !binding.claudeSessionId && !this.live.has(sessionId) && !binding.handoff) {
-            plan = planTurn(options.messages, { route, lastMessageId: null, handoffChars, ...judged })
+            plan = planTurn(options.messages, { route, lastMessageId: null, handoffChars, shown, ...judged })
         }
         // 按最终交出去的那一份报未归类的来源：从头交接时整段历史里的也算。
         const pieces = []
-        const emit = (text) => {
-            pieces.push(text)
-            onText(text)
+        const candidates = []
+        const tagInfo = options.tagInfo ?? new Map()
+        const emit = (item, info = { role: 'answer', hookTurn: null }) => {
+            if (options.signal?.aborted) return
+            pieces.push(item)
+            tagInfo.set(item.tag, info)
+            onText(item)
         }
         const finish = (outcome) => {
-            const own = pieces.length > 0 ? [...pieces] : outcome.text === '' ? [] : [outcome.text]
-            const full = { ...outcome, text: own.join(PIECE_SEPARATOR), pieces: own }
+            if (options.signal?.aborted) throw options.signal.reason ?? new Error('aborted')
+            candidates.push(...outcome.candidates ?? [])
+            const own = pieces.length > 0 ? [...pieces] : outcome.text === '' ? [] : [{ text: outcome.text, tag: randomUUID() }]
+            for (const item of own) if (!tagInfo.has(item.tag)) tagInfo.set(item.tag, { role: 'answer', hookTurn: candidates.at(-1)?.hookTurn ?? null })
+            const full = { text: own.map(item => item.text).join(PIECE_SEPARATOR), pieces: own, candidates,
+                tags: [...tagInfo].map(([tag, info]) => [tag, { ...info }]), usage: outcome.usage }
             this.answered.set(sessionId, { messageId: plan.lastMessageId, requestTail, outcome: full })
+            this.forgetShown(sessionId, plan.promptIds)
+            const live = this.live.get(sessionId)
+            if (live !== undefined) live.steerPending = []
             return full
+        }
+        const replay = async (outcome) => {
+            for (const candidate of outcome.candidates) await this.bindCandidate(sessionId, candidate, options)
+            for (const [tag, info] of outcome.tags) tagInfo.set(tag, { ...info })
+            return structuredClone(outcome)
         }
 
         // 同一条用户消息只发送一次：重试时重放已得结果。DSH 交给适配器的请求里没有重试标识，
         // 认重试只能看请求本身：最后一条消息和上次答过的那份一样（之前看"没有新提问"，只有参考的一轮也会撞上）。
         if (noQuestion) {
             const last = this.answered.get(sessionId)
-            if (last !== undefined && requestTail !== null && last.requestTail === requestTail) return last.outcome
+            if (last !== undefined && requestTail !== null && last.requestTail === requestTail) return await replay(last.outcome)
             if (plan.promptIds.length === 0) {
                 if (!binding.lastMessageId) throw new LlmError('没有新的用户输入可交给 Claude Code', 'AGENT_SDK_NO_INPUT')
-                if (last !== undefined && last.messageId === binding.lastMessageId) return last.outcome
+                if (last !== undefined && last.messageId === binding.lastMessageId) return await replay(last.outcome)
             }
         }
 
-        // 额度用完：不交给 Claude Code，也不记下“已交到哪一条”，积压的输入原样留在 DSH，恢复后的下一轮按顺序一起带上。
+        // 这一组输入在上一步跑着时都经轮中插话交过了：不调 Claude Code（额度用完也不挡），记到最后一条输入，
+        // 这一步只消费输入：显式交段身份，核心保留这一轮已有的回答，不把它当作模型给的空回答。
+        if (plan.promptIds.length > 0 && plan.promptBlocks.length === 0 && plan.surfaced.length === 0 && options.messages.some(shown)) {
+            plan = { ...plan, lastMessageId: plan.lastInputId }
+            await this.writeBinding(sessionId, {
+                claudeSessionId: this.live.get(sessionId)?.claudeSessionId ?? binding.claudeSessionId ?? null,
+                lastMessageId: plan.lastMessageId,
+            })
+            emit({ text: '', tag: randomUUID() }, { role: 'input-consumed', hookTurn: null })
+            return finish({ text: '', usage: undefined })
+        }
+
+        // 闸门关着（额度用完或账号用不了）：不交给 Claude Code，也不记下“已交到哪一条”，积压的输入原样留在 DSH，恢复后的下一轮按顺序一起带上。
         if (this.quota.limited()) {
             this.quota.reject(sessionId, { pending: plan.promptIds.length, sources: plan.sources })
-            throw this.usageLimitError()
+            throw this.gateError()
         }
         // 这个会话开始一轮（压缩命令、只取回自己开的轮这类不经模型作答的也算在进行）；带着唤醒标记的就是额度恢复后被唤醒的那一轮。
         // 算不算“答过积压”另由下面交给模型作答的两处记下（turnCarries）。
@@ -603,12 +641,25 @@ export class AgentSdkAdapter extends LlmAdapter {
         }
 
         // Claude Code 自己开的轮已经答过：取回保存的回复，先于本轮其他输入的回答给出。
-        const recalled = plan.surfaced.map(key => this.surfaced.get(key))
-        for (const key of plan.surfaced) this.surfaced.delete(key)
-        for (const outcome of recalled) {
-            if (outcome !== undefined) for (const piece of outcome.pieces) emit(piece)
+        let lost = false
+        for (const key of plan.surfaced) {
+            const outcome = this.surfaced.get(key)
+            if (outcome === undefined) {
+                lost = true
+                const candidate = { hookTurn: null, role: 'recalled', record: null, lostKey: key }
+                await this.bindCandidate(sessionId, candidate, options)
+                candidates.push(candidate)
+                continue
+            }
+            for (const candidate of outcome.candidates) {
+                const recalled = { ...candidate, role: 'recalled' }
+                await this.bindCandidate(sessionId, recalled, options)
+                candidates.push(recalled)
+            }
+            this.surfaced.delete(key)
+            const tags = new Map(outcome.tags)
+            for (const piece of outcome.pieces) emit(piece, { ...tags.get(piece.tag), recalled: true })
         }
-        const lost = recalled.some(outcome => outcome === undefined)
         if (plan.promptIds.length > 0 && plan.promptBlocks.length === 0 && !lost) {
             // 这一轮没有交给 Claude Code：只记到最后一条输入，跟在后面的时间等上下文留给下一轮。
             plan = { ...plan, lastMessageId: plan.lastInputId }
@@ -630,9 +681,17 @@ export class AgentSdkAdapter extends LlmAdapter {
         if (entry === undefined) {
             entry = this.open(sessionId, options.model, resume, await this.prepare(sessionId, resume, binding))
             entry.handoffFresh = pending !== null
-        } else if (entry.model !== options.model) {
-            await entry.query.setModel(options.model)
-            entry.model = options.model
+        } else {
+            if (entry.model !== options.model) {
+                await entry.query.setModel(options.model)
+                entry.model = options.model
+            }
+            // 场景档位可能在进程开着时变了（定了中枢、成员后绑到 team、名册改了 kind）：这一轮前照着现改，不用重开进程。
+            const effort = await this.deps.effortOf(sessionId)
+            if (entry.effort !== effort) {
+                await entry.query.applyFlagSettings({ effortLevel: effort })
+                entry.effort = effort
+            }
         }
         // 交接后的新对话：第一条消息带上交接文档。新对话真的开起来（Claude Code 报来会话 id）以后才算交出、清掉记录、
         // 记下这条消息已发出；在那之前出了事（进程没起来、DSH 重启），下次连同交接文档重发这一批，不会丢。
@@ -659,6 +718,10 @@ export class AgentSdkAdapter extends LlmAdapter {
                 const outcome = await this.runTurn(sessionId, entry, '请回答我的上一条消息。', [], options, emit)
                 this.quota.succeeded(sessionId, startedAt)
                 return finish(outcome)
+            } catch (error) {
+                // 补问被闸门拦下（额度用完、账号用不了）：上一条已经在 Claude Code 的记录里、还没答，记进积压，恢复后唤醒它答。
+                if (GATE_CODES.includes(error?.code)) this.quota.reject(sessionId, { delivered: 1, sources: plan.sources })
+                throw error
             } finally {
                 await save(binding.lastMessageId)
             }
@@ -678,7 +741,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         let outcome
         try {
             try {
-                outcome = await this.runTurn(sessionId, entry, prompt, context, options, emit)
+                outcome = await this.runTurn(sessionId, entry, prompt, context, { ...options, promptMessages: plan.promptMessages }, emit)
             } catch (error) {
                 if (error?.retired !== true) throw error
                 // 旧进程已关闭；新进程续接同一 Claude Code 会话，接着做完这一条。只换一次。
@@ -697,7 +760,7 @@ export class AgentSdkAdapter extends LlmAdapter {
             }
             await save(plan.lastMessageId, true)
             // 交到 Claude Code 以后才被拒：这几条已经在它的记录里（后面跟着额度报错），恢复后不再重发，唤醒时说明。
-            if (error?.code === USAGE_LIMIT) {
+            if (GATE_CODES.includes(error?.code)) {
                 this.quota.reject(sessionId, { delivered: plan.promptIds.length - plan.surfaced.length, sources: plan.sources })
             }
             // 交接后的新对话没开起来：这一批没记成已发出，下次连同交接文档原样重发。
@@ -776,17 +839,21 @@ export class AgentSdkAdapter extends LlmAdapter {
     /**
      * 开进程之前要的东西：工具端点，和会话开头上下文。
      * - 新对话：起一个对话键；续接：沿用执行绑定里记的对话键（旧记录没有就起一个新的）。
-     * - 两种都向核心 `open`，拿到的全文放进这个进程的系统提示：续接本来就是"用现在的段重新开头"，
-     *   核心把这一次交出的版本记成这个对话的基线和看到的版本，模型看到的开头和核心记的始终是同一份。
+     * - 新对话向核心 `open`，拿全文放进首次请求的系统提示，并记下基线。
+     * - 续接沿用旧对话的系统提示，不重记基线；新出现或变过的段由每轮的 `changes` 附上。
      */
     async prepare(sessionId, resume, binding) {
         // 不续接就是新对话（交接以后、续接的会话没了），上下文从头算。
         if (resume === undefined) this.nextEpoch(sessionId)
         const tools = await this.endpointFor(sessionId)
+        // 声明了内存上限的会话：自己起进程的函数（助手起不来时抛错，这个进程就不开）。
+        const spawn = await this.deps.spawnFor?.(sessionId)
+        // 推理强度按场景定（框架核心汇总各家的声明），进程开着时不变，下次开进程时再取。
+        const effort = await this.deps.effortOf(sessionId)
         const segments = this.deps.segments
-        if (segments === undefined) return { tools, conversation: null, launch: [] }
+        if (segments === undefined) return { tools, conversation: null, launch: [], spawn, effort }
         const conversation = resume !== undefined && typeof binding?.conversation === 'string' ? binding.conversation : randomUUID()
-        return { tools, conversation, launch: await segments.open(conversation, sessionId) }
+        return { tools, conversation, launch: resume === undefined ? await segments.open(conversation, sessionId) : [], spawn, effort }
     }
 
     /**
@@ -800,15 +867,17 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /**
-     * 打开一个常驻 Claude Code 进程，并开始读它的输出。会话开头上下文取最新版本放进系统提示。
+     * 打开一个常驻 Claude Code 进程，并开始读它的输出。新对话的开头上下文放进系统提示，续接由每轮附上变更。
      * @param prepared - `prepare` 给的工具端点、对话键和放进系统提示的开头上下文。
      */
     open(sessionId, model, resume, prepared = { tools: undefined, conversation: null, launch: [] }) {
         const input = inputStream()
-        const { tools, conversation, launch } = prepared
+        const { tools, conversation, launch, spawn } = prepared
         const entry = {
             input,
             model,
+            /** 进程现在的推理强度：每一轮前和场景档位比，不同就现改（见 runTurn）。 */
+            effort: prepared.effort,
             claudeSessionId: resume ?? null,
             pendingContext: null,
             idle: undefined,
@@ -834,31 +903,44 @@ export class AgentSdkAdapter extends LlmAdapter {
             carry: [],
             /** 这一次压缩后补发的那几份（几个钩子共用一次计算），下一轮开始时清掉。 */
             reopening: null,
+            /** 这一轮结束前的核对：这一轮的编号、拦了几次、拦下后调了哪些工具（见 `onStop`），这一轮的 `result` 到了就结算、清掉。 */
+            stop: null,
+            /** 压缩开始了（PreCompact）：接下来那次停下是压缩，不做核对。 */
+            compacting: false,
+            /** 轮中插话：这一轮跑着时收件箱 next-step 里新来、还没交给 Claude Code 的输入（见 `noteSteer`）。 */
+            steerPending: [],
         }
         // 产品工具经核心的工具端点交（HTTP MCP）：按调用方筛、只读端点、发起者、取消都在端点那一侧。服务名照旧叫 dsh。
-        const dsh = tools === undefined ? undefined : { type: 'http', url: tools.url, headers: { Authorization: `Bearer ${tools.token}` } }
+        // 要写 `timeout`：Claude Code 对没配它的 HTTP MCP 服务器每个请求最多等 60 秒，到点报 “The operation timed out.”，
+        // 工具其实还在跑（往手机发一个文件就可能超过）。配了就按它，同时也是一次调用的硬上限。
+        const dsh = tools === undefined ? undefined : { type: 'http', url: tools.url, headers: { Authorization: `Bearer ${tools.token}` }, timeout: TOOL_TIMEOUT_MS }
         // 配置里另加的 MCP 服务器（`mcpServers`）原样挂上；名字 dsh 留给产品工具，启动时已检查过不重名。
         const servers = { ...dsh === undefined ? {} : { dsh }, ...this.config.mcpServers ?? {} }
         const allowed = [...dsh === undefined ? [] : ['mcp__dsh'], ...this.config.allowedTools ?? []]
         const append = this.config.systemAppend ? `${SYSTEM_APPEND}\n${this.config.systemAppend}` : SYSTEM_APPEND
-        const skills = this.deps.skills?.()
+        const skills = this.deps.skills?.(sessionId)
+        const deny = this.deps.deny?.(sessionId) ?? []
+        const fallbackWindow = this.fallbackWindows.get(sessionId) ?? this.config.autoCompactWindow
         entry.query = this.startQuery({
             prompt: input,
             options: {
                 cwd: this.deps.cwdOf(sessionId) ?? this.config.defaultCwd,
                 model,
                 resume,
-                env: this.deps.env(),
+                // 带会话取：别的插件按会话声明的环境变量（见核心的 core.sessionPolicy）并在里面，子进程继承。
+                env: this.deps.env(sessionId),
                 permissionMode: this.config.permissionMode,
                 disallowedTools: ['AskUserQuestion', ...this.config.disallowedTools ?? []],
                 // 其他会话发来的消息不进 DSH 里的进程：用户在 DSH 里，跨会话消息由 DSH 外的 Claude Code 接收。
-                // 推理强度由插件配置决定，不随共用配置目录里的 settings.json 变化。
+                // 推理强度按场景定（prepare 时取），不随共用配置目录里的 settings.json 变化。
                 // 自动压缩只作兜底（线由配置定）；Claude Code 自带的自动记忆关掉，记忆只用 DSH 的一套。
                 settings: {
                     crossSessionInbound: 'refuse',
-                    effortLevel: this.config.effort ?? 'high',
+                    effortLevel: prepared.effort,
                     autoMemoryEnabled: false,
-                    ...(this.fallbackWindow ?? this.config.autoCompactWindow) ? { autoCompactWindow: this.fallbackWindow ?? this.config.autoCompactWindow } : {},
+                    // 别的插件按会话声明的禁止规则（见核心的 core.sessionPolicy），比如 team 成员读不到 DSH 的数据目录。
+                    ...deny.length > 0 ? { permissions: { deny } } : {},
+                    ...fallbackWindow ? { autoCompactWindow: fallbackWindow } : {},
                 },
                 // 助手能用的 skill：配置了插件 skill 名单时进程打开时现读（用户级 skill 目录与名单里的插件 skill），否则不限制。
                 ...Array.isArray(skills) ? { skills } : {},
@@ -868,14 +950,28 @@ export class AgentSdkAdapter extends LlmAdapter {
                 ...allowed.length === 0 ? {} : { allowedTools: allowed },
                 // 系统提示在一段对话第一次请求时记下，沿用到压缩或开新对话；压缩后按这个进程启动时的追加段重新生成。
                 systemPrompt: { type: 'preset', preset: 'claude_code', append: launch.length === 0 ? append : `${append}\n\n${openingText(launch)}` },
-                hooks: withExtraHooks({
+                hooks: {
+                    // 提问：自带的附提醒，加上登记在 `core.hooks` turnStart 上的提示（先搜再答这类），自带的在前。
                     UserPromptSubmit: [{
-                        hooks: [async () => {
+                        hooks: [async (input) => {
                             const text = entry.pendingContext
                             entry.pendingContext = null
-                            return text
-                                ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } }
-                                : {}
+                            // 子代理里的提问不算一轮：它的工具调用照常过 toolBefore、toolAfter，这一轮的提示不交。
+                            // 交接前的整理、压缩这类隐藏的轮也不过 turnStart：它们的输入是程序写的，回复不给用户。
+                            const started = input?.agent_id === undefined && !hiddenTurn(entry)
+                                ? (await this.runHooks('turnStart', {
+                                    sessionId,
+                                    turn: entry.waiter?.dshTurn?.turn,
+                                    messages: input?.source === 'system' ? [] : entry.waiter?.promptMessages ?? [],
+                                    prompt: typeof input?.prompt === 'string' ? input.prompt : '',
+                                    // Claude Code 自己开的一轮（后台任务有了结果这些）不是 DSH 交来的。
+                                    origin: input?.source === 'system' ? 'self' : 'request',
+                                })).context
+                                : undefined
+                            const parts = [text, started].filter(part => typeof part === 'string' && part !== '')
+                            return parts.length === 0
+                                ? {}
+                                : { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: parts.join('\n\n') } }
                         }],
                     }],
                     // 兜底的自动压缩之后：系统提示回到进程启动时的版本，之后改过的几节在那一刻补上（每个钩子各有 1 万字上限，分几个）。
@@ -883,6 +979,69 @@ export class AgentSdkAdapter extends LlmAdapter {
                         if (input?.source !== 'compact') return undefined
                         return (await this.reopen(sessionId, entry))[slot]
                     }),
+                    // 工具调用前：登记在 toolBefore 上的规矩（guards 这类）。子代理、隐藏的轮里的工具调用也过（同样的规矩管它）。
+                    ...this.deps.hooks === undefined ? {} : {
+                        PreToolUse: [{
+                            hooks: [async (input) => {
+                                let tool
+                                try {
+                                    tool = toolOf(input, this.mcpNaming())
+                                } catch (error) {
+                                    const { deny } = this.deps.hooks.failed('toolBefore', { sessionId, executor: EXECUTOR, stage: 'translate', error })
+                                    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: deny } }
+                                }
+                                if (tool === null) return {}
+                                // 子代理共用父令牌：这里只拦正常 SDK 钩子调用，不提供独立子代理令牌隔离。
+                                if (tool.mcp?.endpoint === 'dsh' && input?.agent_id !== undefined) {
+                                    const name = tool.name.slice('mcp__dsh__'.length)
+                                    if (this.deps.subagentAllowed?.(name) === false) {
+                                        const reason = `子代理不能调这个写工具（${name}），请让主会话自己做。`
+                                        const key = JSON.stringify([sessionId, input.agent_id, name])
+                                        if (!this.subagentWriteDenied.has(key)) {
+                                            this.subagentWriteDenied.add(key)
+                                            this.deps.report?.('core/subagent-write-denied', {
+                                                sessionId: input.agent_id, text: reason, data: { subject: name, tool: name },
+                                            })
+                                        }
+                                        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }
+                                    }
+                                }
+                                if (tool.mcp?.endpoint === 'dsh' && input?.agent_id === undefined) {
+                                    // 仅有明确来源证明的主对话产品端点调用跳过，避免重复核对。
+                                    return {}
+                                }
+                                const { deny: reason } = await this.runHooks('toolBefore', {
+                                    sessionId,
+                                    tool,
+                                    cwd: typeof input?.cwd === 'string' ? input.cwd : null,
+                                    subagent: input?.agent_id !== undefined,
+                                })
+                                return typeof reason === 'string' && reason !== ''
+                                    ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }
+                                    : {}
+                            }],
+                        }],
+                    },
+                    // 工具调用后：轮中插话在前，登记在 toolAfter 上的复核提示在后；子代理里的工具调用也过 toolAfter。
+                    PostToolUse: [{
+                        hooks: [async (input) => {
+                            // 子代理里的工具调用不交插话（那是子代理的上下文），这一轮的插话留给下一次。
+                            const steered = (await this.steerContext(sessionId, entry, input))?.hookSpecificOutput?.additionalContext
+                            // 隐藏的轮不过 toolAfter：交回结果后的提示、任务登记都是给用户那一轮的。
+                            const tool = hiddenTurn(entry) ? null : toolOf(input, this.mcpNaming())
+                            const after = tool === null ? {} : await this.runHooks('toolAfter', {
+                                sessionId,
+                                tool,
+                                cwd: typeof input?.cwd === 'string' ? input.cwd : null,
+                                subagent: input?.agent_id !== undefined,
+                                result: resultOf(input),
+                            })
+                            const parts = [steered, after.context].filter(part => typeof part === 'string' && part !== '')
+                            return parts.length === 0
+                                ? {}
+                                : { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: parts.join('\n\n') } }
+                        }],
+                    }],
                     // Claude Code 自己压缩过：DSH 记录里也落一个边界，正文是它的摘要，DSH 侧的上下文跟着一起换掉。
                     PostCompact: [{
                         hooks: [async (input) => {
@@ -890,14 +1049,113 @@ export class AgentSdkAdapter extends LlmAdapter {
                             return {}
                         }],
                     }],
-                }, this.deps.extraHooks?.(sessionId)),
+                    // 一轮结束前的核对：只挂这一个 Stop 钩子，各项核对登记在 `core.hooks` 的 turnEnd、turnSettled 上。
+                    ...this.deps.hooks === undefined ? {} : {
+                        Stop: [{ hooks: [async input => this.onStop(sessionId, entry, input)] }],
+                        PreCompact: [{
+                            hooks: [async () => {
+                                entry.compacting = true
+                                return {}
+                            }],
+                        }],
+                    },
+                },
                 stderr: line => this.deps.logger?.debug?.(`galatea-agent-sdk: ${line}`),
+                // 有内存上限的会话由执行方自己起进程（放进作业对象，见框架的 executor/jobs.js）。
+                ...spawn === undefined ? {} : { spawnClaudeCodeProcess: spawn },
             },
         })
         entry.output = entry.query[Symbol.asyncIterator]()
         this.live.set(sessionId, entry)
         this.pump(sessionId, entry)
         return entry
+    }
+
+    /**
+     * 调框架核心的 `core.hooks`：输入都带上会话和执行方编号。没给 `hooks` 时当作没意见；调用外围出错交给核心统一处置。
+     */
+    async runHooks(event, input) {
+        const hooks = this.deps.hooks
+        if (hooks === undefined || hooks === null) return {}
+        try {
+            return (await hooks.run(event, { executor: EXECUTOR, ...input })) ?? {}
+        } catch (error) {
+            return hooks.failed(event, { sessionId: input?.sessionId, turn: input?.turn, executor: EXECUTOR, stage: 'adapter', error })
+        }
+    }
+
+    /**
+     * 轮中插话：这个会话的 Claude Code 正在跑一轮时，收件箱 next-step 里新来的输入（用户本人的话、team 的 @），
+     * 先记下，下一次工具调用后经 PostToolUse 交给它（`steerContext`）。不在跑一轮时不管：上游照常在下一步交。
+     * @returns 记下了没有。
+     */
+    noteSteer(sessionId, message) {
+        const entry = this.live.get(sessionId)
+        if (entry === undefined || !steerable(entry.waiter)) return false
+        // 带图的（钩子只能带文字）、压缩命令（要由下一步认出来执行）不在轮中交，留给下一步。
+        if ((message.content ?? []).some(block => block?.type === 'image')) return false
+        const command = commandTextOf(message, { resolve: this.deps.resolve })
+        if (command !== null && COMPACT_COMMAND.test(command)) return false
+        entry.steerPending.push(message)
+        return true
+    }
+
+    /**
+     * PostToolUse：把记下的插话整条交给 Claude Code，前面写明不会再交第二次；交过的编号记进 `steerShown`。
+     * 子代理里的工具调用不交（那是子代理的上下文）。带图的、放不进钩子安全长度的不在轮中交，留给下一步连图一起交。
+     * 登记在 `core.hooks` turnStart 上的提示（先搜再答、验收点）拿插话的原文过一遍，并在它后面。
+     */
+    async steerContext(sessionId, entry, input) {
+        // 交接前的整理、压缩这类隐藏的轮不交：它们的回复不给用户。记下的留给下一步。
+        if (input?.agent_id !== undefined || entry.steerPending.length === 0 || !steerable(entry.waiter)) return {}
+        const turn = entry.waiter.dshTurn?.turn
+        const pending = entry.steerPending
+        entry.steerPending = []
+        const pieces = []
+        const messages = []
+        let size = STEER_LEAD.length
+        for (const message of pending) {
+            let text
+            try {
+                text = (await this.deps.preview?.(sessionId, message)) ?? textOf(message.content ?? [])
+            } catch (error) {
+                // 算不出交给模型的样子：这条不在轮中交，留给下一步。
+                this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 轮中插话算不出原文：${describeError(error)}`)
+                continue
+            }
+            // 先确定这次放得下的整批正文（含分隔空行），放不下的留给下一步。
+            if (size + 2 + text.length > HOOK_CONTEXT_CHARS) continue
+            size += 2 + text.length
+            pieces.push(text)
+            messages.push(message)
+        }
+        if (pieces.length === 0) return {}
+        const context = [STEER_LEAD, ...pieces].join('\n\n')
+        const withHints = [context, ...await this.promptHookContexts(sessionId, pieces.join('\n\n'), turn, messages)].join('\n\n')
+        // 交出去的这一刻才记成交过：中途出错的不算。
+        const shown = this.steerShown.get(sessionId) ?? new Set()
+        for (const message of messages) shown.add(String(message.id))
+        this.steerShown.set(sessionId, shown)
+        return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: withHints.length > HOOK_CONTEXT_CHARS ? context : withHints } }
+    }
+
+    /** 登记在 `core.hooks` turnStart 上的提示，拿这批插话的原文过一次（`origin: 'steer'`），交回附加上下文；没给、出错都当作没意见。 */
+    async promptHookContexts(sessionId, prompt, turn, messages) {
+        const { context } = await this.runHooks('turnStart', { sessionId, prompt, origin: 'steer', turn, messages })
+        return typeof context === 'string' && context !== '' ? [context] : []
+    }
+
+    /** 回答边界同步读取；返回副本，不交出执行方持有的集合。 */
+    steerSeen(sessionId) {
+        return new Set(this.steerShown.get(String(sessionId)))
+    }
+
+    /** 这一步交过的输入不再记着（它们已经记成这一轮的 `user/message`）。 */
+    forgetShown(sessionId, ids) {
+        const shown = this.steerShown.get(sessionId)
+        if (shown === undefined) return
+        for (const id of ids) shown.delete(String(id))
+        if (shown.size === 0) this.steerShown.delete(sessionId)
     }
 
     /** 从头到尾读一个进程的输出；进程结束时让等待中的请求失败。 */
@@ -907,11 +1165,18 @@ export class AgentSdkAdapter extends LlmAdapter {
             while (true) {
                 const { value, done } = await entry.output.next()
                 if (done) break
-                this.observe(sessionId, entry, value)
+                await this.observe(sessionId, entry, value)
             }
             failure = new LlmError('Claude Code 进程意外结束', 'AGENT_SDK_EXITED')
         } catch (error) {
-            failure = new LlmError(`Claude Code 进程异常结束：${error?.message ?? error}`, 'AGENT_SDK_EXITED', { cause: error })
+            failure = new LlmError(`Claude Code 进程异常结束：${describeError(error)}`, 'AGENT_SDK_EXITED', { cause: error })
+        }
+        // 进程在 result 前退出：放弃这轮钩子归属并失败结算。先摘下 stop，与 result 出口互斥。
+        const stop = entry.stop
+        entry.stop = null
+        if (stop !== null) {
+            const turn = entry.turn ?? this.newTurn()
+            await this.settleStop(sessionId, stop, { subtype: 'error_during_execution', is_error: true, result: failure.message, errors: [failure.message] }, turn, null)
         }
         // 记下进程已经结束：还没来得及交出请求就退出的，之后交给它的请求立即失败，不会一直等。
         entry.exited = failure
@@ -922,7 +1187,7 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /** 处理进程的一条输出。 */
-    observe(sessionId, entry, value) {
+    async observe(sessionId, entry, value) {
         entry.lastOutputAt = Date.now()
         if (typeof value.session_id === 'string') {
             // 进程报出它的 Claude Code 会话编号：这时就记下它服务哪个 DSH 会话（这份记录自己的归属，经历库读记录时查它）。
@@ -930,7 +1195,7 @@ export class AgentSdkAdapter extends LlmAdapter {
                 try {
                     this.deps.noteProcess?.(sessionId, value.session_id)
                 } catch (error) {
-                    this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 记进程归属失败：${error?.message ?? error}`)
+                    this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 记进程归属失败：${describeError(error)}`)
                 }
             }
             entry.claudeSessionId = value.session_id
@@ -966,6 +1231,20 @@ export class AgentSdkAdapter extends LlmAdapter {
         if (value.type === 'user' && (value.parent_tool_use_id ?? null) === null) {
             // 内容也可能是一段文字（例如换模型时的提示），那里没有工具结果。
             const content = Array.isArray(value.message?.content) ? value.message.content : []
+            // 检查拦下了：反馈到了，按输出流位置记草稿身份（钩子回调和输出流不同步）；之后的工具结果记进这一轮的检查记录。
+            if (entry.stop !== null && entry.stop.blocks.length > 0) {
+                if (isStopFeedback(value) && entry.stop.feedbackSeen < entry.stop.blocks.length) {
+                    entry.stop.feedbackSeen += 1
+                    this.markDraft(entry, entry.stop.feedbackSeen - 1)
+                }
+                for (const block of entry.stop.feedbackSeen > 0 ? content : []) {
+                    if (block?.type !== 'tool_result') continue
+                    const call = entry.stop.toolCalls.find(item => item.id === block.tool_use_id)
+                    if (call === undefined) continue
+                    const text = toolResultText(block.content)
+                    Object.assign(call, { resultChars: text.length, refs: refsIn(text), isError: block.is_error === true })
+                }
+            }
             const found = imagesIn(content.filter(block => block?.type === 'tool_result'))
             entry.images.count += found.count
             entry.images.bytes += found.bytes
@@ -974,7 +1253,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         // 子代理的输出属于它自己的工具调用，不是这一轮的回复。
         if (value.type === 'assistant' && (value.parent_tool_use_id ?? null) === null) {
             clearTimeout(entry.idle)
-            const turn = entry.turn ??= { uuids: [], texts: [], owner: null, usage: null }
+            const turn = entry.turn ??= this.newTurn()
             // 同一次内部请求的几条输出带着同一份用量；最后一次请求的就是当前上下文的大小。
             // 合成的报错消息带着全零的用量，不算当前上下文的大小。
             if (value.message?.usage && value.error === undefined) {
@@ -994,32 +1273,67 @@ export class AgentSdkAdapter extends LlmAdapter {
             const texts = (value.message?.content ?? [])
                 .filter(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
                 .map(block => block.text)
+            const items = texts.map(text => ({ text, tag: randomUUID() }))
+            for (const item of items) turn.tags.set(item.tag, { role: 'answer', hookTurn: entry.stop?.turn ?? null })
+            if (entry.stop !== null && entry.stop.feedbackSeen > 0) this.afterStopBlock(entry, value, items)
             turn.texts.push(...texts)
+            turn.pieces.push(...items)
             // 这一轮认领了等待中的请求（包括请求被并进 Claude Code 自己开的一轮）：之前写下的也交给它。
             if (turn.owner === null && entry.waiter !== null && turn.uuids.includes(entry.waiter.uuid)) {
                 turn.owner = entry.waiter
-                for (const text of turn.texts) turn.owner.onText(text)
+                for (const item of turn.pieces) turn.owner.onText(item, turn.tags.get(item.tag))
             } else if (turn.owner !== null) {
-                for (const text of texts) turn.owner.onText(text)
+                for (const item of items) turn.owner.onText(item, turn.tags.get(item.tag))
             }
             return
         }
         if (value.type !== 'result') return
 
-        const turn = entry.turn ?? { uuids: [], texts: [], owner: null, usage: null }
+        const stop = entry.stop
+        entry.stop = null
+        const turn = entry.turn ?? this.newTurn()
+        if (stop !== null) {
+            for (const info of turn.tags.values()) info.hookTurn = stop.turn
+            // 结果到了但反馈尚未从输出流读到：最后一次拦下的原稿仍有身份。
+            if (stop.feedbackSeen < stop.blocks.length) this.markDraft({ turn, stop }, stop.blocks.length - 1)
+            const block = stop.blocks.at(-1)
+            if (block?.textsAfter === 0) block.outcome = 'empty'
+        }
+        // result 兜底与实时输出共用同一份段身份；后台轮也必须在归属和审核结算之前补齐。
+        let fallback
+        if (turn.pieces.length === 0 && value.subtype === 'success' && !value.is_error && value.result?.trim()) {
+            fallback = { text: value.result, tag: randomUUID() }
+            const pass = stop?.blocks.length > 0 && fallback.text.trim() === this.deps.hooks?.SENTINEL
+            const info = { role: pass ? 'sentinel' : 'answer', hookTurn: stop?.turn ?? null }
+            turn.pieces.push(fallback)
+            turn.texts.push(fallback.text)
+            turn.tags.set(fallback.tag, info)
+            const block = stop?.blocks.at(-1)
+            if (block) {
+                block.outcome = pass ? 'pass' : fallback.text === block.draft ? 'same' : 'revised'
+            }
+        }
         entry.turn = null
         const waiter = entry.waiter
         // 压缩的结果不一定回显输入编号：压缩边界出现之后的结果归压缩请求；之前的（Claude Code 自己开的一轮）照常取回。
         const claimed = waiter !== null && (waiter.compact === true
             ? entry.compaction !== null || answers(value, turn, waiter)
             : turn.owner === waiter || answers(value, turn, waiter))
+        turn.failure = claimed ? this.requestFailure(entry, waiter.signal) : entry.retire
+            ? this.requestFailure(entry) : null
+        if (stop !== null) await this.settleStop(sessionId, { ...stop, origin: claimed ? 'request' : 'self', contextTokens: entry.contextTokens ?? null }, value, turn, claimed ? waiter : null)
         if (claimed) {
             entry.waiter = null
             entry.summaries = []
-            if (turn.owner === null) for (const text of turn.texts) waiter.onText(text)
-            waiter.settle(value, turn)
+            if (turn.failure) waiter.fail(turn.failure)
+            else {
+                // 兜底也属于这份作答，但成功认领后才流出，不能被先取回的块遮住。
+                if (fallback && turn.owner !== null) waiter.onText(fallback, turn.tags.get(fallback.tag))
+                if (turn.owner === null) for (const item of turn.pieces) waiter.onText(item, turn.tags.get(item.tag))
+                waiter.settle(value, turn)
+            }
         } else {
-            this.adopt(sessionId, entry, value, turn)
+            await this.adopt(sessionId, entry, value, turn)
         }
         entry.rejection = null
         if (entry.retire && entry.waiter === null && this.live.get(sessionId) === entry) this.dispose(sessionId)
@@ -1028,30 +1342,181 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /** Claude Code 自己开的一轮结束：保存回复，在 DSH 会话里开一轮取回。 */
-    adopt(sessionId, entry, value, turn) {
+    async adopt(sessionId, entry, value, turn) {
         const cause = causeOf(value.origin, entry.summaries.splice(0))
-        if (value.subtype !== 'success' || value.is_error) {
-            // 额度用完打断了它：关上闸门，记进这个会话的积压，恢复后唤醒时告诉会话（不自动重开）。
+        if (turn.failure || value.subtype !== 'success' || value.is_error) {
+            // 额度用完（或账号用不了）打断了它：关上闸门，记进这个会话的积压，恢复后唤醒时告诉会话（不自动重开）。
             const reason = value.result || (value.errors ?? []).join('; ') || value.subtype
-            if (failureCode(reason, this.signalOf(entry, turn), this.usagePrefixes()) === USAGE_LIMIT) {
+            if (GATE_CODES.includes(failureCode(reason, this.signalOf(entry, turn), this.usagePrefixes()))) {
                 this.closeQuota(entry, turn)
                 this.quota.interrupted(sessionId, cause)
             }
             this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 自己开的一轮（${cause}）失败：${value.result || (value.errors ?? []).join('; ') || value.subtype}`)
             return
         }
-        const pieces = turn.texts.length > 0 ? [...turn.texts] : [value.result ?? '']
-        const text = pieces.join(PIECE_SEPARATOR)
-        if (text.trim() === '') return
+        const pieces = turn.pieces.length > 0 ? [...turn.pieces] : [{ text: value.result ?? '', tag: randomUUID() }]
+        const candidates = turn.candidates ?? []
+        for (const item of pieces) if (!turn.tags.has(item.tag)) turn.tags.set(item.tag, { role: 'answer', hookTurn: candidates.at(-1)?.hookTurn ?? null })
+        const text = pieces.map(item => item.text).join(PIECE_SEPARATOR)
+        if (text.trim() === '' && !candidates.some(candidate => candidate.record?.decision)) return
         const key = `cc-${randomUUID().slice(0, 8)}`
-        this.surfaced.set(key, { text, pieces, usage: turnUsage(value.usage, turn.usage) })
+        this.surfaced.set(key, { text, pieces, candidates, tags: [...turn.tags], usage: turnUsage(value.usage, turn.usage) })
         while (this.surfaced.size > SURFACED_LIMIT) this.surfaced.delete(this.surfaced.keys().next().value)
         if (this.deps.surface === undefined) return
         Promise.resolve()
             .then(() => this.deps.surface(sessionId, { key, text: surfaceText(key, cause) }))
             .catch((error) => {
-                this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 自己开的一轮没能转进 DSH：${error?.message ?? error}`)
+                this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 自己开的一轮没能转进 DSH：${describeError(error)}`)
             })
+    }
+
+    /**
+     * Stop 钩子：这一轮要结束了，交 `core.hooks` 的 turnEnd 判一遍。命中几项就由核心合成一条要求拦下（每项一轮最多一次，
+     * 一轮最多拦两次，计数在核心）。压缩、交接这类隐藏的轮、子代理不判。
+     */
+    async onStop(sessionId, entry, input) {
+        if (input?.agent_id !== undefined) return {}
+        if (entry.compacting) {
+            entry.compacting = false
+            return {}
+        }
+        // 钩子回调可能早于输出流认领这一轮，所以看等待中的请求：交接这类隐藏的轮、压缩不判。
+        if (hiddenTurn(entry)) return {}
+        const state = entry.stop ??= {
+            turn: this.deps.hooks.beginTurn(sessionId),
+            blocks: [],
+            toolCalls: [],
+            feedbackSeen: 0,
+            transcriptPath: null,
+            origin: entry.waiter === null ? 'self' : 'request',
+        }
+        state.transcriptPath ??= typeof input?.transcript_path === 'string' ? input.transcript_path : null
+        const draft = typeof input?.last_assistant_message === 'string' ? input.last_assistant_message : (entry.turn?.texts.at(-1) ?? '')
+        const result = await this.runHooks('turnEnd', { sessionId, turn: state.turn, draft, origin: state.origin })
+        if (result.reply) state.reply = result.reply
+        if (typeof result.continue !== 'string' || result.continue === '') return {}
+        state.blocks.push({
+            at: Date.now(),
+            draft,
+            checks: result.checks ?? [],
+            sentinel: result.sentinel === true,
+            reason: result.continue,
+            textsAfter: 0,
+            outcome: null,
+        })
+        return { decision: 'block', reason: result.continue }
+    }
+
+    /** 输出流自己的段身份；反馈界定草稿的位置，不按异步 Stop 回调的时刻猜。 */
+    newTurn() {
+        return { uuids: [], texts: [], pieces: [], tags: new Map(), owner: null, usage: null, candidates: [] }
+    }
+
+    markDraft(entry, index) {
+        const block = entry.stop.blocks[index]
+        const turn = entry.turn
+        if (!block || !turn) return
+        const item = turn.pieces.at(-1)
+        if (item && turn.tags.get(item.tag)?.role !== 'sentinel') {
+            Object.assign(turn.tags.get(item.tag), { role: 'draft', hookTurn: entry.stop.turn })
+        }
+    }
+
+    /** 拦下后的工具、段数与身份，保留模型原文。 */
+    afterStopBlock(entry, value, items) {
+        const state = entry.stop
+        const block = state.blocks[state.feedbackSeen - 1]
+        for (const part of value.message?.content ?? []) {
+            if (part?.type !== 'tool_use') continue
+            const name = String(part.name ?? '?')
+            state.toolCalls.push({
+                block: state.feedbackSeen, at: Date.now(), id: part.id,
+                name: name.startsWith('mcp__') ? name.split('__').slice(2).join('__') || name : name,
+                input: JSON.stringify(part.input ?? {}).slice(0, 500),
+            })
+        }
+        block.textsAfter += items.length
+        for (const item of items) {
+            if (item.text.trim() !== this.deps.hooks?.SENTINEL) continue
+            block.outcome = 'pass'
+            Object.assign(entry.turn.tags.get(item.tag), { role: 'sentinel', hookTurn: state.turn })
+        }
+    }
+
+    requestFailure(entry, signal) {
+        if (signal?.aborted) return signal.reason ?? new Error('aborted')
+        if (entry.retire) return Object.assign(new LlmError('Claude Code 进程的权限判定失效', 'AGENT_SDK_RETIRED'), { retired: true })
+        return null
+    }
+
+    /** 所有绑定都只用请求快照；缺失轮号交核心报告，不借用后来开的轮。 */
+    async bindCandidate(sessionId, candidate, options) {
+        if (options.signal?.aborted) throw options.signal.reason ?? new Error('aborted')
+        return await this.deps.hooks?.bindTurn(sessionId, candidate.hookTurn, {
+            role: candidate.role, turn: options.dshTurn?.turn,
+            ...candidate.record ? { record: candidate.record } : {},
+            ...candidate.lostKey ? { lostKey: candidate.lostKey } : {},
+        })
+    }
+
+    /**
+     * 一轮结束：整轮的核对记录经 `core.hooks` 的 turnSettled 交给这一轮判过的各项（没拦的轮也交，好算触发率）。拦过的从
+     * Claude Code 的会话记录里按阶段算用量，读记录在后台做，不耽误这一轮交出。
+     * 记录：`{ sessionId, origin, ok, error, endedAt, durationMs, blocks: [{ at, draft, checks, sentinel, reason, outcome }],
+     * toolCalls: [{ block, at, name, input, refs, resultChars, isError }], final, outcome, usage: { draft, check } | null, contextTokens }`。
+     * `outcome` 保留每次拦下后的历史表现；整轮处置的 `disposition` 取核心定稿。
+     */
+    async settleStop(sessionId, stop, value, turn, waiter) {
+        const ok = !turn.failure && value.subtype === 'success' && !value.is_error
+        if (!ok || waiter?.hidden || waiter?.compact) {
+            await this.deps.hooks.abandonTurn(sessionId, stop.turn,
+                turn.failure ? (waiter?.signal?.aborted ? 'aborted' : 'retired') : !ok ? 'failed' : 'hidden')
+        } else if (waiter) {
+            const bound = await this.bindCandidate(sessionId, { hookTurn: stop.turn, role: 'answer', record: null }, waiter)
+            turn.candidates.push({ hookTurn: stop.turn, role: 'answer', record: bound?.record ?? null })
+        } else {
+            const copy = await this.deps.hooks.detachTurn(sessionId, stop.turn)
+            turn.candidates.push({ hookTurn: stop.turn, role: 'recalled', record: copy })
+        }
+        const endedAt = Date.now()
+        const blocks = stop.blocks.map(({ textsAfter, ...rest }) => rest)
+        const last = blocks.at(-1)
+        const final = turn.texts.at(-1) ?? ''
+        const outcome = last === undefined ? 'none' : last.outcome ?? (final === last.draft ? 'same' : 'revised')
+        const record = {
+            ...stop.reply?.disposition ? { disposition: stop.reply.disposition } : {},
+            sessionId, origin: stop.origin, ok, error: ok ? null : (turn.failure?.message ? describeError(turn.failure) : value.result || (value.errors ?? []).join('; ') || value.subtype || null),
+            endedAt, durationMs: last === undefined ? 0 : endedAt - blocks[0].at,
+            blocks, toolCalls: stop.toolCalls, final, outcome, usage: null, contextTokens: stop.contextTokens ?? null,
+        }
+        const deliver = () => {
+            // 这一轮判过哪些由核心记着，`turnSettled` 只交给它们；`beginTurn` 建的那一轮在这里丢掉。
+            this.runHooks('turnSettled', { sessionId, turn: stop.turn, record })
+                .catch(error => this.deps.logger?.warn?.(`galatea-agent-sdk: 交这一轮的核对记录失败：${describeError(error)}`))
+        }
+        if (last === undefined || stop.transcriptPath === null || this.deps.readFile === undefined) {
+            deliver()
+            return
+        }
+        const starts = [...turn.uuids, ...waiter?.uuid ? [waiter.uuid] : []]
+        // Claude Code 的会话记录是稍后才落盘的（一轮刚结束时文件可能还没有），隔一会儿再读，读到这一轮的反馈和之后的请求为止。
+        const read = async () => {
+            let lastError
+            for (const wait of STOP_USAGE_WAITS_MS) {
+                await new Promise(resolve => setTimeout(resolve, wait).unref?.())
+                try {
+                    const usage = phaseUsage(await this.deps.readFile(stop.transcriptPath), { starts, feedbacks: blocks.length })
+                    if (usage !== null && usage.check.requests > 0) return usage
+                } catch (error) {
+                    lastError = error
+                }
+            }
+            this.deps.logger?.debug?.(`galatea-agent-sdk: ${sessionId} 读会话记录算检查用量没成：${lastError?.message != null ? describeError(lastError) : '记录里没找到这一轮的反馈'}`)
+            return null
+        }
+        read().then((usage) => {
+            record.usage = usage
+        }).finally(deliver)
     }
 
     /**
@@ -1104,24 +1569,17 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /**
-     * 交接文档作为新对话第一条消息开头的一段，后面接最近几轮原文（这一轮要交的输入不算，免得交两遍）；
-     * 读不到时说明一句，不挡住这一轮。
+     * 交接文档作为新对话第一条消息开头的一段：交接说明、文档全文、最近几轮原文（这一轮要交的输入不算，免得交两遍）。
+     * 怎么拼只在上下文模块一处（`context.handoffOpening`），执行方只负责放进去。没装上下文模块时只交文档本身，写明路径。
      */
     async handoffBlock(sessionId, path, promptIds = []) {
-        let block
+        const opening = await this.deps.handoffOpening?.(sessionId, path, { before: promptIds })
+        if (typeof opening === 'string' && opening !== '') return opening
         try {
-            const text = (await this.deps.readText(path)).trim()
-            block = `${HANDOFF_LEAD}（${path}）\n\n${text}`
+            return `（交接文档：${path}）\n\n${(await this.deps.readText(path)).trim()}`
         } catch (error) {
-            block = `${HANDOFF_LEAD}（${path}）\n\n（交接文档读不到：${error?.message ?? error}。需要时去经历库查上一段对话的结尾。）`
+            return `（交接文档：${path}，读不到：${describeError(error)}）`
         }
-        let recent = ''
-        try {
-            recent = (await this.deps.recentTurns?.(sessionId, { before: promptIds, handoffDocument: path })) ?? ''
-        } catch (error) {
-            this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 交接没带上最近几轮原文：${error?.message ?? error}`)
-        }
-        return recent === '' ? block : `${block}\n\n${recent}`
     }
 
     /**
@@ -1132,15 +1590,16 @@ export class AgentSdkAdapter extends LlmAdapter {
     /**
      * 交接换新对话（框架的 newConversation）。
      * @param options.onSwitched - 真换过去以后调一次 `{ at }`（上下文模块据此往经历库推交接标记）。
-     * @param options.ready - 换之前要等它（交接之前的整理）：等的时候占着串行链，下一条消息排在后面，新对话一定拿到整理之后的版本。
+     * @param options.ready - 换之前要等它（交接之前的整理）：正常收尾时新对话拿到整理之后的版本。
+     * @param options.switchRelease - 只有上下文的输入屏障生效时才给；串行链等 onSwitched 或此放开信号，整理未结束也可取消等待。
      */
-    async handoff(sessionId, document, { onSwitched, ready } = {}) {
+    async handoff(sessionId, document, { onSwitched, onFailed, ready, switchRelease } = {}) {
         if (typeof document !== 'string' || document.trim() === '') return { scheduled: false, reason: '没有给出交接文档的路径' }
         let text
         try {
             text = (await this.deps.readText(document)).trim()
         } catch (error) {
-            return { scheduled: false, reason: `交接文档读不到：${error?.message ?? error}` }
+            return { scheduled: false, reason: `交接文档读不到：${describeError(error)}` }
         }
         if (text === '') return { scheduled: false, reason: '交接文档是空的' }
         const entry = this.live.get(sessionId)
@@ -1152,17 +1611,26 @@ export class AgentSdkAdapter extends LlmAdapter {
         this.serial(sessionId, async () => {
             // 调用它的可能是 Claude Code 自己开的一轮（不占串行链）：等那一轮结束、回复取回以后再关。
             const live = this.live.get(sessionId)
-            if (live !== undefined) await this.quiet(live)
-            await Promise.resolve(ready).catch(() => {})
+            const prepared = Promise.all([live === undefined ? undefined : this.quiet(live), Promise.resolve(ready).catch(() => {})])
+            if (switchRelease === undefined) await prepared
+            else {
+                const proceed = await Promise.race([prepared.then(() => true), switchRelease.then(() => false)])
+                // 超时或卸载后不再执行迟到的换对话；已存的 handoff 仍由下一条输入正常交出。
+                if (!proceed) return
+            }
             if (this.live.get(sessionId) === live) this.dispose(sessionId)
             await this.writeBinding(sessionId, { claudeSessionId: null, conversation: null })
-            try {
-                onSwitched?.({ at: Date.now() })
-            } catch (error) {
-                this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 交接后的回调出错：${error?.message ?? error}`)
-            }
+            const switched = Promise.resolve().then(() => onSwitched?.({ at: Date.now() })).catch(error => {
+                this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 交接后的回调出错：${describeError(error)}`)
+            })
+            // 普通交接不等边界：并发输入正在这一轮里，会与边界等 idle 互锁。
+            // 屏障生效时输入已在收件箱，等回调换好模型；屏障放开时同时释放串行链。
+            if (switchRelease !== undefined) await Promise.race([switched, switchRelease])
             this.deps.logger?.info?.(`galatea-agent-sdk: ${sessionId} 已交接，下一条消息开新对话（${document}）`)
-        }).catch(error => this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 交接失败：${error?.message ?? error}`))
+        }).catch(error => {
+            this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 交接失败：${describeError(error)}`)
+            onFailed?.(describeError(error))
+        })
         return { scheduled: true }
     }
 
@@ -1222,7 +1690,7 @@ export class AgentSdkAdapter extends LlmAdapter {
             .then((result) => {
                 if (result?.landed === false) this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 压缩后 DSH 记录的边界没落下：${result.reason}`)
             })
-            .catch(error => this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 压缩后请框架落边界出错：${error?.message ?? error}`))
+            .catch(error => this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 压缩后请框架落边界出错：${describeError(error)}`))
     }
 
     nextEpoch(sessionId) {
@@ -1239,9 +1707,17 @@ export class AgentSdkAdapter extends LlmAdapter {
         return { tokens: entry.contextTokens, window: this.config.contextWindow ?? null, epoch: this.epochs.get(sessionId) ?? 0 }
     }
 
-    /** 兜底压缩线（框架的上下文模块按它的策略设）：之后开的进程用它。 */
-    setFallbackThreshold(tokens) {
-        this.fallbackWindow = tokens
+    /** 这个会话的兜底压缩线：之后起的 query 用它，已经开着的 query 不变。 */
+    setFallbackThreshold(tokens, sessionId) {
+        if (!Number.isSafeInteger(tokens) || tokens <= 0) throw new TypeError('兜底压缩线要是正整数 token 数')
+        if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('兜底压缩线要指定会话')
+        this.fallbackWindows.set(sessionId, tokens)
+    }
+
+    /** profile 的零兜底线：保留原语义，之后的 query 不传 autoCompactWindow，而非回退本包的非零默认。 */
+    clearFallbackThreshold(sessionId) {
+        if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('兜底压缩线要指定会话')
+        this.fallbackWindows.set(sessionId, 0)
     }
 
     /** 记下这一轮用户消息带的图片；累计越过下一档时给出一条提醒（作为这一轮的附加上下文）。 */
@@ -1282,7 +1758,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         const opening = hidden ? [] : await this.openingTurn(sessionId, entry)
         if (entry.exited) throw entry.exited
         // 附提醒在框架核心：每轮把还没交到的交出去；这一轮成功结束、模型跑过才算交到，由核心在一轮结束时判。
-        const attached = hidden ? [] : (this.deps.attachments?.(sessionId) ?? []).map(item => item.text)
+        const attached = hidden ? [] : ((await this.deps.attachments?.(sessionId)) ?? []).map(item => item.text)
         const extra = [
             ...context, ...opening, ...this.imageNotice(entry, prompt), ...attached,
         ].join('\n\n')
@@ -1293,6 +1769,8 @@ export class AgentSdkAdapter extends LlmAdapter {
             prompt = [{ type: 'text', text: `${CONTEXT_LEAD}\n${extra}` }, ...typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt]
         }
         entry.pendingContext = viaHook && extra !== '' ? extra : null
+        // 上一轮跑着时记下、没赶上工具调用的插话：上游已经把它们放进这一步的提问，不再轮中交。
+        entry.steerPending = []
         const signal = options.signal
         entry.turnSignal = signal
         const onAbort = () => {
@@ -1306,12 +1784,16 @@ export class AgentSdkAdapter extends LlmAdapter {
             }
             entry.waiter = {
                 uuid: randomUUID(),
-                onText,
+                dshTurn: options.dshTurn, signal,
+                promptMessages: options.promptMessages ?? [],
+                onText: (item, info) => { if (!signal?.aborted) onText(item, info) },
+                // 交接这类隐藏的轮：一轮结束前的检查不判。
+                hidden,
                 settle: (value, turn) => {
                     done()
                     let outcome
                     try {
-                        outcome = this.outcomeOf(sessionId, entry, value, signal, turn)
+                        outcome = this.outcomeOf(sessionId, entry, value, turn)
                     } catch (error) {
                         reject(error)
                         return
@@ -1328,23 +1810,21 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /** 回应请求的 `result` 转为本轮结果；停止、换进程与失败抛出。 */
-    outcomeOf(sessionId, entry, value, signal, turn) {
-        if (signal?.aborted) throw signal.reason ?? new Error('aborted')
-        if (entry.retire) throw Object.assign(new LlmError('Claude Code 进程的权限判定失效', 'AGENT_SDK_RETIRED'), { retired: true })
+    outcomeOf(sessionId, entry, value, turn) {
         if (value.subtype !== 'success' || value.is_error) {
             const errors = value.errors ?? []
             const reason = value.result || errors.join('; ') || value.subtype
             const code = failureCode(reason, this.signalOf(entry, turn), this.usagePrefixes())
-            if (code === USAGE_LIMIT) {
+            if (GATE_CODES.includes(code)) {
                 this.closeQuota(entry, turn)
-                throw this.usageLimitError()
+                throw this.gateError()
             }
             const failure = new LlmError(`Claude Code 本轮失败：${reason}`, code)
             failure.resumeMissing = errors.some(text => /No conversation found/.test(text))
             if (failure.resumeMissing) this.dispose(sessionId)
             throw failure
         }
-        return { text: value.result ?? '', usage: turnUsage(value.usage, turn?.usage) }
+        return { text: value.result ?? '', candidates: turn?.candidates ?? [], usage: turnUsage(value.usage, turn?.usage) }
     }
 
     /**
@@ -1372,11 +1852,18 @@ export class AgentSdkAdapter extends LlmAdapter {
         entry.query.close?.()
     }
 
+    /** Agent 卸载才释放会话配置；dispose 只是 query 的寿命，不得删除跨 query 的线。 */
+    releaseSession(sessionId) {
+        this.dispose(sessionId)
+        this.fallbackWindows.delete(sessionId)
+    }
+
     /** 关闭全部进程。 */
     close() {
         this.closed = true
         this.quota.stop()
         for (const sessionId of [...this.live.keys()]) this.dispose(sessionId)
+        this.fallbackWindows.clear()
         for (const opened of this.endpoints.values()) if (opened !== undefined) this.deps.closeToolEndpoint?.(opened.token)
         this.endpoints.clear()
     }
@@ -1387,9 +1874,9 @@ export class AgentSdkAdapter extends LlmAdapter {
         return Array.isArray(prefixes) ? prefixes : []
     }
 
-    /** 这一轮的额度信号：助手报错消息上的，或这一轮里报来的“被拒”。 */
+    /** 这一轮的额度信号：助手报错消息上的，或这一轮里报来的“被拒”。额度用完和账号用不了都优先用助手消息上的那个。 */
     signalOf(entry, turn) {
-        if (turn?.signal?.kind === 'usage') return turn.signal
+        if (turn?.signal?.kind === 'usage' || turn?.signal?.kind === 'account') return turn.signal
         const info = entry?.rejection
         if (info !== null && info !== undefined) {
             return { kind: 'usage', resetsAt: typeof info.resetsAt === 'number' ? info.resetsAt * 1000 : null, rateLimitType: info.rateLimitType ?? null }
@@ -1400,6 +1887,11 @@ export class AgentSdkAdapter extends LlmAdapter {
     /** 按这一轮的信号关上额度闸门。 */
     closeQuota(entry, turn) {
         const signal = this.signalOf(entry, turn)
+        if (signal?.kind === 'account') {
+            // 账号用不了：没有恢复时间，原因就是 SDK 的错误码。
+            this.quota.close({ model: entry?.model ?? null, cause: 'account', reason: signal.reason ?? null })
+            return
+        }
         this.quota.close({
             resetsAt: signal?.kind === 'usage' ? signal.resetsAt ?? null : null,
             rateLimitType: signal?.kind === 'usage' ? signal.rateLimitType ?? null : null,
@@ -1407,9 +1899,16 @@ export class AgentSdkAdapter extends LlmAdapter {
         })
     }
 
-    /** 额度用完的失败：不交给 DSH 重试。 */
-    usageLimitError() {
+    /** 闸门管着的失败（额度用完、账号用不了）：不交给 DSH 重试。 */
+    gateError() {
         const record = this.quota.record
+        if (record.cause === 'account') {
+            return new LlmError(
+                `Claude 账号用不了（${record.reason ?? '原因不明'}），等人处理（付款、重新登录或换号），号恢复后自动接着处理`,
+                ACCOUNT_UNAVAILABLE,
+                { status: 403 },
+            )
+        }
         const when = record.resetsAt === null ? '恢复时间不明' : `最晚 ${new Date(record.resetsAt).toISOString()} 恢复`
         return new LlmError(`Claude 额度用完（${record.rateLimitType ?? '类型不明'}，${when}），恢复后自动接着处理`, USAGE_LIMIT, { status: 429 })
     }
@@ -1465,19 +1964,21 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /**
-     * 额度用完期间查一次恢复没有：先查用量（不经模型）；用量查不到时，按配置用被拒的模型发一次最小请求（不用工具、只一轮、不存记录）。
-     * @returns `{ status: 'allowed'|'rejected'|'unknown', via, resetsAt?, rateLimitType?, windows? }`
+     * 闸门关着时查一次恢复没有：先查用量（不经模型）；用量查不到时，按配置用被拒的模型发一次最小请求（不用工具、只一轮、不存记录）。
+     * 账号用不了时不查用量（用量说明不了号能不能接请求），直接走模型探测。
+     * @param cause - 这次停用的原因：`'account'` 时只走模型探测。
+     * @returns `{ status: 'allowed'|'rejected'|'unknown', via, resetsAt?, rateLimitType?, cause?, reason?, windows? }`
      */
-    async probeQuota({ model, rateLimitType }) {
+    async probeQuota({ model, rateLimitType, cause = 'usage' }) {
         // 登录方式没选对：不拉进程探，答不知道（定时探测不该因此报错）。
         if (this.deps.authProblem?.()) return { status: 'unknown', via: null }
         const config = this.quota.config
-        if (config.usageQuery) {
+        if (config.usageQuery && cause !== 'account') {
             let windows = null
             try {
                 windows = await this.readUsage({ spawn: true })
             } catch (error) {
-                this.deps.logger?.debug?.(`galatea-agent-sdk: 用量查询失败：${error?.message ?? error}`)
+                this.deps.logger?.debug?.(`galatea-agent-sdk: 用量查询失败：${describeError(error)}`)
             }
             if (windows !== null) {
                 const limiting = rateLimitType !== null && windows[rateLimitType] !== undefined
@@ -1513,8 +2014,12 @@ export class AgentSdkAdapter extends LlmAdapter {
             if (value.subtype === 'success' && !value.is_error) return { status: 'allowed', via: 'model' }
             const reason = value.result || value.subtype
             const signal = this.signalOf(seen, turn)
-            if (failureCode(reason, signal, this.usagePrefixes()) === USAGE_LIMIT) {
-                return { status: 'rejected', via: 'model', resetsAt: signal?.resetsAt ?? null, rateLimitType: signal?.rateLimitType ?? null }
+            const code = failureCode(reason, signal, this.usagePrefixes())
+            if (code === ACCOUNT_UNAVAILABLE) {
+                return { status: 'rejected', via: 'model', cause: 'account', reason: signal?.reason ?? null }
+            }
+            if (code === USAGE_LIMIT) {
+                return { status: 'rejected', via: 'model', cause: 'usage', resetsAt: signal?.resetsAt ?? null, rateLimitType: signal?.rateLimitType ?? null }
             }
             return { status: 'unknown', via: 'model' }
         }
@@ -1523,7 +2028,7 @@ export class AgentSdkAdapter extends LlmAdapter {
 
     /** 标题、压缩等辅助请求：一次性查询，不用工具，不保存会话。 */
     async oneShot(options) {
-        if (this.quota.limited()) throw this.usageLimitError()
+        if (this.quota.limited()) throw this.gateError()
         const query = this.startQuery({
             prompt: flattenForOneShot(options.messages, options.system),
             options: {
@@ -1554,9 +2059,9 @@ export class AgentSdkAdapter extends LlmAdapter {
                 if (value.type !== 'result') continue
                 if (value.subtype !== 'success' || value.is_error) {
                     const reason = value.result || value.subtype
-                    if (failureCode(reason, this.signalOf(seen, turn), this.usagePrefixes()) === USAGE_LIMIT) {
+                    if (GATE_CODES.includes(failureCode(reason, this.signalOf(seen, turn), this.usagePrefixes()))) {
                         this.closeQuota(seen, turn)
-                        throw this.usageLimitError()
+                        throw this.gateError()
                     }
                     throw new LlmError(`Claude Code 辅助请求失败：${reason}`, 'AGENT_SDK_TURN_FAILED')
                 }

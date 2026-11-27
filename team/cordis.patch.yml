@@ -1,0 +1,4 @@
+# Galatea 的 team：一个复杂项目里分工协作的一组角色，有群和账本。装上就启用；名册由中枢用 team_roster_set 建。
+- insert:
+    - id: team-framework
+      name: '@loveandbeepbrother/dsh-galatea-team'

@@ -7,7 +7,6 @@
  * @module @loveandbeepbrother/dsh-galatea/experience/favorites
  */
 
-export const FAVORITE_ID = /^fav-[0-7][0-9A-HJKMNP-TV-Z]{25}$/
 const EXCERPT_CHARS = 120
 
 /** 解析收藏文件；某一行不是 JSON 时抛错并写明第几行（文件可以手改）。 */

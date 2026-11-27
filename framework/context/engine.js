@@ -8,8 +8,8 @@
  *   所以这里启动时接管上游引擎的入口（`takeOverUpstream`）：别的实例不再自动压缩（步间压力、切模型、溢出恢复），
  *   手动压缩（预设里的 `/compact`）转交这里。全部会话的压缩只有这一处管，配置的线和策略才算数。
  *   顶层没装这个引擎、只装了上游的，启动完成时核心会报"原生没装压缩引擎"。
- * - 阈值：上下文模块经 `fallbackThreshold.set` 给一个绝对的 token 数；按目标模型的上下文窗口现算成比例，
- *   通过 `config` 交给上游的压缩判断（上游的配置构造时就冻结了，所以 `config` 换成按当前阈值算的 getter）。
+ * - 阈值：共用的执行方能力把 token 数和目标会话一起交给引擎，按会话保存；按目标模型的上下文窗口现算成比例。
+ *   每次压力检查的配置经独立的异步调用作用域交给上游 `config` getter，同模型的并发会话也不串线。
  *   要知道窗口，覆盖了上游 TS 里标成 private 的 `compactPressure`：步间压力、换模型两条路都经过它。
  *   上游哪天把它改成真正的私有，守护测试先失败，不悄悄退回冻结的阈值。
  * - **边界**：DSH 记录里一段被一份文字换掉的地方（交接、Claude Code 自己压缩过、切走前写的交接）。都等会话空下来做一次
@@ -37,6 +37,8 @@
  * @module @loveandbeepbrother/dsh-galatea/context/engine
  */
 
+import { describeError } from '../executor/errors.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
@@ -46,7 +48,7 @@ import { BOUNDARY_RECORD } from './recent.js'
 
 export const name = 'mind-framework-compaction'
 /** 交接文档在新上下文里的开头。 */
-export const HANDOFF_LEAD = '（交接，不是用户发言：上一段对话结束前你自己写的交接文档，从这里接着做。）'
+export const HANDOFF_LEAD = '（交接，不是用户发言：上一段对话结束前你自己写的交接文档，从这里接着做。人格、长期认知、常驻记忆、记忆目录、渠道约定等在系统提示里；原话与细节在经历库里。）'
 /** 切模型前原来的模型写的交接文档在新上下文里的开头。 */
 export const SWITCH_LEAD = '（换模型，不是用户发言：上一段由别的模型处理，下面是它切走前写的交接文档，从这里接着做。）'
 /** Claude Code 等执行方自己压缩过上下文时，它的摘要在 DSH 记录里的开头。 */
@@ -64,10 +66,12 @@ export const SWITCH_TAIL_CHARS = 60_000
 const NATIVE_MAX_RATIO = 0.8
 /** 交接文档加最近几轮不到被换掉内容的这个比例，才带最近几轮（留出外面那层说明的余量）。 */
 const RECENT_FITS = 0.8
+/** 同一件事遇到 busy 最多补试五次；即使 whenIdle 立即兑现，也让出事件循环。 */
+const BUSY_RETRIES = 5
+const BUSY_RETRY_MS = 25
 /** 原生执行方的编号（核心自己登记的）。 */
 const NATIVE = 'native'
 
-const messageOf = error => error?.message ?? String(error)
 const LEADS = { handoff: HANDOFF_LEAD, switch: SWITCH_LEAD, 'auto-compact': COMPACTED_LEAD, compact: COMPACTED_LEAD }
 /** 同一个会话等着做的事只留一件：排得高的不被排得低的取代。 */
 const rank = job => (job.kind === 'compact' ? 0 : job.boundary === 'handoff' ? 2 : 1)
@@ -163,17 +167,35 @@ export class MindCompactionEngine extends BasicCompactionEngine {
         const frozen = this.config
         /** `provider/model` → `{ provider, model, window }`：见过的目标模型的上下文窗口。 */
         this.windows = new Map()
-        /** 上下文模块给的兜底压缩线（token）；没给时照上游的配置。 */
-        this.fallback = undefined
+        /** 执行方能力是共用对象，兜底 token 数必须按会话保存，不能放在模型策略上。 */
+        this.fallbacks = new Map()
+        ctx.on('agent/disposed', ({ agent }) => this.fallbacks.delete(String(agent.session.id)))
+        // 上游 config getter 没有会话参数；每次压力检查显式算好这份配置，异步并发也不串线。
+        this.pressureConfig = new AsyncLocalStorage()
+        this.frozenConfig = frozen
         /** 每个会话等着空下来再做的一件事：`{ kind: 'boundary', boundary, text, … }` 或 `{ kind: 'compact', resolve }`。 */
         this.jobs = new Map()
+        this.closed = false
+        ctx.effect(() => () => {
+            this.closed = true
+            for (const job of this.jobs.values()) this.refuse(job, '压缩引擎已卸载')
+            this.jobs.clear()
+        }, 'mind-framework-compaction: release jobs')
+        ctx.on('agent/disposed', ({ agent }) => {
+            const id = String(agent.session.id)
+            const job = this.jobs.get(id)
+            this.jobs.delete(id)
+            if (job !== undefined) this.refuse(job, 'Agent 已卸载')
+        })
+        /** 每个 Agent 只挂一次 busy 补唤醒；兑现后清掉，也不强持有已关闭的 Agent。 */
+        this.idleWaits = new WeakSet()
         /** 正在落的边界：`summarize()` 按会话取它的文字。 */
         this.landing = new Map()
         /** 正在从外部执行方切到原生的会话：`summarize()` 按会话做交接。 */
         this.switching = new Map()
         /** 每个会话成功压缩的次数。 */
         this.epochs = new Map()
-        Object.defineProperty(this, 'config', { configurable: true, enumerable: true, get: () => this.effectiveConfig(frozen) })
+        Object.defineProperty(this, 'config', { configurable: true, enumerable: true, get: () => this.pressureConfig.getStore() ?? frozen })
         ctx.effect(() => takeOverUpstream(this), 'mind-framework-compaction: upstream engines')
 
         ctx.on('agent/status', ({ agent, status }) => {
@@ -188,28 +210,33 @@ export class MindCompactionEngine extends BasicCompactionEngine {
             newConversation: (sessionId, document, options) => this.newConversation(String(sessionId), document, options),
             usage: sessionId => this.usage(String(sessionId)),
             compact: (sessionId, options) => this.compactLater(String(sessionId), options),
-            fallbackThreshold: { set: tokens => this.setFallback(tokens) },
+            fallbackThreshold: {
+                set: (tokens, sessionId) => this.setFallback(tokens, sessionId),
+                clear: sessionId => this.fallbacks.delete(sessionId),
+            },
         }), 'mind-framework-compaction: native capabilities')
     }
 
-    setFallback(tokens) {
-        if (!Number.isInteger(tokens) || tokens <= 0) throw new TypeError(`兜底压缩线要是正整数（${tokens}）`)
-        this.fallback = tokens
+    setFallback(tokens, sessionId) {
+        if (!Number.isSafeInteger(tokens) || tokens <= 0) throw new TypeError(`兜底压缩线要是正整数（${tokens}）`)
+        if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('兜底压缩线要指定会话')
+        this.fallbacks.set(sessionId, tokens)
     }
 
-    /** 按兜底压缩线和见过的窗口，给每个目标模型现算 `thresholdRatio`；其余照冻结的配置。 */
-    effectiveConfig(frozen) {
-        if (this.fallback === undefined || this.windows.size === 0) return frozen
+    /** 按这个会话的兜底线和见过的窗口现算 `thresholdRatio`；其余照冻结的配置。 */
+    effectiveConfig(frozen, sessionId) {
+        const fallback = this.fallbacks.get(sessionId)
+        if (fallback === undefined || this.windows.size === 0) return frozen
         const policies = frozen.modelPolicies.filter(policy => !this.windows.has(`${policy.provider}/${policy.model}`))
         for (const { provider, model, window } of this.windows.values()) {
             const own = frozen.modelPolicies.find(policy => policy.provider === provider && policy.model === model) ?? {}
-            policies.push({ ...own, provider, model, thresholdRatio: Math.min(NATIVE_MAX_RATIO, this.fallback / window) })
+            policies.push({ ...own, provider, model, thresholdRatio: Math.min(NATIVE_MAX_RATIO, fallback / window) })
         }
         return Object.freeze({ ...frozen, modelPolicies: Object.freeze(policies) })
     }
 
-    async learnWindow({ provider, model }, signal) {
-        if (this.fallback === undefined || !provider || !model) return
+    async learnWindow({ provider, model }, signal, sessionId) {
+        if (!this.fallbacks.has(sessionId) || !provider || !model) return
         const info = await this.ctx.llm.resolveModelInfo(provider, model, signal)
         const window = info?.context?.contextWindow
         if (Number.isInteger(window) && window > 0) this.windows.set(`${provider}/${model}`, { provider, model, window })
@@ -233,17 +260,19 @@ export class MindCompactionEngine extends BasicCompactionEngine {
     async compactPressure(agent, header, signal, requireBelowThreshold) {
         const target = this.executorFor(header.config)
         if (target !== undefined && target.id !== NATIVE) return null
-        await this.learnWindow(header.config, signal)
-        const from = this.executorFor(agent.session.requestHeader()?.config)
-        if (from === undefined || from.id === NATIVE) return super.compactPressure(agent, header, signal, requireBelowThreshold)
         const sessionId = String(agent.session.id)
+        await this.learnWindow(header.config, signal, sessionId)
+        const pressure = () => this.pressureConfig.run(this.effectiveConfig(this.frozenConfig, sessionId),
+            () => super.compactPressure(agent, header, signal, requireBelowThreshold))
+        const from = this.executorFor(agent.session.requestHeader()?.config)
+        if (from === undefined || from.id === NATIVE) return pressure()
         // 写不了交接时裁剪的记录要放得进目标模型：按它的窗口和兜底压缩线里小的那个，一字按一个 token 算，只用四分之一。
         const window = this.windows.get(`${header.config.provider}/${header.config.model}`)?.window ?? Infinity
-        const line = Math.min(window, this.fallback ?? Infinity)
+        const line = Math.min(window, this.fallbacks.get(sessionId) ?? Infinity)
         const state = { executor: from, limit: Number.isFinite(line) ? Math.min(SWITCH_TAIL_CHARS, Math.floor(line / 4)) : SWITCH_TAIL_CHARS }
         this.switching.set(sessionId, state)
         try {
-            return await super.compactPressure(agent, header, signal, requireBelowThreshold)
+            return await pressure()
         } finally {
             this.switching.delete(sessionId)
         }
@@ -328,7 +357,7 @@ export class MindCompactionEngine extends BasicCompactionEngine {
                 reason = '交接文档是空的'
             } catch (error) {
                 signal?.throwIfAborted()
-                reason = messageOf(error)
+                reason = describeError(error)
             }
         }
         this.ctx.core.report('context/switch-handoff-failed', { sessionId, text: `切模型前没能写交接（${reason}），改用最近的记录裁剪着交过去` })
@@ -349,25 +378,30 @@ export class MindCompactionEngine extends BasicCompactionEngine {
                 at: Date.now(),
             })
         } catch (error) {
-            this.ctx.core.report('context/boundary-record-failed', { sessionId, text: `边界的记录没写下（${messageOf(error)}）` })
+            this.ctx.core.report('context/boundary-record-failed', { sessionId, text: `边界的记录没写下（${describeError(error)}）` })
         }
         const landed = executor?.optional?.boundary?.landed
         if (typeof landed !== 'function') return
         Promise.resolve()
             .then(() => landed(sessionId, { compactionId, kind: boundary, ...conversation === undefined ? {} : { conversation } }))
-            .catch(error => this.ctx.core.report('context/boundary-landed-failed', { sessionId, text: `执行方 ${executor.id} 没接住落下的边界（${messageOf(error)}）` }))
+            .catch(error => this.ctx.core.report('context/boundary-landed-failed', { sessionId, text: `执行方 ${executor.id} 没接住落下的边界（${describeError(error)}）` }))
     }
 
-    async newConversation(sessionId, document, { onSwitched, ready } = {}) {
+    async newConversation(sessionId, document, { onSwitched, onFailed, ready } = {}) {
         let text
         try {
             text = (await readFile(document, 'utf8')).trim()
         } catch (error) {
-            return { scheduled: false, reason: `交接文档读不到：${messageOf(error)}` }
+            return { scheduled: false, reason: `交接文档读不到：${describeError(error)}` }
         }
         if (text === '') return { scheduled: false, reason: '交接文档是空的' }
         // 交接之前的整理跑完再落边界。
-        const land = () => this.schedule(sessionId, { kind: 'boundary', boundary: 'handoff', native: true, document, text: `${HANDOFF_LEAD}（${document}）\n\n${text}`, onSwitched })
+        const agent = this.ctx.agents.get(SessionId(sessionId))
+        const land = () => {
+            if (this.closed) return onFailed?.('压缩引擎已卸载')
+            if (this.ctx.agents.get(SessionId(sessionId)) !== agent) return onFailed?.('Agent 已卸载')
+            this.schedule(sessionId, { kind: 'boundary', boundary: 'handoff', native: true, document, text: `${HANDOFF_LEAD}（${document}）\n\n${text}`, onSwitched, onFailed })
+        }
         if (ready === undefined) land()
         else Promise.resolve(ready).then(land, land)
         return { scheduled: true }
@@ -416,22 +450,39 @@ export class MindCompactionEngine extends BasicCompactionEngine {
     }
 
     refuse(job, reason) {
+        job.onFailed?.(reason)
         if (job.kind === 'compact') job.resolve?.({ compacted: false, reason })
         else job.resolve?.({ landed: false, reason })
     }
 
     wake(agent) {
         const sessionId = String(agent.session.id)
-        if (!this.jobs.has(sessionId)) return
+        if (!this.jobs.has(sessionId) || this.idleWaits.has(agent)) return
         // agent/status 在切换阶段时发：等这一步走完再开维护。
         setImmediate(() => {
-            this.run(agent, sessionId).catch(error => this.ctx.core.report('context/engine-failed', { sessionId, text: `压缩引擎出错（${messageOf(error)}）` }))
+            this.run(agent, sessionId).catch(error => this.ctx.core.report('context/engine-failed', { sessionId, text: `压缩引擎出错（${describeError(error)}）` }))
         })
+    }
+
+    /** 维护结束可能没有公开 idle 事件；等待与重试间隔合成同一个补唤醒。 */
+    waitForIdle(agent, sessionId) {
+        if (this.idleWaits.has(agent)) return
+        this.idleWaits.add(agent)
+        Promise.resolve().then(() => agent.whenIdle())
+            .then(() => new Promise(resolve => setTimeout(resolve, BUSY_RETRY_MS)))
+            .then(() => {
+                this.idleWaits.delete(agent)
+                this.wake(agent)
+            })
+            .catch(error => {
+                this.idleWaits.delete(agent)
+                this.ctx.core.report('context/engine-failed', { sessionId, text: `压缩引擎等空闲出错（${describeError(error)}）` })
+            })
     }
 
     async run(agent, sessionId) {
         let job = this.jobs.get(sessionId)
-        if (job === undefined || agent.status !== 'idle' || this.ctx.agents.get(SessionId(sessionId)) !== agent) return
+        if (job === undefined || this.idleWaits.has(agent) || agent.status !== 'idle' || this.ctx.agents.get(SessionId(sessionId)) !== agent) return
         this.jobs.delete(sessionId)
         if (job.kind === 'boundary' && OWN_COMPACTION.has(job.boundary)) {
             const routed = this.routedExecutor(agent)
@@ -449,9 +500,18 @@ export class MindCompactionEngine extends BasicCompactionEngine {
             ({ result, failure } = await this.land(agent, sessionId, job))
         }
         if (failure instanceof ManualCompactionError && failure.code === 'busy') {
-            // 抢在前面开了一轮：等下一次空下来。
-            if (!this.jobs.has(sessionId)) this.jobs.set(sessionId, job)
-            return
+            if (this.jobs.has(sessionId)) {
+                this.refuse(job, '被之后安排的取代')
+                return
+            }
+            if ((job.busyRetries ?? 0) < BUSY_RETRIES) {
+                job.busyRetries = (job.busyRetries ?? 0) + 1
+                this.jobs.set(sessionId, job)
+                this.waitForIdle(agent, sessionId)
+                return
+            }
+            // 持久日志可能遗留未闭合的压缩：Agent 已空闲也一直 busy，按原失败出口兑现，不挡继续提示。
+            failure = new Error(`上游一直报忙（已重试 ${BUSY_RETRIES} 次）`)
         }
         if (job.kind === 'boundary' && failure === undefined && result !== null) this.recordBoundary(agent.session, result.compactionId, job)
         await this.settle(sessionId, job, result, failure)
@@ -478,28 +538,28 @@ export class MindCompactionEngine extends BasicCompactionEngine {
         try {
             return await this.ctx.get('context')?.recentTurns?.(sessionId) ?? ''
         } catch (error) {
-            this.ctx.core.report('context/recent-turns-failed', { sessionId, text: `交接没带上最近几轮原文（${messageOf(error)}）` })
+            this.ctx.core.report('context/recent-turns-failed', { sessionId, text: `交接没带上最近几轮原文（${describeError(error)}）` })
             return ''
         }
     }
 
     async settle(sessionId, job, result, failure) {
         if (job.kind === 'compact') {
-            if (failure !== undefined) job.resolve({ compacted: false, reason: `压缩出错（${messageOf(failure)}）` })
+            if (failure !== undefined) job.resolve({ compacted: false, reason: `压缩出错（${describeError(failure)}）` })
             else job.resolve(result === null ? { compacted: false, reason: '没有可以压缩的内容' } : { compacted: true })
             return
         }
         let reason
         if (failure instanceof ManualCompactionError && failure.code === 'summary') reason = `上下文还不大，${job.boundary === 'handoff' ? '交接文档' : '边界的文字'}比现有对话还长`
-        else if (failure !== undefined) reason = `落边界出错（${messageOf(failure)}）`
+        else if (failure !== undefined) reason = `落边界出错（${describeError(failure)}）`
         else if (result === null) reason = '上下文里还没有可以换掉的内容'
         if (reason === undefined) {
             this.ctx.logger?.info?.(`mind-framework: ${sessionId} 落下了${job.boundary}边界${job.document === undefined ? '' : `（${job.document}）`}`)
             job.resolve?.({ landed: true, compactionId: result.compactionId })
             try {
-                job.onSwitched?.({ at: Date.now(), landed: true })
+                await job.onSwitched?.({ at: Date.now(), landed: true })
             } catch (error) {
-                this.ctx.core.report('context/handoff-callback-failed', { sessionId, text: `交接后的回调出错（${error?.message ?? error}）` })
+                this.ctx.core.report('context/handoff-callback-failed', { sessionId, text: `交接后的回调出错（${describeError(error)}）` })
             }
             return
         }
@@ -510,7 +570,8 @@ export class MindCompactionEngine extends BasicCompactionEngine {
             return
         }
         // 原生的交接失败落在看得见的一边：报出来，也附在下一轮告诉助手。
-        this.ctx.core.report('context/handoff-failed', { sessionId, text: `交接没做成：${reason}` })
+        if (typeof job.onFailed === 'function') job.onFailed(reason)
+        else this.ctx.core.report('context/handoff-failed', { sessionId, text: `交接没做成：${reason}` })
         await this.ctx.core.attach(sessionId, HANDOFF_FAILED_KEY,
             `（DSH 提示，不是用户发言）上次安排的交接没做成：${reason}。还在原来的对话里，交接文档在 ${job.document}。`)
     }

@@ -8,6 +8,8 @@
  * @module @loveandbeepbrother/dsh-galatea/memory/notes
  */
 
+import { describeError } from '../executor/errors.js'
+
 export const NOTES_TITLE = '# 便签'
 const NOTES_TITLE_TEXT = '便签'
 const NOTE_PREFIX = 'note-'
@@ -163,7 +165,7 @@ export function editNotes(text, { action, noteId, body }) {
     try {
         check = parseNotes(out, { closedFences: true })
     } catch (error) {
-        throw new NotesError('NOTES_BODY', `改完的便签解析不过，没有写入：${error.message.replace(/^便签格式错误：/, '')}（正文里不能有一级、二级标题，代码围栏要闭合）`)
+        throw new NotesError('NOTES_BODY', `改完的便签解析不过，没有写入：${describeError(error).replace(/^便签格式错误：/, '')}（正文里不能有一级、二级标题，代码围栏要闭合）`)
     }
     const expected = parsed.notes.length + (action === 'add' ? 1 : action === 'remove' ? -1 : 0)
     if (check.notes.length !== expected) throw new NotesError('NOTES_BODY', '改完的便签条数不对，没有写入（正文里不能有 ## note- 开头的行）')

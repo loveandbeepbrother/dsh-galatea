@@ -5,13 +5,27 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { makeHarness } from './harness.mjs'
 import { createContent, hashOf } from '../core/content.js'
 import { STARTER_FILES } from '../starter.js'
+
+test('错误判断不变：真实 Git 的遗留 index.lock 仍清理后重试一次', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'development_fake-lock-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const reports = []
+    const content = createContent({ root, report: (kind, detail) => reports.push({ kind, ...detail }) })
+    await content.prepare()
+    const lock = join(root, '.git', 'index.lock')
+    await writeFile(lock, 'development_fake')
+    await content.write([{ path: 'development_fake.md', text: 'development_fake：编造正文', baseHash: null }], { message: 'development_fake', by: { kind: 'program', plugin: 'test' } })
+    assert.equal(reports.filter(item => item.kind === 'core/content-stale-lock').length, 1)
+    await assert.rejects(access(lock), { code: 'ENOENT' })
+    assert.equal((await content.read('development_fake.md')).text, 'development_fake：编造正文')
+})
 
 const BY = Object.freeze({ kind: 'session', sessionId: 'main', role: 'hub' })
 const gitLog = (root, ...args) => execFileSync('git', ['-C', root, 'log', '--format=%an|%s|%b', ...args], { encoding: 'utf8' })
@@ -95,18 +109,6 @@ test('提交失败就用原始字节退回、退暂存区；没有提交', async
     assert.equal(execFileSync('git', ['-C', content.root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim(), '', '暂存区退干净了')
 })
 
-test('遇到没人拿着的 index.lock：删掉、报一条，再试一次', async (t) => {
-    const h = await makeHarness(t)
-    const reports = []
-    h.ctx.core.onReport(entry => reports.push(entry))
-    const { content } = h.ctx.core
-    await content.write([{ path: 'a.md', text: '一', baseHash: null }], { message: '一', by: BY })
-    await writeFile(join(content.root, '.git', 'index.lock'), '')
-    const second = await content.write([{ path: 'b.md', text: '二', baseHash: null }], { message: '二', by: BY })
-    assert.ok(second.commit)
-    assert.ok(reports.some(entry => entry.kind === 'core/content-stale-lock'))
-})
-
 test('没有 Git：照常写入，第一次报"内容库没有留痕"', async (t) => {
     const h = await makeHarness(t, { coreDeps: { git: 'git-that-does-not-exist' } })
     const reports = []
@@ -125,20 +127,6 @@ test('没有配置内容目录：内容库的调用都报错，启动时报一�
     const h = await makeHarness(t, { coreConfig: { contentDirectory: '' } })
     await assert.rejects(h.ctx.core.content.read('a.md'), /没有配置内容目录/)
     assert.ok(h.warnings.some(line => line.includes('core/content-unavailable')))
-})
-
-test('中文名、带空格的文件：工具外改过以后再写，照样先单独提交', async (t) => {
-    const h = await makeHarness(t)
-    const { content } = h.ctx.core
-    const path = '记忆/我的 便签.md'
-    const { hashes } = await content.write([{ path, text: '原来的', baseHash: null }], { message: '写便签', by: BY })
-    await writeFile(join(content.root, '记忆', '我的 便签.md'), '用户改过的')
-    const written = await content.write([{ path, text: '助手再改', baseHash: hashOf(Buffer.from('用户改过的')) }], { message: '再改', by: BY })
-    assert.ok(written.commit)
-    assert.notEqual(written.hashes[path], hashes[path])
-    const log = gitLog(content.root, '-3').split(/\r?\n/).filter(line => line.includes('|'))
-    assert.match(log[0], /^助手\|再改/)
-    assert.ok(log.some(line => line.startsWith('工具外改动|工具外改动：记忆/我的 便签.md')), '工具外的改动单独提交')
 })
 
 test('工具以外改的、新放进来的文件：sweep 提交，写明是工具外改动；中文文件名写得清楚；忽略的不进；没有改动不提交', async (t) => {

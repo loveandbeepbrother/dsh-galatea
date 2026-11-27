@@ -1,3 +1,4 @@
+// @runs-on: both
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, symlink, writeFile } from 'node:fs/promises'
@@ -37,10 +38,12 @@ test('配置：插件 skill 名单默认不填（不过滤，和 Claude Code 一
     assert.deepEqual(new Config({ sdkEntry: 'sdk.mjs', defaultCwd: '.', pluginSkills: [] }).pluginSkills, [], '填空名单：只有用户级 skill')
 })
 
-test('配置：另加的 MCP 服务器默认没有；和产品工具同名（dsh）时启动就报错，不静默覆盖；浏览器专用的配置项已去掉', () => {
+test('配置：另加的 MCP 服务器默认没有；和产品工具同名或前缀冲突时启动就报错；浏览器专用的配置项已去掉', () => {
     const config = new Config({ sdkEntry: 'sdk.mjs', defaultCwd: '.' })
     assert.deepEqual([config.mcpServers, config.allowedTools, config.systemAppend], [{}, [], ''])
     assert.equal('browser' in config, false)
     assert.throws(() => apply({}, new Config({ sdkEntry: 'sdk.mjs', defaultCwd: '.', mcpServers: { dsh: { type: 'stdio', command: 'x' } } })),
         /mcpServers 里不能有名为 dsh 的服务器/)
+    assert.throws(() => apply({}, new Config({ sdkEntry: 'sdk.mjs', defaultCwd: '.', mcpServers: { dsh__chrome: { type: 'stdio', command: 'x' } } })),
+        /mcpServers 里不能有名为 dsh__chrome 的服务器/)
 })

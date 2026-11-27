@@ -16,10 +16,18 @@ import { realpath } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
+import { settingsTables } from './settings.js'
 
 /** 存起来的角色；`subagent` 现算、不存。 */
-export const STORED_ROLES = Object.freeze(['hub', 'worker', 'background', 'tidy', 'external'])
+export const STORED_ROLES = Object.freeze(['hub', 'worker', 'background', 'tidy', 'external', 'team'])
+/** 需要准入的角色；准入名单是核心定义，不由角色自行登记。 */
+export const ADMISSION_ROLES = Object.freeze(['team'])
 export const ROLES = Object.freeze([...STORED_ROLES, 'subagent'])
+
+/** 角色是否必须先经准入方允许再开轮。 */
+export function requiresAdmission(role) {
+    return ADMISSION_ROLES.includes(role)
+}
 
 const roleSchema = z.enum(STORED_ROLES)
 /** 改角色的一方：调用方类型定下以前，只要求有 `kind`。 */
@@ -30,8 +38,9 @@ export const sessionsDomainSpec = defineDomain({
     version: 1,
     layout: 'per-record',
     tables: {
+        ...settingsTables,
         roles: {
-            valueSchema: z.object({ role: roleSchema, label: z.string().optional(), at: z.number(), by: bySchema }).strict(),
+            valueSchema: z.object({ role: roleSchema, label: z.string().optional(), team: z.string().regex(/^[a-z0-9-]+$/).optional(), member: z.string().regex(/^[a-z0-9-]+$/).optional(), at: z.number(), by: bySchema }).strict(),
         },
         role_changes: {
             valueSchema: z.object({
@@ -88,11 +97,11 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
         return null
     }
 
-    async function change(sessionId, to, { label, by }) {
+    async function change(sessionId, to, { label, by, team, member }) {
         const from = roles().get(sessionId)?.role ?? null
         const at = now()
         if (to === null) await roles().delete(sessionId)
-        else await roles().put(sessionId, { role: to, ...label === undefined ? {} : { label: String(label) }, at, by })
+        else await roles().put(sessionId, { role: to, ...label === undefined ? {} : { label: String(label) }, ...team === undefined ? {} : { team }, ...member === undefined ? {} : { member }, at, by })
         sequence += 1
         await changes().put(`${at}-${String(sequence).padStart(6, '0')}`, { sessionId, from, to, at, by })
         for (const listener of [...listeners]) {
@@ -117,12 +126,30 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
     }
 
     /** 给会话定一个角色（中枢只能经 `setHub`，子代理现算）。 */
-    function assign(sessionId, role, { label, by } = {}) {
+    function assign(sessionId, role, { label, by, team, member } = {}) {
         checkBy(by)
         if (role === 'hub') throw new TypeError('中枢只能经 setHub 换')
         if (!STORED_ROLES.includes(role)) throw new TypeError(`没有这种会话角色：${role}`)
+        if (role === 'team' && (team === undefined || member === undefined)) throw new TypeError('team 角色需要 team 和 member')
+        if (role === 'team' && (!/^[a-z0-9-]+$/.test(team) || !/^[a-z0-9-]+$/.test(member))) throw new TypeError('team 和 member 只能包含小写字母、数字和连字符')
         const id = String(sessionId)
-        return serial(() => change(id, role, { label, by }))
+        return serial(async () => {
+            // 一个 team 成员同一时刻只绑一个会话：team 包按成员找会话，绑了两个就会把消息交到旧会话。
+            if (role === 'team') {
+                const holder = [...roles().entries()].find(([other, value]) => other !== id && value.role === 'team' && value.team === team && value.member === member)
+                if (holder !== undefined) throw new Error(`team ${team} 的 ${member} 已经绑在会话 ${holder[0]}，先 release 那个会话再绑`)
+            }
+            return change(id, role, { label, by, team, member })
+        })
+    }
+
+    function teamOf(sessionId) {
+        const value = roles().get(String(sessionId))
+        return value?.role === 'team' ? { team: value.team, member: value.member, label: value.label ?? '' } : null
+    }
+
+    function membersOf(team) {
+        return [...roles().entries()].filter(([, value]) => value.role === 'team' && value.team === team).map(([id]) => String(id))
     }
 
     /** 去掉会话的角色。 */
@@ -179,5 +206,8 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
         return best === null || tied ? null : { id: String(best.id), title: String(best.title ?? best.id), path: best.path }
     }
 
-    return Object.freeze({ hub, roleOf, withRole, setHub, assign, release, on, noteAgent, projectOf })
+    /** 创建方登记的稳定标签，不从可编辑的会话标题推断。 */
+    const labelOf = sessionId => roles().get(String(sessionId))?.label ?? null
+    const cwdOf = id => headerOf(String(id))?.cwd || cwds.get(String(id))
+    return Object.freeze({ hub, roleOf, labelOf, withRole, setHub, assign, release, on, noteAgent, cwdOf, projectOf, teamOf, membersOf })
 }

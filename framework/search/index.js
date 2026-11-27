@@ -12,7 +12,8 @@
  * @module @loveandbeepbrother/dsh-galatea/search
  */
 
-import { createHash } from 'node:crypto'
+import { describeError } from '../executor/errors.js'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -20,10 +21,11 @@ import { Worker } from 'node:worker_threads'
 import Schema from '@deepseek-ai/schemastery'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { clockSecondsText, timeFields } from '../core/time.js'
+import { clockSecondsText, parseTimeText, timeFields } from '../core/time.js'
 import { cosine } from '../embedder/index.js'
 import { openStore } from './store.js'
-import { DEFAULT_HINT, DEFAULT_WORDS, createGate, createSearchFirst, createStats, parseWords } from './first.js'
+import { DEFAULT_HINT, DEFAULT_WORDS, createGate, createSearchFirst, createStats, isEligibleInput, parseWords } from './first.js'
+import { DEFAULT_CHECK_HINT, DEFAULT_CHECK_WORDS, REPLY_CHECK_ID, checkWords, createCheckStats, inputSource, midTurnSends, summarize } from './check.js'
 import { matchAny, queryTerms, stripSecrets, tokenize } from './tokens.js'
 
 export const name = 'mind-framework-search'
@@ -47,6 +49,54 @@ const BREAKER_MS = 60_000
 const LABELS = Object.freeze({ experience: '经历', operations: '工具轨迹', memory: '记忆', notes: '便签', documents: '文档' })
 const SOURCES = Object.keys(LABELS)
 
+/** 每个来源怎么读原文，组头写一次；条目的编号在行首，其余要填的接在条目末尾。 */
+const READ_HINTS = Object.freeze({
+    experience: '读原文：assistant_history_read，ref 填各条开头的编号',
+    operations: '读原文：assistant_history_read，sessionId 和 at 填各条末尾的会话 id 和时刻',
+    memory: '读原文：assistant_memory_read，id 填各条开头的编号',
+    notes: '读原文：assistant_notes_read，book 和 noteId 填各条末尾的便签本和编号',
+    documents: '读原文：Read，file 和 line 填各条末尾的文件路径和行号',
+})
+
+/** 条目末尾接上编号以外、读原文要用的信息（编号在行首）。 */
+function readTail(source, item) {
+    if (source === 'operations') return `（会话 ${item.read.sessionId}，时刻 ${item.read.at}）`
+    if (source === 'notes') return `（便签本 ${item.read.book}，noteId ${item.read.noteId}${item.read.fileHash !== undefined ? `，fileHash ${item.read.fileHash}` : ''}）`
+    if (source === 'documents') return `（文件 ${item.read.file}，第 ${item.read.line} 行）`
+    return ''
+}
+
+/** 一条：编号 · 时间 · 标题或说话人 ：摘要，后面接读原文要的别的信息和副本份数。 */
+function itemLine(source, item) {
+    const parts = [item.ref, item.at, item.who ?? item.title ?? '']
+        .filter(part => part !== undefined && part !== null && part !== '')
+    const copies = item.copies > 0 ? `（同样内容 ${item.copies + 1} 份）` : ''
+    return `- ${parts.join(' · ')} ：${item.snippet ?? ''}${readTail(source, item)}${copies}`
+}
+
+/** 搜了哪几路、哪一路没走全：原来 `searched` 里的字段都在这一行里。 */
+function searchedLine(searched) {
+    const words = { ok: '关键词和语义', none: '只有关键词（没有向量提供方）', failed: '只有关键词（语义那一路没成）' }[searched.semantic] ?? `关键词（semantic: ${searched.semantic}）`
+    const parts = [`查过：${words}`]
+    if (searched.reason !== undefined) parts.push(`原因：${searched.reason}`)
+    if (searched.unindexed !== undefined) parts.push(`经历还有 ${searched.unindexed} 条没算进语义索引`)
+    if (searched.documentVectors !== undefined) parts.push(`文档的语义索引出错：${searched.documentVectors}`)
+    return parts.join('；')
+}
+
+/** 结果给模型看的文字：一条一行，每个来源一组；降级说明和没搜到的说明各占一行。 */
+function formatFound(found) {
+    const lines = [`搜：${found.query}`]
+    for (const group of found.groups) {
+        lines.push(`【${group.label}】${READ_HINTS[group.source]}`)
+        for (const item of group.items) lines.push(itemLine(group.source, item))
+    }
+    lines.push(searchedLine(found.searched))
+    if (found.note !== undefined) lines.push(found.note)
+    if (found.indexing !== undefined) lines.push(found.indexing)
+    return lines.join('\n')
+}
+
 export const Config = Schema.object({
     file: Schema.string().default('').description('索引文件；空为 DSH home 下的 galatea/search.sqlite'),
     documents: Schema.array(Schema.object({
@@ -61,7 +111,8 @@ export const Config = Schema.object({
     tailSeconds: Schema.natural().default(60).description('多久接一次新的经历'),
     embedTimeoutMs: Schema.natural().default(5_000).description('查询向量最多等多久'),
     searchFirst: Schema.object({
-        enabled: Schema.boolean().default(true).description('中枢的一轮里有该查的输入时，附一段提示要它先用 assistant_search 查再答（见 first.js；现在经 Agent SDK 执行方的钩子附上）'),
+        roles: Schema.array(Schema.string()).default(['hub']).description('启用先搜再答的会话角色'),
+        enabled: Schema.boolean().default(true).description('中枢的一轮里有该查的输入时，附一段提示要它先用 assistant_search 查再答（见 first.js；登记在框架核心 core.hooks 的 turnStart，调了它的执行方上生效）'),
         wordsFile: Schema.string().default('search-first-words.md').description('问题类型词的文件（相对内容库，一行一个，# 开头是注释）；模型能改，下一轮生效。没有这个文件时用 words'),
         words: Schema.array(Schema.string()).default([...DEFAULT_WORDS]).description('默认的问题类型词（中文，来自我们自己的数据；别的语言自己配）'),
         minLength: Schema.natural().default(20).description('输入至少几个字才判'),
@@ -70,6 +121,14 @@ export const Config = Schema.object({
         remindEvery: Schema.natural().default(500).description('判够这么多轮，提醒中枢看一眼词表要不要更新；0 不提醒'),
         hint: Schema.string().default(DEFAULT_HINT).description('附上的提示'),
     }).default({}).description('先搜再答（门控版）'),
+    replyCheck: Schema.object({
+        roles: Schema.array(Schema.string()).default(['hub']).description('启用回复前核对的会话角色'),
+        enabled: Schema.boolean().default(true).description('中枢回复发出前，回复里有说现状的话就拦一下，要它逐句查过再发（见 check.js；登记在框架核心 core.hooks 的 turnEnd、turnSettled，调了这两个时机的执行方上生效）'),
+        wordsFile: Schema.string().default('reply-check-words.md').description('说现状的词的文件（相对内容库，一行一个，# 开头是注释）；模型能改，下一轮生效。没有这个文件时用 words'),
+        words: Schema.array(Schema.string()).default([...DEFAULT_CHECK_WORDS]).description('默认的说现状的词（中文，来自我们自己的数据；别的语言自己配）'),
+        remindEvery: Schema.natural().default(500).description('判够这么多轮，提醒中枢看一眼词表要不要更新；0 不提醒'),
+        hint: Schema.string().default(DEFAULT_CHECK_HINT).description('拦下时的要求（不写命中的词；怎么收尾由执行方加）'),
+    }).default({}).description('回复前核对断言'),
 })
 
 const sha = text => createHash('sha256').update(String(text), 'utf8').digest('hex')
@@ -159,7 +218,7 @@ export async function apply(ctx, config, deps = {}) {
     worker.on('error', (error) => {
         for (const pending of waiting.values()) pending.reject(error)
         waiting.clear()
-        core.report('search/worker-failed', { text: `检索的写入进程出错（${error?.message ?? error}），索引不再更新` })
+        core.report('search/worker-failed', { text: `检索的写入进程出错（${describeError(error)}），索引不再更新` })
     })
     const call = (op, args) => new Promise((resolve, reject) => {
         nextCall += 1
@@ -279,6 +338,7 @@ export async function apply(ctx, config, deps = {}) {
     /** 文档向量在内存里的一份，换了才重读。 */
     let docVectors = { model: null, items: [] }
     let docVectorError = null
+    let docVectorErrorKey = null
     const modelOf = embedder => `${embedder.model}@${embedder.dimensions}`
     function loadDocVectors(model) {
         docVectors = { model, items: store.loadVectors(model) }
@@ -295,11 +355,13 @@ export async function apply(ctx, config, deps = {}) {
                 const vectors = await embedder.embed(missing.map(item => item.text))
                 await call('putVectors', { model, vectors: missing.map((item, index) => ({ hash: item.hash, vector: vectors[index] })) })
             }
-            if (docVectorError !== null) reported.delete(`search/document-vectors-failed:${docVectorError}`)
+            if (docVectorErrorKey !== null) reported.delete(`search/document-vectors-failed:${docVectorErrorKey}`)
+            docVectorErrorKey = null
             docVectorError = null
         } catch (error) {
-            docVectorError = String(error?.message ?? error)
-            reportOnce('search/document-vectors-failed', docVectorError, `文档算向量失败（${docVectorError}），语义检索暂时查不到文档，下次对账再试`)
+            docVectorErrorKey = String(error?.message ?? error)
+            docVectorError = describeError(error)
+            reportOnce('search/document-vectors-failed', docVectorErrorKey, `文档算向量失败（${docVectorError}），语义检索暂时查不到文档，下次对账再试`)
         }
         loadDocVectors(model)
     }
@@ -316,7 +378,7 @@ export async function apply(ctx, config, deps = {}) {
         await embedDocuments()
     }
     const syncing = job => serial(job).catch((error) => {
-        reportOnce('search/sync-failed', String(error?.message ?? error), `检索索引同步出错（${error?.message ?? error}）`)
+        reportOnce('search/sync-failed', String(error?.message ?? error), `检索索引同步出错（${describeError(error)}）`)
     })
 
     if (deps.autoStart !== false) {
@@ -359,7 +421,7 @@ export async function apply(ctx, config, deps = {}) {
                 breaker.until = Date.now() + BREAKER_MS
                 breaker.failures = 0
             }
-            return { failed: String(error?.message ?? error) }
+            return { failed: describeError(error) }
         })
         let timer
         const timeout = new Promise((resolve) => {
@@ -380,7 +442,7 @@ export async function apply(ctx, config, deps = {}) {
         const threadScopes = threads === undefined || threads === null ? (seesAll ? null : []) : threads.map(thread => `thread:${thread}`)
         const projectDirectory = who?.kind === 'session' ? core.sessions.projectOf(who.sessionId)?.path : undefined
         const inside = entry => projectDirectory !== undefined && String(entry.path).toLowerCase().startsWith(String(projectDirectory).toLowerCase())
-        const documents = seesAll ? null : ['doc:shared', ...config.documents.filter(entry => entry.scope === 'project' && inside(entry)).map(entry => `doc:project:${entry.path}`)]
+        const documents = seesAll ? null : who?.role === 'team' ? [] : ['doc:shared', ...config.documents.filter(entry => entry.scope === 'project' && inside(entry)).map(entry => `doc:project:${entry.path}`)]
         return {
             experience: threadScopes,
             operations: threadScopes,
@@ -548,7 +610,7 @@ export async function apply(ctx, config, deps = {}) {
 
     const first = config.searchFirst
     const firstStats = createStats({ enabled: first.enabled })
-    ctx.provide('searchFirst', { stats: firstStats.stats })
+    ctx.provide('searchFirst', { stats: firstStats.stats, isEligibleInput: message => isEligibleInput(message, core.provenance.resolve) })
     let gateCache = { hash: undefined, gate: null }
     /** 现在的门控：词表文件改了就换（模型能改，下一轮生效）。 */
     async function currentGate() {
@@ -584,12 +646,16 @@ export async function apply(ctx, config, deps = {}) {
             + `看一眼词表 ${first.wordsFile}（内容库里；没有这个文件时用的是配置里的默认词表，要改就照它建一份）要不要更新：常被问到、却没触发的说法加进去，触发了却多半用不上的去掉。改完下一轮生效；不改也行。`)
     }
     if (first.enabled) {
-        ctx.inject(['agentSdk'], (sub) => {
-            sub.effect(() => sub.agentSdk.addHooks((sessionId) => {
-                const searchFirst = createSearchFirst({
-                    isHub: () => core.sessions.hub() === sessionId,
+        /** 每个会话一个判定（闭包里记着判到哪一轮）：按需建，建了复用。 */
+        const firsts = new Map()
+        const searchFirstOf = (sessionId) => {
+            let made = firsts.get(sessionId)
+            if (made === undefined) {
+                made = createSearchFirst({
+                    isHub: () => first.roles.includes(core.sessions.roleOf(sessionId)),
                     readEvents: () => core.readEvents(sessionId),
                     original: message => core.provenance.original(message),
+                    resolve: core.provenance.resolve,
                     gate: currentGate,
                     terms: (text, limit = MAX_TERMS) => queryTerms(String(text ?? ''), limit),
                     frequencies: async (terms) => {
@@ -599,36 +665,195 @@ export async function apply(ctx, config, deps = {}) {
                     hint: first.hint,
                     rounds: first.recentRounds,
                     report: text => reportOnce('search-first/novelty-unavailable', sessionId, text),
-                    onJudged: result => countJudged(result).catch(error => reportOnce('search-first/count-failed', String(error?.message ?? error), `先搜再答的计数没记下（${error?.message ?? error}）`)),
+                    onJudged: result => countJudged(result).catch(error => reportOnce('search-first/count-failed', String(error?.message ?? error), `先搜再答的计数没记下（${describeError(error)}）`)),
                 })
-                return {
-                    UserPromptSubmit: [{
-                        hooks: [async (input) => {
-                            // 子代理里、Claude Code 自己开的一轮（后台任务的结果）不判。
-                            if (input?.agent_id !== undefined || input?.source === 'system') return {}
-                            try {
-                                const hint = await searchFirst(input?.prompt)
-                                return hint === undefined ? {} : { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: hint } }
-                            } catch (error) {
-                                reportOnce('search-first/failed', String(error?.message ?? error), `先搜再答的判定出错，这一轮没附提示（${error?.message ?? error}）`)
-                                return {}
-                            }
-                        }],
-                    }],
-                }
-            }), 'mind-framework-search: search-first hooks')
+                firsts.set(sessionId, made)
+            }
+            return made
+        }
+        core.hooks.on('turnStart', async (input) => {
+            // 执行方自己开的一轮（后台任务结束的通知）不判；子代理的轮核心不触发这个时机。
+            if (input.origin === 'self') return undefined
+            try {
+                const hint = await searchFirstOf(input.sessionId)({ turn: input.turn, messages: input.messages })
+                return hint === undefined ? undefined : { context: hint }
+            } catch (error) {
+                reportOnce('search-first/failed', String(error?.message ?? error), `先搜再答的判定出错，这一轮没附提示（${describeError(error)}）`)
+                return undefined
+            }
         })
     }
 
+    /* ------------------------------------------------------------------ 回复前核对断言 */
+
+    const replyCheck = config.replyCheck
+    const checkStats = createCheckStats({ enabled: replyCheck.enabled })
+    ctx.provide('replyCheck', { stats: checkStats.stats })
+    let checkWordsCache = { hash: undefined, words: null }
+    /** 现在的词表：词表文件改了就换（模型能改，下一轮生效）。 */
+    async function currentCheckWords() {
+        const stored = await core.content.read(replyCheck.wordsFile).catch(() => null)
+        const hash = stored?.hash ?? null
+        if (checkWordsCache.words === null || checkWordsCache.hash !== hash) {
+            checkWordsCache = { hash, words: stored === null ? replyCheck.words : parseWords(stored.text) }
+        }
+        return checkWordsCache.words
+    }
+    const CHECK_REMINDED = 'replyCheck.reminded'
+    /** 判够 `remindEvery` 轮提醒中枢看一眼词表（按经历库里的记录数，重启不清零）。 */
+    async function remindCheckWords(experience) {
+        if (replyCheck.remindEvery === 0) return
+        const count = experience.checks.count()
+        const since = Number(store.cursor(CHECK_REMINDED))
+        if (count - since < replyCheck.remindEvery) return
+        await call('setCursor', { key: CHECK_REMINDED, value: count })
+        const hub = core.sessions.hub()
+        if (hub === undefined || hub === null) return
+        const recent = summarize(experience.checks.list({ limit: Number.MAX_SAFE_INTEGER }).slice(since))
+        const words = Object.entries(recent.words).slice(0, 12).map(([word, item]) => `${word} ${item.triggered}/${item.revised}`).join('、')
+        await core.attach(hub, 'reply-check-words', `（DSH 提示，不是用户发言）回复前核对断言自上次提醒以来判了 ${recent.judged} 轮，拦了 ${recent.triggered} 次（${Math.round((recent.triggerRate ?? 0) * 100)}%），改了 ${recent.revised} 次。`
+            + `各词拦下/改了：${words || '无'}。看一眼词表 ${replyCheck.wordsFile}（内容库里；没有这个文件时用的是配置里的默认词表，要改就照它建一份）要不要更新：拦了却多半不用改的词可以删，说错现状却没拦到的说法可以加。不改也行。`)
+    }
+    /**
+     * 每一轮判过什么（一轮里可能判两次；结算时取出清掉）。键是核心 `beginTurn` 交回的这一轮编号：
+     * 上一轮的结算可能晚于下一轮开始（执行方要先读完会话记录算用量），所以不按会话记。
+     * `turn` 是判定时正在进行的那一轮在 DSH 日志里的轮次（找这一轮的事件用，和核心的编号是两回事）。
+     */
+    const checkTurns = new Map()
+    /** 正在进行的一轮的轮次（判定时这一轮还没结束，最后一个 turn/start 就是它）。 */
+    async function currentTurn(sessionId) {
+        const events = await core.readEvents(sessionId).catch(() => [])
+        for (let at = events.length - 1; at >= 0; at -= 1) {
+            if (events[at]?.type === 'turn/start') return events[at].data?.turn ?? null
+        }
+        return null
+    }
+    /**
+     * 某一轮从 turn/start 到 turn/end 的事件。结算时下一轮可能已经开始（排着的消息接着就进来），所以按轮次找，不取最后一轮；
+     * 这一轮的回复和 turn/end 稍后才写进会话，等一会儿（最多约 10 秒）。
+     */
+    async function turnEvents(sessionId, turnNo) {
+        let slice = []
+        for (let tries = 0; tries < 20; tries += 1) {
+            const events = await core.readEvents(sessionId).catch(() => [])
+            const start = turnNo === null || turnNo === undefined ? -1 : events.findLastIndex(event => event?.type === 'turn/start' && event.data?.turn === turnNo)
+            if (start < 0) return []
+            const end = events.findIndex((event, index) => index > start && event?.type === 'turn/end' && event.data?.turn === turnNo)
+            slice = events.slice(start, end < 0 ? undefined : end + 1)
+            if (end >= 0) return slice
+            await new Promise(resolve => setTimeout(resolve, 500))
+        }
+        return slice
+    }
+    /** 一轮的记录写进经历库。`turnKey` 是核心给这一轮的编号，取、删都用它。 */
+    async function settleCheck(sessionId, turnKey, record) {
+        const turn = checkTurns.get(turnKey) ?? { skipped: true }
+        checkTurns.delete(turnKey)
+        if (turn.skipped) return
+        const experience = ctx.get('experience')
+        if (experience?.checks === undefined) throw new Error('经历模块不在，核对记录没处存')
+        const events = await turnEvents(sessionId, turn.turn)
+        const index = record.blocks.findIndex(block => block.checks.some(item => item.id === REPLY_CHECK_ID))
+        const mine = index < 0 ? null : record.blocks[index]
+        const words = mine?.checks.find(item => item.id === REPLY_CHECK_ID)?.data?.words ?? []
+        let turnStart = 0
+        for (let at = events.length - 1; at >= 0; at -= 1) {
+            if (events[at]?.type === 'turn/start') {
+                turnStart = events[at].time ?? 0
+                break
+            }
+        }
+        const sends = midTurnSends(events, await currentCheckWords())
+        const firstAt = firstStats.stats().lastTriggeredAt
+        experience.checks.put({
+            id: randomUUID(), session_id: sessionId, at: record.endedAt, origin: record.origin, source: inputSource(events, { resolve: core.provenance.resolve }),
+            triggered: mine === null ? 0 : 1, words: JSON.stringify(words), draft: mine?.draft ?? null, draft_chars: (mine?.draft ?? turn.draft ?? '').length,
+            blocks: JSON.stringify(record.blocks.map(block => ({ at: block.at, checks: block.checks.map(item => item.id), sentinel: block.sentinel, outcome: block.outcome }))),
+            tool_calls: JSON.stringify(mine === null ? [] : record.toolCalls.filter(call => call.block > index)),
+            final: mine === null ? null : record.final, outcome: mine === null ? 'none' : record.outcome,
+            duration_ms: mine === null ? 0 : Math.max(0, record.endedAt - mine.at), usage: mine === null || record.usage == null ? null : JSON.stringify(record.usage),
+            ok: record.ok ? 1 : 0, error: record.error ?? null, search_first: firstAt !== null && firstAt >= turnStart ? 1 : 0,
+            mid_sends: sends.sends, mid_sends_hit: sends.withWords, context_tokens: Number.isFinite(record.contextTokens) ? record.contextTokens : null,
+        })
+        checkStats.judged({ triggered: mine !== null })
+        if (mine !== null && record.ok) checkStats.completed()
+        await remindCheckWords(experience)
+    }
+    if (replyCheck.enabled) {
+        core.hooks.on('turnEnd', async (input) => {
+            const sessionId = input.sessionId
+            if (!replyCheck.roles.includes(core.sessions.roleOf(sessionId))) return undefined
+            const draft = input.draft
+            const hits = checkWords(draft, await currentCheckWords())
+            // 这一轮的键是核心 beginTurn 交回的编号；执行方没按合同给编号，退回用会话号。
+            const key = typeof input.turn === 'string' && input.turn !== '' ? input.turn : sessionId
+            const turn = checkTurns.get(key) ?? { skipped: true, draft: '', turn: await currentTurn(sessionId) }
+            if (hits !== null) Object.assign(turn, { skipped: false, draft })
+            checkTurns.set(key, turn)
+            // 执行方没来结算的轮（进程中途没了）不会一直留着：只留最近 100 轮，更早的丢掉。
+            while (checkTurns.size > 100) checkTurns.delete(checkTurns.keys().next().value)
+            return hits !== null && hits.length > 0 ? { reason: replyCheck.hint, sentinel: true, data: { words: hits } } : undefined
+        }, { id: REPLY_CHECK_ID })
+        core.hooks.on('turnSettled', async (input) => {
+            // 和 turnEnd 同一个键；执行方没按合同给编号，退回用会话号。
+            const key = typeof input.turn === 'string' && input.turn !== '' ? input.turn : input.sessionId
+            await settleCheck(input.sessionId, key, input.record)
+                .catch(error => reportOnce('reply-check/record-failed', String(error?.message ?? error), `回复前核对的记录没写下（${describeError(error)}）`))
+        }, { id: REPLY_CHECK_ID })
+    }
+
     const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
+    const readsChecks = who => who?.kind === 'external' || (who?.kind === 'session' && ['hub', 'background'].includes(who.role))
+    const timeArg = (value, field) => {
+        if (value === undefined || value === null || value === '') return undefined
+        const time = parseTimeText(value, core.timezone)
+        if (!Number.isFinite(time)) throw new Error(`${field} 不是可识别的日期或时间：${value}`)
+        return time
+    }
+    ctx.effect(() => core.tool(defineTool({
+        name: 'assistant_reply_checks',
+        description: 'Records of the pre-send assertion check on the hub\'s replies: every hub turn is recorded (also those not stopped, so the trigger rate can be computed). action "summary" (default): trigger rate, revise rate, duration and token median/P90/total by phase, per-word triggers and revisions, uncovered mid-turn sends. "list": the records in a time range, short. "read": one record in full by id: the original draft, the tools called while checking and the result refs, and the final reply.',
+        parameters: {
+            action: { type: 'string', description: 'summary (default), list or read.' },
+            since: { type: 'string', description: 'From this date/time, e.g. "2026-11-09".' },
+            until: { type: 'string', description: 'Before this date/time.' },
+            triggered: { type: 'boolean', description: 'list: only stopped (true) or not stopped (false) turns.' },
+            outcome: { type: 'string', description: 'list: only this outcome: none, pass, empty, same, revised, sentinel-not-allowed.' },
+            id: { type: 'string', description: 'read: the record id.' },
+            limit: { type: 'integer', description: 'list: at most this many, newest last, default 50.' },
+        },
+        output,
+        execute: async (args) => {
+            const experience = ctx.get('experience')
+            if (experience?.checks === undefined) throw new Error('经历模块不在，读不到核对记录')
+            const at = row => clockSecondsText(row.at, core.timezone)
+            if (args?.action === 'read') {
+                const row = experience.checks.get(args?.id)
+                if (row === undefined) throw new Error(`没有这条记录：${args?.id}`)
+                return JSON.stringify({ ...row, at: at(row), words: JSON.parse(row.words), blocks: JSON.parse(row.blocks), tool_calls: JSON.parse(row.tool_calls), usage: row.usage ? JSON.parse(row.usage) : null }, null, 1)
+            }
+            const filter = { since: timeArg(args?.since, 'since') ?? 0, until: timeArg(args?.until, 'until') ?? Number.MAX_SAFE_INTEGER }
+            if (args?.action === 'list') {
+                const rows = experience.checks.list({ ...filter, triggered: typeof args?.triggered === 'boolean' ? args.triggered : null, outcome: args?.outcome ?? null, limit: Number.MAX_SAFE_INTEGER })
+                const limit = Number.isInteger(args?.limit) ? Math.min(Math.max(args.limit, 1), 500) : 50
+                return JSON.stringify(rows.slice(-limit).map(row => ({
+                    id: row.id, at: at(row), source: row.source, triggered: row.triggered === 1, words: JSON.parse(row.words), outcome: row.outcome,
+                    durationMs: row.duration_ms, draftChars: row.draft_chars, ...row.triggered === 1 ? { draft: String(row.draft ?? '').slice(0, 120) } : {},
+                })), null, 1)
+            }
+            const rows = experience.checks.list({ ...filter, limit: Number.MAX_SAFE_INTEGER })
+            return JSON.stringify({ since: rows[0] ? at(rows[0]) : null, until: rows.at(-1) ? at(rows.at(-1)) : null, ...summarize(rows) }, null, 1)
+        },
+    }), { effect: 'read', allow: readsChecks }), 'mind-framework-search: reply checks tool')
     ctx.effect(() => core.tool(defineTool({
         name: 'assistant_search',
-        description: 'Search everything at once: what was said (experience), memories, notes, documents and past tool calls, by keywords and meaning. Use it first when the answer may already exist, without having to decide which layer it is in. Results are grouped by source, each item says which tool reads the original. "searched" says what was covered: when semantic is not ok, finding nothing does not mean there is nothing.',
+        description: 'Search everything at once: what was said (experience), memories, notes, documents and past tool calls, by keywords and meaning. Use it first when the answer may already exist, without having to decide which layer it is in. The result is one line per item, grouped by source: each group header says which tool reads the original and which part of the line to pass it. The last lines say what was searched: when semantic is not ok, finding nothing does not mean there is nothing. Program callers can pass format: "json" for the structured result.',
         parameters: {
             query: { type: 'string', required: true, description: 'Words, or a description of what you are looking for.' },
             sources: { type: 'array', items: { type: 'string' }, description: `Only these: ${SOURCES.join(', ')}. Default all.` },
             perSource: { type: 'integer', description: `Items per source, 1-20, default ${config.perSource}.` },
             favorites: { type: 'boolean', description: 'Only experience entries marked as favorites (assistant_favorite).' },
+            format: { type: 'string', description: 'Default: one line per item for reading. "json" returns the structured result, for program callers.' },
         },
         output,
         execute: async (args, exec) => {
@@ -641,7 +866,7 @@ export async function apply(ctx, config, deps = {}) {
             })
             // 使用统计：出现在结果里的算被搜到一次（按调用方分开记，体检不记）。
             for (const group of found.groups) ctx.get('experience')?.noteUsage?.(who, group.source, group.items.map(item => item.ref), 'shown')
-            return JSON.stringify(found, null, 1)
+            return args?.format === 'json' ? JSON.stringify(found, null, 1) : formatFound(found)
         },
-    }), { effect: 'read', alwaysLoad: true }), 'mind-framework-search: tool')
+    }), { effect: 'read', alwaysLoad: true, team: true }), 'mind-framework-search: tool')
 }

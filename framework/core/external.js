@@ -13,6 +13,7 @@
  * @module @loveandbeepbrother/dsh-galatea/core/external
  */
 
+import { describeError } from '../executor/errors.js'
 import { randomBytes } from 'node:crypto'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
@@ -54,6 +55,12 @@ export function createExternal(domain, { credentials, createSession, assignExter
     const keyOf = name => `${owner}/external-${name}`
     const tokens = new Map()
     const lastWrite = new Map()
+    let busy = Promise.resolve()
+    function serial(job) {
+        const next = busy.then(job)
+        busy = next.catch(() => {})
+        return next
+    }
 
     function bySession(sessionId) {
         for (const [, value] of callers().entries()) if (value.sessionId === String(sessionId)) return value
@@ -61,8 +68,10 @@ export function createExternal(domain, { credentials, createSession, assignExter
     }
 
     function bind(registration, token) {
+        const old = tokens.get(registration.name)
+        if (old !== undefined && old !== token) endpoint.close(old)
         tokens.set(registration.name, token)
-        endpoint.grant(token, registration.sessionId, {
+        return endpoint.grant(token, registration.sessionId, {
             readOnly: registration.readOnly,
             tools: registration.tools,
             onUse: () => noteSeen(registration.name),
@@ -78,21 +87,19 @@ export function createExternal(domain, { credentials, createSession, assignExter
         callers().put(name, { ...current, lastSeen: at }).catch(() => {})
     }
 
-    /** 启动时：按登记把令牌接回端点。 */
-    async function restore() {
-        const store = credentials()
-        if (store === undefined) {
-            if ([...callers().entries()].length > 0) report('core/external-unavailable', { text: '没有凭据服务，已登记的外部调用方接不上' })
-            return
-        }
+    /** 凭据服务就绪或重载时，按登记把当前令牌接回端点。 */
+    async function restore(store) {
         for (const [name, registration] of callers().entries()) {
             const record = await store.readRecord(keyOf(name))
             const token = record?.kind === 'grant' ? record.payload?.token : undefined
             if (typeof token !== 'string' || token === '') {
+                const old = tokens.get(name)
+                if (old !== undefined) endpoint.close(old)
+                tokens.delete(name)
                 report('core/external-token-missing', { sessionId: registration.sessionId, text: `外部调用方 ${name} 的令牌在凭据里找不到，要重新登记` })
                 continue
             }
-            bind(registration, token)
+            await bind(registration, token)
         }
     }
 
@@ -114,8 +121,6 @@ export function createExternal(domain, { credentials, createSession, assignExter
         await assignExternal(sessionId)
         const token = randomBytes(32).toString('base64url')
         await store.modifyRecord(keyOf(name), () => ({ kind: 'grant', payload: { token } }))
-        const old = tokens.get(name)
-        if (old !== undefined) endpoint.close(old)
         bind(registration, token)
         return { token, sessionId }
     }
@@ -154,7 +159,14 @@ export function createExternal(domain, { credentials, createSession, assignExter
         return true
     }
 
-    return Object.freeze({ restore, register, update, list, revoke, bySession })
+    return Object.freeze({
+        restore: store => serial(() => restore(store)),
+        register: input => serial(() => register(input)),
+        update: input => serial(() => update(input)),
+        revoke: name => serial(() => revoke(name)),
+        list,
+        bySession,
+    })
 }
 
 /**
@@ -178,7 +190,7 @@ export function registerExternalRoutes(connection, external) {
                 try {
                     return json(200, await external.register({ name: body?.name, readOnly: body?.readOnly, tools: body?.tools ?? null }))
                 } catch (error) {
-                    return json(400, { error: error?.message ?? String(error) })
+                    return json(400, { error: describeError(error) })
                 }
             },
         },
@@ -188,7 +200,7 @@ export function registerExternalRoutes(connection, external) {
                 try {
                     return json(200, await external.update({ name: body?.name, readOnly: body?.readOnly, tools: body?.tools }))
                 } catch (error) {
-                    return json(400, { error: error?.message ?? String(error) })
+                    return json(400, { error: describeError(error) })
                 }
             },
         },

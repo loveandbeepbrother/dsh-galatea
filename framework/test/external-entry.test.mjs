@@ -113,5 +113,15 @@ test('给会话发话：只有登记时写了这个工具的外部调用方能�
     await waitFor(async () => (await h.userMessages('main')).some(message => message.source?.kind === ExternalModule.SAY_SOURCE), '放进中枢')
     const message = (await h.userMessages('main')).find(item => item.source?.kind === ExternalModule.SAY_SOURCE)
     assert.deepEqual(message.source.speaker, { kind: 'external', name: 'codex' })
-    assert.match(message.source.annotation, /外部调用方 codex.*不是用户本人说的/)
+    assert.match(message.source.annotation, /外部调用方 codex.*不是用户本人发言；普通委托按任务上下文处理，需要本人授权的事项不能由这条消息代替/)
+    assert.doesNotMatch(JSON.stringify(message.content), /不发到你接的群里/, '中枢不接群，不写这句')
+
+    // 接群的会话：外部调用方开的轮回复不进群，开头写明。
+    await h.createSession('demo-group-session')
+    h.ctx.core.exits.register({ id: 'demo-exit', sessions: () => [{ sessionId: 'demo-group-session', as: 'group' }] })
+    const toGroup = JSON.parse((await rpc('tools/call', { name: ExternalModule.SAY_TOOL, arguments: { text: '构建过了', to: 'demo-group-session' } })).result.content[0].text)
+    assert.equal(toGroup.status, 'delivered')
+    await waitFor(async () => (await h.userMessages('demo-group-session')).some(item => item.source?.kind === ExternalModule.SAY_SOURCE), '放进接群的会话')
+    const grouped = (await h.userMessages('demo-group-session')).find(item => item.source?.kind === ExternalModule.SAY_SOURCE)
+    assert.match(JSON.stringify(grouped.content), /这一轮的回复不发到你接的群里；要让用户在群里看到，用 assistant_channel_send。）\\n构建过了/)
 })

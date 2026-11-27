@@ -3,7 +3,7 @@
  *
  * 官方 storageDomain 只在进程内按名字去重，两个 Host 指向同一 home 时都能 open，各自一条真实 listen 会重复回复同一条消息。
  * 这里用操作系统持有的独占资源：在由 home 路径算出的固定地址上监听——Windows 是命名管道
- * `\\.\pipe\dsh-galatea-channels-<sha1>`，其他系统是临时目录里的 unix socket。整个 Host 生命周期都开着；
+ * `\\.\pipe\dsh-galatea-channels-<sha1>`，其他系统是 `/tmp` 下的 unix socket。整个 Host 生命周期都开着；
  * 进程无论怎么退出，系统都会收回它，不靠 PID 文件，也就不会被 PID 复用骗到。同 home 的第二个 Host 立即失败。
  * 以前的 PID 文件锁（`channels.owner.lock`）是本插件自己的文件，取得租约前顺手删掉。
  *
@@ -13,7 +13,6 @@
 import { createHash } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import net from 'node:net'
-import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
 /** 以前 PID 文件锁留下的文件名。 */
@@ -31,6 +30,8 @@ function ownerUnavailable() {
 
 /**
  * 租约的系统地址：由租约目录（home 下的固定目录）算出，同一个 home 总是同一个地址。Windows 路径不分大小写。
+ * unix socket 固定放 `/tmp`，不跟 TMPDIR：跟了，同一 home 的两个 Host 换个 TMPDIR 就各拿一份租约；
+ * TMPDIR 长了还会超出 socket 路径上限（Linux 108、macOS 104 字节），listen 报 EINVAL，渠道起不来。
  * @param rootDirectory - 租约目录（绝对路径）。
  */
 export function leaseAddress(rootDirectory) {
@@ -38,7 +39,7 @@ export function leaseAddress(rootDirectory) {
     const digest = createHash('sha1').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex')
     return process.platform === 'win32'
         ? `\\\\.\\pipe\\dsh-galatea-channels-${digest}`
-        : join(tmpdir(), `dsh-galatea-channels-${digest}.sock`)
+        : `/tmp/dsh-galatea-channels-${digest}.sock`
 }
 
 /** 在地址上开始监听；失败时给出系统错误码。 */

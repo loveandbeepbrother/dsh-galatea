@@ -9,10 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-    aesEcbPaddedSize, decryptAesEcb, detectImageType, encryptAesEcb, plainFileLinks, readOutboundFile, readOutboundImage,
+    aesEcbPaddedSize, decryptAesEcb, encryptAesEcb, plainFileLinks, readOutboundFile, readOutboundImage,
     splitReplySegments, weixinImageKey,
 } from '../media.js';
-import { incomingFingerprintOf, userInputOf } from '../replies.js';
+import { incomingFingerprintOf } from '../replies.js';
 import { createQQPlatform, quoteOfRaw } from '../platforms/qq.js';
 import { createWeixinPlatform, quoteOfItems } from '../platforms/weixin.js';
 import { createHash } from 'node:crypto';
@@ -23,12 +23,6 @@ const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x
 function flush() {
     return new Promise((resolve) => setImmediate(resolve));
 }
-
-test('图片类型按文件头识别', () => {
-    assert.equal(detectImageType(PNG), 'image/png');
-    assert.equal(detectImageType(JPEG), 'image/jpeg');
-    assert.equal(detectImageType(new Uint8Array(16)), null);
-});
 
 test('发图规则：只有本机绝对路径的 Markdown 图片拆成图片段，纯文字回复原样一段', () => {
     assert.deepEqual(splitReplySegments('只是文字\n第二行'), [{ kind: 'text', text: '只是文字\n第二行' }]);
@@ -49,10 +43,6 @@ test('文件链接在手机上只留文件名；网络链接与图片引用不�
     );
     const kept = '参考 [官网](https://example.com/a) 与 ![图](D:\\a.png)';
     assert.equal(plainFileLinks(kept), kept);
-});
-
-test('本机文件链接留文字，网络链接原样', () => {
-    assert.equal(plainFileLinks('[说明](D:\\x\\a.md) 与 [网站](https://a.com)'), '说明 与 [网站](https://a.com)');
 });
 
 test('出站图片：存在、受支持类型才可读；否则给出错误码', async () => {
@@ -101,15 +91,6 @@ test('指纹：没有图片时与旧算法完全相同；有图片时计入张�
     assert.equal(incomingFingerprintOf(base), legacy);
     assert.equal(incomingFingerprintOf({ ...base, imageCount: 0 }), legacy);
     assert.notEqual(incomingFingerprintOf({ ...base, imageCount: 1 }), legacy);
-});
-
-test('原生 user 输入：至多一个文字块加图片块；其他形状不可核对', () => {
-    const image = { type: 'image', attachment: { attachmentId: 'sha256:x' } };
-    assert.deepEqual(userInputOf({ content: [{ type: 'text', text: 'a' }] }), { text: 'a', imageCount: 0 });
-    assert.deepEqual(userInputOf({ content: [{ type: 'text', text: 'a' }, image, image] }), { text: 'a', imageCount: 2 });
-    assert.deepEqual(userInputOf({ content: [image] }), { text: '', imageCount: 1 });
-    assert.equal(userInputOf({ content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] }), null);
-    assert.equal(userInputOf({ content: [{ type: 'file' }] }), null);
 });
 
 // ------------------------------- QQ -------------------------------

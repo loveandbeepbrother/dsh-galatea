@@ -1,7 +1,7 @@
 /**
- * 上下文段 `core.segments`：心智、记忆目录、待告知留言、附提醒、渠道约定这类按会话现算的段。
+ * 上下文段 `core.segments`：心智、记忆目录、待告知留言、渠道约定这类按会话现算的段。
  *
- * - 核心替每个段向上游登记 `systemPrompt.context()`，原生每一步照旧生效。段的 `text` 可以异步：核心在
+ * - 原生段默认登记为 `systemPrompt.section()`，动态快照段显式登记为 `systemPrompt.context()`。段的 `text` 可以异步：核心在
  *   `system-prompt/assemble` 中间件里按会话算好，写进缓存并换进这一次组装的结果；上游在组装以外读段时读缓存。
  * - 给谁分两层：`audience`（`opening` 所有执行方开对话就要；`native-only` 只描述原生运行环境）；
  *   哪个会话由 `text` 按会话现算，算出空串表示这个会话、这一轮没有，空的不交。
@@ -9,19 +9,23 @@
  *   `'fail'` 让这一步失败、写明原因（缺了就不该往下跑的段）。读取失败不算内容变了：`open`、`changes` 不把失败那句
  *   记成这个对话看到的版本，这一轮只说一句"读取失败，沿用之前的版本"；开对话时就失败的段不记进基线，恢复后按新出现的段给全文。
  * - 别的执行方（Claude Code 等）开对话时用 `open` 取开头的全文，之后每一轮用 `changes` 取变更说明。
- *   续接（新进程接着原来的对话）也用同一个对话键再 `open` 一次：新进程的系统提示放的就是这一次交出的版本，
- *   基线和看到的版本跟着换成它，模型看到的开头和核心记的开头始终是同一份。
+ *   沿用首次系统提示的执行方续接旧对话时，用同一个对话键取 `changes`，保留原来的基线；
+ *   没见过的段给全文，见过的段按声明给变化。
  *   核心替每个对话记着它上次看到的各段内容（存进核心的存储域，重启不丢），按下面五条规矩比：
  *   没变不提；变了按 `onChange`（`full` 附全文、`notice` 只说一句、函数由段自己给说明，交回空串就不提）；整段没了提醒旧版本作废；
  *   这一轮是会话自己改的不提：端点调声明了 `writesSegments` 的工具前后都重算这几段。每个会话每一段记一个"模型心里的版本"
  *   （第一次写时从上次比对看到的版本取），调用前算出的和它不一样，说明别人先改过，把这一步变化记下来；调用成功后它换成调用后的版本。
  *   比对时把别人改的那几步，加上"模型心里的版本到现在"这一步，逐步按 `onChange` 给说明，所以别人先改、后改都不会漏。
  *   压缩之后把对话开始以来改过的段补一遍。
+ * - 每次请求都把各段整份接进系统提示的执行方（CLI 等）用同一个 `changes`，带 `inPrompt: true`：除了变更说明，
+ *   还交回各段现在的全文，两样出自同一次计算，记下的"这个对话看到的版本"就是接进去的那一份；说明里不附全文，
+ *   只说哪几段变了（全文在系统提示里）。系统提示每次都带整份，压缩丢不了，`compacted` 不看。
  * - 上游自己的段用 `declareSegment(name, {audience})` 登记给谁；登记不到的照交，报一次异常。
  *
  * @module @loveandbeepbrother/dsh-galatea/core/segments
  */
 
+import { describeError } from '../executor/errors.js'
 import { createHash } from 'node:crypto'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
@@ -66,22 +70,23 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
 
     /**
      * 登记一个段。
-     * @param definition - `{ name, order, text, audience, onChange?, noticeText?, onError?, onRemove? }`；`onRemove: 'silent'` 时整段清空不提醒。
+     * @param definition - `{ name, order, text, audience, nativeTarget?, onChange?, noticeText?, onError?, onRemove? }`；`onRemove: 'silent'` 时整段清空不提醒。
      * @returns 撤销这个段。
      */
     function segment(definition) {
-        const { name, order, text, audience, onChange = 'full', onError = 'note' } = definition ?? {}
+        const { name, order, text, audience, nativeTarget = 'section', onChange = 'full', onError = 'note' } = definition ?? {}
         if (typeof name !== 'string' || name === '') throw new TypeError('segment 需要 name')
         if (!Number.isFinite(order)) throw new TypeError('segment 需要数字 order')
         if (typeof text !== 'function') throw new TypeError('segment 的 text 要是函数')
         if (!AUDIENCES.includes(audience)) throw new TypeError(`audience 只能是 ${AUDIENCES.join('、')}`)
+        if (!['section', 'context'].includes(nativeTarget)) throw new TypeError('nativeTarget 只能是 section 或 context')
         if (!['full', 'notice'].includes(onChange) && typeof onChange !== 'function') throw new TypeError('onChange 只能是 full、notice 或函数')
         if (!['note', 'fail'].includes(onError)) throw new TypeError('onError 只能是 note 或 fail')
         if (definition.onRemove !== undefined && !['notice', 'silent'].includes(definition.onRemove)) throw new TypeError('onRemove 只能是 notice 或 silent')
         if (defined.has(name)) throw new Error(`段 ${name} 已经登记过`)
-        const value = Object.freeze({ ...definition, onChange, onError })
+        const value = Object.freeze({ ...definition, nativeTarget, onChange, onError })
         defined.set(name, value)
-        const withdraw = systemPrompt.context({
+        const withdraw = systemPrompt[nativeTarget]({
             name,
             order,
             interpolate: false,
@@ -101,7 +106,7 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
             const text = await definition.text({ sessionId, agent, role: roleOf(sessionId) })
             return { text: typeof text === 'string' ? text : '', failed: false }
         } catch (error) {
-            const why = error?.message ?? String(error)
+            const why = describeError(error)
             if (definition.onError === 'fail') throw new Error(`段 ${definition.name} 读取失败，这一步不往下跑（${why}）`, { cause: error })
             report('core/segment-failed', { sessionId, text: `段 ${definition.name} 这一轮读取失败（${why}）`, data: { segment: definition.name } })
             return { text: `（${definition.name} 这一轮读取失败）`, failed: true }
@@ -112,7 +117,7 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
     async function computeAll(sessionId, audiences, agent) {
         const entries = [...defined.values()].filter(definition => audiences.includes(definition.audience)).sort((a, b) => a.order - b.order)
         const results = await Promise.all(entries.map(definition => compute(definition, sessionId, agent)))
-        return entries.map((definition, index) => ({ name: definition.name, order: definition.order, ...results[index] }))
+        return entries.map(({ name, order, nativeTarget }, index) => ({ name, order, nativeTarget, ...results[index] }))
     }
 
     /** 原生：`system-prompt/assemble` 中间件。 */
@@ -122,10 +127,18 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
         const computed = await computeAll(sessionId, AUDIENCES, context.agent)
         for (const entry of computed) cache.set(`${entry.name}\u0000${sessionId}`, entry.text)
         const result = await next()
-        const byName = new Map(computed.map(entry => [entry.name, entry.text]))
+        const byName = new Map(computed.map(entry => [entry.name, entry]))
         return {
             ...result,
-            contexts: result.contexts.map(entry => byName.has(entry.name) ? { ...entry, text: byName.get(entry.name), interpolate: false } : entry),
+            sections: result.sections.flatMap(entry => {
+                const own = byName.get(entry.name)
+                if (own?.nativeTarget !== 'section') return [entry]
+                return own.text === '' ? [] : [{ ...entry, text: own.text, interpolate: false }]
+            }),
+            contexts: result.contexts.map(entry => {
+                const own = byName.get(entry.name)
+                return own?.nativeTarget === 'context' ? { ...entry, text: own.text, interpolate: false } : entry
+            }),
         }
     }
 
@@ -156,11 +169,20 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
     /**
      * 别的执行方每一轮开始时：和这个对话上次看到的比，给出变更说明，并记下这次的版本。
      * @param options.compacted - 这个对话刚压缩过：把对话开始以来改过的段整段补一遍。
-     * @returns 变更说明，每段一条；没有变化是空数组。没 `open` 过的对话按刚开对话处理，返回开头的全文。
+     * @param options.inPrompt - 每次请求都把各段整份接进系统提示的执行方：还要交回各段现在的全文（接进系统提示）；
+     *   说明里不附全文，只说哪几段变了。`compacted` 不看。
+     * @returns `inPrompt` 时交回 `{ notes, current }`：`notes` 是变更说明，`current` 是接进系统提示的
+     *   `[{ name, order, text }]`（按 `order` 排，空的不给，读取失败的段沿用这个对话上次看到的版本）。
+     *   否则交回变更说明，每段一条；没有变化是空数组。没 `open` 过的对话按刚开对话处理，返回开头的全文。
      */
-    async function changes(conversation, sessionId, { compacted = false } = {}) {
+    async function changes(conversation, sessionId, { compacted = false, inPrompt = false } = {}) {
         const record = views().get(viewId(conversation))
-        if (record === undefined) return (await open(conversation, sessionId)).map(entry => entry.text)
+        if (record === undefined) {
+            const opening = await open(conversation, sessionId)
+            return inPrompt ? { notes: [], current: opening } : opening.map(entry => entry.text)
+        }
+        // 系统提示每次都带整份，压缩丢不了：`inPrompt` 时按没压缩算。
+        if (inPrompt) compacted = false
         const current = await computeAll(String(sessionId), ['opening'])
         const failed = new Set(current.filter(entry => entry.failed).map(entry => entry.name))
         const now_ = Object.fromEntries(current.filter(entry => entry.text !== '' && !entry.failed).map(entry => [entry.name, entry.text]))
@@ -181,15 +203,17 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
             const next = now_[entry.name]
             if (own.has(entry.name) && !compacted) {
                 const state = own.get(entry.name)
-                notes.push(...describeSteps(defined.get(entry.name), [...state.others, [state.known, next]], next))
+                notes.push(...describeSteps(defined.get(entry.name), [...state.others, [state.known, next]], next, { inPrompt }))
                 continue
             }
             const prev = record.seen[entry.name]
             if (next === undefined || next === prev) continue
             if (compacted) continue
             const definition = defined.get(entry.name)
-            if (prev === undefined || definition.onChange === 'full') notes.push(`【${entry.name}已更新，下面是全文】\n${next}`)
-            else if (definition.onChange === 'notice') notes.push(definition.noticeText ?? `（${entry.name}已更新）`)
+            if (prev === undefined || definition.onChange === 'full') {
+                // 全文在系统提示里的执行方只给一句提示：全文这一轮夹在这次消息前面会重复一份。
+                notes.push(inPrompt ? `（${entry.name}已更新，系统提示里已是新版本）` : `【${entry.name}已更新，下面是全文】\n${next}`)
+            } else if (definition.onChange === 'notice') notes.push(definition.noticeText ?? `（${entry.name}已更新）`)
             else {
                 // 段自己说这一处变化不用提（比如只报新增，而这次只少了几条）：交回空串就不提。
                 const note = String(definition.onChange(prev, next) ?? '')
@@ -210,7 +234,12 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
         }
         await views().put(viewId(conversation), { ...record, seen: now_, at: now() })
         selfWrites.delete(String(sessionId))
-        return notes
+        if (!inPrompt) return notes
+        // 交出的就是这次接进系统提示的全文；读取失败的段沿用上次看到的版本，没有就用失败那句。
+        const delivered = current
+            .map(entry => ({ name: entry.name, order: entry.order, text: now_[entry.name] ?? entry.text }))
+            .filter(entry => entry.text !== '')
+        return { notes, current: delivered }
     }
 
     /** 这个会话上次比对时看到的某一段（最近一次比对的那个对话）。 */
@@ -255,12 +284,13 @@ export function createSegments(domain, { systemPrompt, report, roleOf, now = Dat
         }
     }
 
-    /** 一段按若干步变化给说明：函数型逐步算拼起来；full、notice 只要有一步变了就提一次（full 给现在的全文）。 */
-    function describeSteps(definition, steps, next) {
+    /** 一段按若干步变化给说明：函数型逐步算拼起来；full、notice 只要有一步变了就提一次（full 给现在的全文，`inPrompt` 时只给一句提示）。 */
+    function describeSteps(definition, steps, next, { inPrompt = false } = {}) {
         const changed = steps.filter(([from, to]) => from !== to)
         if (changed.length === 0) return []
         if (changed.some(([from]) => from === undefined) || definition.onChange === 'full') {
-            return next === undefined ? [] : [`【${definition.name}已更新，下面是全文】\n${next}`]
+            if (next === undefined) return []
+            return [inPrompt ? `（${definition.name}已更新，系统提示里已是新版本）` : `【${definition.name}已更新，下面是全文】\n${next}`]
         }
         if (definition.onChange === 'notice') return [definition.noticeText ?? `（${definition.name}已更新）`]
         return changed.filter(([, to]) => to !== undefined).map(([from, to]) => String(definition.onChange(from, to) ?? '')).filter(note => note !== '')

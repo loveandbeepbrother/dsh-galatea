@@ -6,6 +6,7 @@
  * @module @loveandbeepbrother/dsh-galatea/search/worker
  */
 
+import { describeError } from '../executor/errors.js'
 import { parentPort, workerData } from 'node:worker_threads'
 import { missingVectorTexts, scanDocuments } from './documents.js'
 import { openStore } from './store.js'
@@ -27,7 +28,7 @@ parentPort.on('message', ({ id, op, args }) => {
     try {
         parentPort.postMessage({ id, result: OPS[op](args) ?? null })
     } catch (error) {
-        parentPort.postMessage({ id, error: String(error?.message ?? error) })
+        parentPort.postMessage({ id, error: describeError(error) })
     }
 })
 

@@ -1,44 +1,10 @@
 /**
- * 经历库读文件的小件（从旧 memory 插件的 stores.js 搬来，逻辑不变）：按行增量读 JSON 记录文件、读记录文件的入口。
+ * 经历库按行增量读取 JSON 记录文件。
  *
  * @module @loveandbeepbrother/dsh-galatea/experience/files
  */
 
 import { open, stat } from 'node:fs/promises'
-
-/**
- * 按行追加的 JSON 文件（发件记录、上下文标记）的增量读取：记住读到的字节位置，每次只读新增的完整行，
- * 末尾的半行留到下次。文件变短（被清空或换掉）时从头重读，并在结果里说明。不存在当作空。
- * @returns `read() → { lines, reset }`；`rewind()` 回到文件开头（整体重建时用）。
- */
-export function jsonTail(path) {
-    let offset = 0
-    return {
-        async read() {
-            let size
-            try {
-                size = (await stat(path)).size
-            } catch {
-                const reset = offset > 0
-                offset = 0
-                return { lines: [], reset }
-            }
-            let reset = false
-            if (size < offset) {
-                offset = 0
-                reset = true
-            }
-            if (size === offset) return { lines: [], reset }
-            const lines = []
-            const { end } = await readLines(path, offset, entry => lines.push(entry), { skip: false })
-            offset = end
-            return { lines, reset }
-        },
-        rewind() {
-            offset = 0
-        },
-    }
-}
 
 /** 记录文件中明显用不上、又可能很大的行（请求快照、文件历史），不必解析。 */
 const SKIPPED = /^{"type":"(api-request[a-z-]*|file-history[a-z-]*|queue-operation|atis-latch|last-prompt|mode|permission-mode|cost-state|tools-used)"/

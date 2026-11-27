@@ -14,21 +14,15 @@ import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session'
 export const TURN_ROUTE_RECORD = 'plugin:mind-framework/turn-route'
 const ORIGIN = Object.freeze({ to: 'origin' })
 
-/**
- * 这一步领走的消息里，哪一条开启了这一轮：第一步领走的是 next-step 里的全部，再加 next-turn 的第一条，
- * 所以是最后一条——除非它本来就在 next-step 里（会话是被 steer 叫醒的，这一轮没有 next-turn 的消息）。
- * @param claimed - 这一步领走的消息。
- * @param fromNextStep - 进收件箱时落在 next-step 的消息编号。
- */
-export function triggerOf(claimed, fromNextStep) {
-    const last = claimed.at(-1)
-    if (last === undefined || fromNextStep.has(String(last.id))) return null
-    return String(last.id)
+/** 官方首步先领完 next-step，再领至多一条 next-turn；只认后者为物理开轮输入。 */
+export function physicalOpener(batch, fromNextStep) {
+    const last = batch.at(-1)
+    return last === undefined || fromNextStep.has(String(last.id)) ? undefined : last.id
 }
 
 /** 这条触发消息声明的回复去向。 */
 export function routeOf(message, declarationOf) {
-    return message?.source?.reply ?? declarationOf(message?.source?.kind)?.reply ?? ORIGIN
+    return message?.source?.reply ?? declarationOf(message?.source?.kind, message?.source?.form)?.reply ?? ORIGIN
 }
 
 /** 写下这一轮的回复去向。 */

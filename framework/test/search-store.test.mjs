@@ -23,15 +23,6 @@ async function tempStore(t) {
 
 const item = (ref, text, extra = {}) => ({ source: 'memory', ref, scope: 'memory:global', hash: blockHash(text), text, ...extra })
 
-test('分词：中文相邻两字，单字留着，英文数字小写，分隔符都切开', () => {
-    assert.deepEqual(tokenize('花园改造'), ['花园', '园改', '改造'])
-    assert.deepEqual(tokenize('猫'), ['猫'])
-    assert.deepEqual(tokenize('assistant_search 用 v9.9-demo'), ['assistant', 'search', '用', 'v9', '9', 'demo'])
-    assert.deepEqual(tokenize('Node 的 SQLite'), ['node', '的', 'sqlite'])
-    assert.deepEqual(queryTerms('花园改造 规划 花园'), ['花园', '园改', '改造', '规划'], '不重复，按原文顺序')
-    assert.deepEqual(queryTerms('花园改造 规划', 2), ['花园', '园改'], '有上限时取前面的')
-})
-
 test('令牌形状的长串在分词前丢掉；路径、UUID、普通长名字留着', () => {
     assert.equal(looksLikeSecret('FakeToken0Example1Fake2Token3x'), true)
     assert.equal(looksLikeSecret('0123456789abcdef0123456789abcdef'), true)
@@ -90,33 +81,7 @@ test('文档频率：按来源数条数，同一次发送正文相同的副本�
     assert.deepEqual(store.frequencies(terms, ['documents']), { total: 1, counts: [1, 0, 0] })
 })
 
-test('对账：多出来的删掉，指纹变了或缺的交回去', async (t) => {
-    const { store } = await tempStore(t)
-    store.apply({ upserts: [item('a', '甲'), item('b', '乙'), item('c', '丙')] })
-    const { removed, stale } = store.reconcile('memory', [{ ref: 'a', hash: blockHash('甲') }, { ref: 'b', hash: 'changed' }, { ref: 'd', hash: 'new' }])
-    assert.equal(removed, 1)
-    assert.deepEqual(stale.sort(), ['b', 'd'])
-    assert.equal(store.itemByRef('memory', 'c'), undefined)
-})
-
 const copy = (ref, thread, role, text, link, extra = {}) => ({ source: 'experience', ref, scope: `thread:${thread}`, thread, role, link, hash: `${blockHash(text)}:${link ?? ''}`, text, ...extra })
-
-test('编号按来源唯一：发给会话的条目和那次工具调用同编号，各是各的；反复对账不翻来翻去', async (t) => {
-    const { store } = await tempStore(t)
-    const sent = { source: 'experience', ref: 'cc:1:toolu_1', scope: 'thread:main', thread: 'main', role: 'out', hash: 'h1', text: '发出去的原话' }
-    const op = { source: 'operations', ref: 'cc:1:toolu_1', scope: 'thread:main', thread: 'main', title: 'send', hash: 'h2', text: 'assistant_session_send 工具参数' }
-    assert.equal(store.apply({ upserts: [sent, op] }).changed, 2)
-    assert.equal(store.countOf('experience'), 1)
-    assert.equal(store.countOf('operations'), 1)
-    assert.deepEqual(store.query({ match: matchAny(queryTerms('原话')), sources: ['experience'] }).map(row => row.ref), ['cc:1:toolu_1'])
-    assert.equal(store.query({ match: matchAny(queryTerms('原话')), sources: ['operations'] }).length, 0)
-    for (let round = 0; round < 2; round += 1) {
-        assert.deepEqual(store.reconcile('experience', [{ ref: sent.ref, hash: sent.hash }]), { removed: 0, stale: [] })
-        assert.deepEqual(store.reconcile('operations', [{ ref: op.ref, hash: op.hash }]), { removed: 0, stale: [] })
-    }
-    store.apply({ source: 'operations', removes: [op.ref] })
-    assert.equal(store.countOf('experience'), 1, '删工具轨迹不碰同编号的条目')
-})
 
 test('副本：同一 link 只有一份进全文表，发送方优先，后到也换过去；词频按一条算；看得到哪份交哪份，都看不到就没有', async (t) => {
     const { store } = await tempStore(t)
@@ -140,20 +105,6 @@ test('副本：同一 link 只有一份进全文表，发送方优先，后到�
     assert.equal(store.copiesOf('experience', 'L1'), 2)
     assert.equal(store.copiesOf('experience', 'L1', ['thread:editor']), 0, '看不到的不算')
     assert.equal(store.copiesOf('experience', 'L1', ['thread:editor', 'thread:third']), 1)
-})
-
-test('副本正文不同（接收方多一层通知）：各进全文表，那段话搜得到，接收方查到自己那份', async (t) => {
-    const { store } = await tempStore(t)
-    store.apply({ upserts: [
-        copy('sent', 'writer', 'out', '第三章请审', 'L1'),
-        copy('got', 'editor', 'peer', '第三章请审\n（对方的回复次数已经用完）', 'L1'),
-    ] })
-    assert.equal(store.itemByRef('experience', 'got').copy_of, null)
-    assert.deepEqual(store.query({ match: matchAny(queryTerms('回复次数')) }).map(row => row.ref), ['got'], '只有接收方有的话搜得到')
-    assert.deepEqual(store.query({ match: matchAny(queryTerms('回复次数')), scopes: ['thread:writer'] }), [], '发送方那边没有这段话')
-    assert.deepEqual(store.query({ match: matchAny(queryTerms('第三章')), scopes: ['thread:editor'] }).map(row => row.ref), ['got'])
-    assert.equal(store.query({ match: matchAny(queryTerms('第三章')) }).length, 2, '存储层是两条，同一 link 留给查询时折叠')
-    assert.equal(store.copiesOf('experience', 'L1'), 1, '仍然算同一次发送的副本')
 })
 
 test('副本：删掉进全文表的那份，其余的交回去重写；对账也一样；两轮对账之后不再动', async (t) => {

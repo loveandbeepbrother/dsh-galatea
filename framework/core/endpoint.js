@@ -11,19 +11,38 @@
  *   `_meta['anthropic/alwaysLoad']` 常驻。`initialize` 交回服务器说明（`SERVER_INSTRUCTIONS`），告诉模型这组工具管什么、
  *   什么时候去搜。
  * - 执行时用上游的 `agents.withInitiator(agent, …)` 包住（上游 Goal 工具要求发起者就是这个 Agent），带着工具集执行；
- *   结果里的 `additionalContexts` 作为单独的一段文字交回。MCP 客户端取消请求时中止对应的调用。
+ *   默认把 `additionalContexts` 作为单独的文字块交回，带 `x-mind-framework-result-only: 1` 时只交回工具结果。
+ *   MCP 客户端取消请求时中止对应的调用。
  * - 工具调用不写 DSH 会话日志（执行方交回的回复只有文字块）。调声明了 `writesSegments` 的工具前后，交给核心重算那几段
  *   （`segmentWrites.before`、`after`），核心据此分清哪些是会话自己改的、哪些是别人改的，执行方不用各自去记。
+ * - 外部调用方经端点调工具，执行前也过 `toolBefore`（模型以外的调用方没有自己的钩子）。
+ * - 令牌按用途分开：每个令牌带一个 `scope`（`open` 的选项，默认 `mcp`），只认 `/<scope>` 这一个路径。模型看得到自己的令牌，
+ *   所以一个用途的令牌不能拿去用在别处：`/mcp` 的令牌调不了挂上的别的路径，别的路径的令牌也调不了 `/mcp`。
+ * - 同一个端口可以挂别的路径：`route(name, handler)` 把 `/<name>` 交给 `handler(req, res, { sessionId, token, rest })`，
+ *   令牌放在 `Authorization: Bearer` 或路径的第二段，`rest` 是后面剩下的部分加查询串。请求体不预读，处理函数自己读
+ *   （转发的模型请求超过 MCP 的上限）。CLI 执行方用它收钩子事件、转发模型请求。
+ * - 令牌可以带执行方的名字（`guarded`）：经它调工具时，端点在执行前先过一遍 `toolBefore`（guards 这类拦截），拦下就不执行；
+ *   调 `toolBefore` 本身出错时也不执行（拦截类处理函数自己出错时 `core.hooks` 按拦下算，提醒类当作没意见）。模型绕过执行方自己的钩子
+ *   直接请求端点，照样挡得住。
  *
  * @module @loveandbeepbrother/dsh-galatea/core/endpoint
  */
 
+import { describeError } from '../executor/errors.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { probeCalls } from './probe.js'
 
 export const PROTOCOL_VERSION = '2025-06-18'
 const MAX_BODY = 4 * 1024 * 1024
+
+/** 令牌的用途（`scope`）和挂上的路径名（`route`）：小写字母、数字、连字符。 */
+const NAME_PATTERN = /^[a-z0-9-]+$/
+
+/** 名字不合规就抛 `TypeError`。 */
+function assertName(value, what) {
+    if (typeof value !== 'string' || !NAME_PATTERN.test(value)) throw new TypeError(`${what}只能用小写字母、数字和连字符组成：${String(value)}`)
+}
 
 /**
  * 交给执行方的服务器说明（MCP `initialize` 的 `instructions`）：工具多半延后加载，模型只看得到工具名，
@@ -77,15 +96,20 @@ export async function listenAvoidingBadPorts(server, port, host, attempts = 8) {
  * @param deps.agents - 上游 `agents`（`withInitiator`）。
  * @param deps.resolveAgent - 取会话的 Agent（不在内存里就恢复）。
  * @param deps.metaOf - 工具声明。
+ * @param deps.isDeclared - `(name) => boolean`：是否有核心声明。
+ * @param deps.mcpIdentityOf - 上游 MCP 工具名 → `{ server, tool }`，认不出时带 `unresolved` 原因。
  * @param deps.allows - `(name, meta, agent)`：这个 Agent 的调用方能不能用这个工具（按声明里的 `allow`）。
  * @param deps.report - 报异常。
  * @param deps.segmentWrites - `{ before(sessionId, names), after(sessionId, names, succeeded) }`。
+ * @param deps.toolBefore - `toolBefore(sessionId, { executor, tool })`：`guarded` 的令牌调工具前先过一遍（`{ }` 放行、`{ deny }` 拦下）。
  * @param deps.version - 版本号（写进 `serverInfo`）。
  * @param deps.now - 取当前时间（测试用）。
  */
-export function createEndpoint({ tools, createExecutor, agents, resolveAgent, metaOf, allows = () => true, report, segmentWrites = { before: async () => {}, after: async () => {} }, version = '0.0.0', host = '127.0.0.1', port = 0 }) {
+export function createEndpoint({ tools, createExecutor, agents, resolveAgent, metaOf, isDeclared = () => true, mcpIdentityOf = () => null, allows = () => true, shadowed = () => [], report, segmentWrites = { before: async () => {}, after: async () => {} }, version = '0.0.0', host = '127.0.0.1', port = 0, toolBefore }) {
     const grants = new Map()
     const streams = new Map()
+    /** 挂上的别的路径：名字 → 处理函数。 */
+    const routes = new Map()
     let server
     let listening
 
@@ -93,7 +117,7 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
         if (listening === undefined) {
             server = createServer((req, res) => {
                 handle(req, res).catch((error) => {
-                    report('core/endpoint-failed', { text: `工具端点处理请求出错（${error?.message ?? error}）` })
+                    report('core/endpoint-failed', { text: `工具端点处理请求出错（${describeError(error)}）` })
                     if (!res.headersSent) send(res, 500, rpcError(null, -32603, '端点内部出错'))
                     else res.end()
                 })
@@ -107,22 +131,54 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
      * 给一个执行方会话开端点。
      * @returns `{ url, token }`。
      */
-    /** @param options.probe - 体检用的令牌：经它调的工具，调用方带 `probe: true`（使用统计不计数），见 `probe.js`。 */
-    async function open(sessionId, { readOnly = false, probe = false } = {}) {
+    /**
+     * @param options.probe - 体检用的令牌：经它调的工具，调用方带 `probe: true`（使用统计不计数），见 `probe.js`。
+     * @param options.scope - 这个令牌能用在哪一个路径上（`route` 挂的名字，默认 `mcp`）：别的路径一律 401。
+     * @param options.guarded - 执行方的名字（如 `'cli'`）：经这个令牌调工具时，执行前先过 `toolBefore`。
+     * @param options.instructions - `initialize` 交回的服务器说明，默认 `SERVER_INSTRUCTIONS`。
+     */
+    async function open(sessionId, { readOnly = false, probe = false, scope = 'mcp', guarded, instructions = SERVER_INSTRUCTIONS } = {}) {
+        assertName(scope, '令牌用途（scope）')
+        if (guarded !== undefined && (typeof guarded !== 'string' || guarded === '')) throw new TypeError(`guarded 要写执行方的名字（非空字符串）：${String(guarded)}`)
+        if (typeof instructions !== 'string' || instructions === '') throw new TypeError('instructions 要是非空字符串')
         const actualPort = await start()
         const token = randomBytes(24).toString('base64url')
-        grants.set(token, { sessionId: String(sessionId), readOnly: readOnly === true, probe: probe === true })
-        return { url: `http://${host}:${actualPort}/mcp`, token }
+        grants.set(token, { sessionId: String(sessionId), readOnly: readOnly === true, probe: probe === true, scope, guarded, instructions })
+        return { url: `http://${host}:${actualPort}/${scope}`, token }
     }
 
     /**
      * 用一个已有的令牌开端点（外部调用方：令牌存在凭据里，重启不变）。
      * @param options.tools - 只交这几个工具（`null` 表示不限）。
      * @param options.onUse - 每次用这个令牌发请求时调。
+     * 外部调用方经端点调工具，执行前也过 `toolBefore`；模型以外的调用方没有自己的钩子。
      */
     function grant(token, sessionId, { readOnly = true, tools: allowed = null, onUse } = {}) {
-        grants.set(token, { sessionId: String(sessionId), readOnly: readOnly === true, allowed: allowed === null ? null : new Set(allowed), onUse })
+        // 外部调用方只走工具端点，别的路径一概不认；工具执行前也过核心守卫。
+        grants.set(token, { sessionId: String(sessionId), readOnly: readOnly === true, allowed: allowed === null ? null : new Set(allowed), onUse, scope: 'mcp', guarded: 'external' })
         return start()
+    }
+
+    /**
+     * 在同一个端口的别的路径上挂一个处理函数（CLI 的钩子事件、模型请求转发）。
+     * @param name - 路径名（`/<name>`）：小写字母、数字、连字符，不能是 `mcp`。
+     * @param handler - `await handler(req, res, { sessionId, token, rest })`；请求体交给它自己读。
+     * @returns 注销；调几次都行，只删自己登记的那个。
+     */
+    function route(name, handler) {
+        assertName(name, '路径名')
+        if (name === 'mcp') throw new TypeError('mcp 是工具端点自己的路径，不能再挂')
+        if (typeof handler !== 'function') throw new TypeError(`路径 ${name} 的处理函数要是函数`)
+        if (routes.has(name)) throw new Error(`路径 ${name} 已经挂过了`)
+        routes.set(name, handler)
+        // 挂路径不用先开端口，但为了 `open` 交回的地址可用，这里也开一次（不等它）；开不出来时由等它的 open、address 报。
+        void start().catch(() => {})
+        let off = false
+        return () => {
+            if (off) return
+            off = true
+            if (routes.get(name) === handler) routes.delete(name)
+        }
     }
 
     /** 当前端点的地址（还没开时先开）。 */
@@ -144,6 +200,7 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
 
     async function dispose() {
         for (const token of [...grants.keys()]) close(token)
+        routes.clear()
         // 客户端的 keep-alive 连接和事件流会让 close 一直等着：先全部断开。
         if (server !== undefined) {
             const closed = new Promise(resolve => server.close(() => resolve()))
@@ -155,13 +212,35 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
     /* ------------------------------------------------------------------ HTTP */
 
     const inflight = new Map()
+    /** 已经报过的被顶掉的工具（会话 + 工具名），一个只报一次。 */
+    const clashReported = new Set()
+    /** 报过的未声明工具：核心每装上一次（端点建一次），同一工具只报一次。 */
+    const undeclaredReported = new Set()
 
     async function handle(req, res) {
         const url = new URL(req.url, 'http://localhost')
+        // 路径的第一段：`mcp` 是工具端点，其余是 `route` 挂上的名字。
+        const first = url.pathname.split('/')[1] ?? ''
+        if (first !== 'mcp') {
+            const handler = routes.get(first)
+            if (handler === undefined) return send(res, 404, { error: 'not found' })
+            // 令牌放请求头，或者路径的第二段；剩下的部分（带查询串）原样交给处理函数。
+            const header = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1]
+            const token = header ?? url.pathname.split('/')[2]
+            // 开头连着的几个斜杠并成一个：`//evil.example/x` 交给处理函数时要是被当成新的主机名，带着真 key 的请求就发错地方了。
+            const rest = (header === undefined
+                ? url.pathname.slice(first.length + 2 + (token?.length ?? 0))
+                : url.pathname.slice(first.length + 1)).replace(/^\/{2,}/, '/') + url.search
+            const grant = token === undefined ? undefined : grants.get(token)
+            if (grant === undefined || grant.scope !== first) return send(res, 401, { error: 'unauthorized' })
+            grant.onUse?.()
+            return await handler(req, res, { sessionId: grant.sessionId, token, rest })
+        }
         if (url.pathname !== '/mcp') return send(res, 404, { error: 'not found' })
         const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1]
         const grant = token === undefined ? undefined : grants.get(token)
-        if (grant === undefined) return send(res, 401, rpcError(null, -32001, '令牌不对或已经作废'))
+        // 别的用途的令牌到不了这里：模型看得到自己的令牌，一个用途的令牌不能拿去用在别处。
+        if (grant === undefined || grant.scope !== 'mcp') return send(res, 401, rpcError(null, -32001, '令牌不对或已经作废'))
         grant.onUse?.()
         if (req.method === 'GET') return openStream(token, res)
         if (req.method === 'DELETE') return send(res, 200, {})
@@ -174,11 +253,12 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
             return send(res, 400, rpcError(null, -32700, '请求不是合法的 JSON'))
         }
         const messages = Array.isArray(message) ? message : [message]
+        const resultOnly = req.headers['x-mind-framework-result-only'] === '1'
         const replies = []
         let sessionHeader
         for (const item of messages) {
             if (item?.method === 'initialize') sessionHeader = randomUUID()
-            const reply = await dispatch(grant, item)
+            const reply = await dispatch(grant, item, resultOnly)
             if (reply !== undefined) replies.push(reply)
         }
         if (replies.length === 0) {
@@ -197,7 +277,7 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
         res.on('close', () => set.delete(res))
     }
 
-    async function dispatch(grant, message) {
+    async function dispatch(grant, message, resultOnly) {
         const { id, method, params } = message ?? {}
         const isRequest = id !== undefined && id !== null
         try {
@@ -207,14 +287,14 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
                         protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : PROTOCOL_VERSION,
                         capabilities: { tools: { listChanged: true } },
                         serverInfo: { name: 'mind-framework', version },
-                        instructions: SERVER_INSTRUCTIONS,
+                        instructions: grant.instructions ?? SERVER_INSTRUCTIONS,
                     })
                 case 'ping':
                     return result(id, {})
                 case 'tools/list':
                     return result(id, { tools: await listTools(grant) })
                 case 'tools/call':
-                    return result(id, await callTool(grant, params, id))
+                    return result(id, await callTool(grant, params, id, resultOnly))
                 case 'notifications/cancelled':
                     inflight.get(`${grant.sessionId}\u0000${params?.requestId}`)?.abort(new Error('MCP 客户端取消了这次调用'))
                     return undefined
@@ -223,18 +303,40 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
                     return isRequest ? rpcError(id, -32601, `不支持 ${method}`) : undefined
             }
         } catch (error) {
-            return isRequest ? rpcError(id, error?.rpcCode ?? -32603, error?.message ?? String(error)) : undefined
+            return isRequest ? rpcError(id, error?.rpcCode ?? -32603, describeError(error)) : undefined
         }
     }
 
     /** 这个 Agent 这一步能用、这个端点该交的工具（解析出的工具集交给 `use`，用完放掉）。 */
+    /** 真交出去（列出来或被调用）的未声明工具，没报过的合成一条报。 */
+    function noteUndeclared(sessionId, names) {
+        const fresh = [...new Set(names)].filter(name => !isDeclared(name) && !undeclaredReported.has(name))
+        if (fresh.length === 0) return
+        for (const name of fresh) undeclaredReported.add(name)
+        report('core/undeclared-tool', {
+            sessionId,
+            text: `这些工具没有声明：${fresh.join('、')}。请在核心的 toolDeclarations 里为每个工具写一项声明；同一服务器的工具也可以用 mcp__<服务器>__* 声明。`,
+            data: { subject: fresh.join(','), tools: fresh },
+        })
+    }
+
     async function withVisible(grant, signal, use) {
         const agent = await resolveAgent(grant.sessionId)
         const modelSelection = agent.model?.current?.()
         const toolSet = await tools.resolve({ agent, modelSelection, signal })
         try {
             // 用上游转好的工具 schema：定义里的 parameters 是属性表，schema 里是完整的 JSON Schema。
-            const visible = tools.schemas(agent, toolSet).filter((schema) => {
+            const all = tools.schemas(agent, toolSet)
+            // 核心工具被同名的别人顶掉了：调用会走到别人那里、声明却按核心的算，所以两边都不交，报一次。
+            const clashes = new Set(shadowed(all))
+            for (const name of clashes) {
+                const key = `${grant.sessionId}\u0000${name}`
+                if (clashReported.has(key)) continue
+                clashReported.add(key)
+                report('core/tool-shadowed', { sessionId: grant.sessionId, text: `核心注册的工具 ${name} 在会话 ${grant.sessionId} 里被同名的别的工具顶掉了；端点两边都不交，请改名`, data: { subject: name, tool: name } })
+            }
+            const visible = all.filter((schema) => {
+                if (clashes.has(schema.name)) return false
                 const meta = metaOf(schema.name)
                 if (meta.audience === 'native-only') return false
                 if (grant.allowed != null && !grant.allowed.has(schema.name)) return false
@@ -248,20 +350,57 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
         }
     }
 
-    async function listTools(grant) {
-        return withVisible(grant, AbortSignal.timeout(30_000), ({ visible }) => visible.map((schema) => {
-            const meta = metaOf(schema.name)
-            return {
-                name: schema.name,
-                description: schema.description ?? '',
-                inputSchema: schema.parameters ?? { type: 'object', properties: {} },
-                annotations: { readOnlyHint: meta.effect === 'read', destructiveHint: meta.destructive },
-                ...meta.alwaysLoad ? { _meta: { 'anthropic/alwaysLoad': true } } : {},
-            }
-        }))
+    /** 这个会话里被顶掉的核心工具名（部署后的检查用）。 */
+    async function shadowedFor(sessionId) {
+        const agent = await resolveAgent(sessionId)
+        const toolSet = await tools.resolve({ agent, modelSelection: agent.model?.current?.(), signal: AbortSignal.timeout(30_000) })
+        try {
+            return shadowed(tools.schemas(agent, toolSet))
+        } finally {
+            toolSet.dispose()
+        }
     }
 
-    async function callTool(grant, params, requestId) {
+    async function listTools(grant) {
+        return withVisible(grant, AbortSignal.timeout(30_000), ({ visible }) => {
+            noteUndeclared(grant.sessionId, visible.map(schema => schema.name))
+            return visible.map((schema) => {
+                const meta = metaOf(schema.name)
+                return {
+                    name: schema.name,
+                    description: schema.description ?? '',
+                    inputSchema: schema.parameters ?? { type: 'object', properties: {} },
+                    annotations: { readOnlyHint: meta.effect === 'read', destructiveHint: meta.destructive },
+                    ...meta.alwaysLoad ? { _meta: { 'anthropic/alwaysLoad': true } } : {},
+                }
+            })
+        })
+    }
+
+    /**
+     * `guarded` 的令牌调工具前过一遍 `toolBefore`。
+     * 调它本身出错时不放过去，让模型知道这次没执行；各处理函数自己出错由 `core.hooks` 当成没意见（和别的执行方一样）。
+     * @returns 拦下或检查出错时交回 MCP 的结果；放行时 `undefined`。
+     */
+    async function guardCall(grant, name, args, requestId) {
+        let verdict
+        try {
+            // 上游 MCP 工具按核心声明的服务器身份交；核心和插件注册的工具仍归 dsh。
+            const mcp = name.startsWith('mcp__')
+                ? mcpIdentityOf(name) ?? { server: null, tool: null }
+                : { server: 'dsh', tool: name }
+            const tool = { id: requestId === undefined || requestId === null ? null : String(requestId), name, kind: 'mcp', input: args, mcp }
+            verdict = await toolBefore(grant.sessionId, { executor: grant.guarded, tool })
+        } catch (error) {
+            const text = `工具调用前的检查出错，这次先不执行（${describeError(error)}）`
+            report('core/endpoint-guard-failed', { sessionId: grant.sessionId, text })
+            return { content: [{ type: 'text', text }], isError: true }
+        }
+        const deny = typeof verdict?.deny === 'string' ? verdict.deny.trim() : ''
+        return deny === '' ? undefined : { content: [{ type: 'text', text: deny }], isError: true }
+    }
+
+    async function callTool(grant, params, requestId, resultOnly) {
         const name = params?.name
         if (typeof name !== 'string') throw Object.assign(new Error('tools/call 要写工具名'), { rpcCode: -32602 })
         const controller = new AbortController()
@@ -271,6 +410,13 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
             return await withVisible(grant, controller.signal, async ({ agent, toolSet, visible }) => {
                 if (!visible.some(schema => schema.name === name)) {
                     throw Object.assign(new Error(`这个端点不能调 ${name}`), { rpcCode: -32602 })
+                }
+                // 没先列工具、直接按名字调的，也算交出去了。
+                noteUndeclared(grant.sessionId, [name])
+                // `guarded` 的令牌（CLI 等）：模型可以绕过执行方自己的钩子直接请求端点，所以这里再拦一遍。
+                if (typeof grant.guarded === 'string' && toolBefore !== undefined) {
+                    const denial = await guardCall(grant, name, params.arguments ?? {}, requestId)
+                    if (denial !== undefined) return denial
                 }
                 const written = metaOf(name).writesSegments
                 if (written.length > 0) await segmentWrites.before(grant.sessionId, written)
@@ -283,8 +429,10 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
                 })))
                 const outcome = batch.results[0]?.result
                 if (written.length > 0) await segmentWrites.after(grant.sessionId, written, outcome?.isError !== true)
-                const content = [...toMcpContent(outcome?.content ?? [])]
-                for (const context of batch.additionalContexts ?? []) content.push(...toMcpContent(context.content ?? []))
+                const content = toMcpContent(outcome?.content ?? [])
+                if (!resultOnly) {
+                    for (const context of batch.additionalContexts ?? []) content.push(...toMcpContent(context.content ?? []))
+                }
                 return { content, isError: outcome?.isError === true }
             })
         } finally {
@@ -292,7 +440,7 @@ export function createEndpoint({ tools, createExecutor, agents, resolveAgent, me
         }
     }
 
-    return Object.freeze({ open, grant, address, close, listChanged, dispose })
+    return Object.freeze({ open, grant, address, close, listChanged, dispose, shadowedFor, route })
 }
 
 /** 上游的内容块转成 MCP 的：文字照交，别的先写一句说明。 */
