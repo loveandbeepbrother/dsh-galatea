@@ -4,9 +4,9 @@
  * - 谁参与由各包自己声明（`declare(sessionId => true | { minutes, minTokens } | undefined)`），本模块不认识“项目会话”
  *   这类名字。给 `true` 用配置的线；给对象时按对象里写的（几家都给对象时取最低的线，测试时临时调低用它）。
  * - 每轮结束（不论成败）重新计时：那一刻的用量（执行方的 `usage`，最后一次请求的上下文）够线、这段对话（`epoch`）
- *   还没试过，才计时；新的一轮开始就停。到点时逐条再核：仍有人声明它参与、会话空着、收件箱空、没有后台任务
- *   也不在执行方自己开的一轮里（执行方的可选能力 `activity`；没有这项时跳过，交接时执行方自己会再挡）、额度没用完
- *   （`quotaGate`）、不在部署前排空。都满足才投一条程序提示，同一段对话只试一次。
+ *   还没试过，才计时；新的一轮开始就停。到点时逐条再核：仍有人声明它参与、会话空着、收件箱和暂存区没有待处理输入、
+ *   没有后台任务也不在执行方自己开的一轮里（执行方的可选能力 `activity`；没有这项时跳过，交接时执行方自己会再挡）、额度没用完
+ *   （`core.quota.state`）、不在部署前排空。都满足才投一条程序提示，同一段对话只试一次。
  * - 提示的来源登记成程序的提问（不加“不照做”的标注），回复不发到出口（`reply: { to: 'none' }`）。
  * - 这一轮结束时看它调成交接没有：没调、被拒报 `context/idle-handoff-missed`，这一轮失败报 `context/idle-handoff-failed`。
  *
@@ -33,8 +33,8 @@ export function idleHandoffText(minutes, tokens) {
 /**
  * @param deps.core - 框架核心（`deliver`、`report`、`readEvents`、`drain`）。
  * @param deps.usage - `async sessionId => { tokens, window, epoch } | null`（上下文模块的 `usage`）。
- * @param deps.capabilities - `async sessionId => { activity?, quotaGate? }`（执行方的可选能力）。
- * @param deps.agentOf - `sessionId => Agent | undefined`：看会话空不空、收件箱空不空；不在内存里时为 `undefined`（不看这两条）。
+ * @param deps.capabilities - `async sessionId => { activity? }`（执行方的可选能力）。
+ * @param deps.agentOf - `sessionId => Agent | undefined`：读取会话状态和收件箱；不在内存里时为 `undefined`。
  * @param deps.defaults - `{ minutes, minTokens }`：声明给 `true` 时用的线；任一为 0 表示不做。
  * @param deps.speaker - 提示的说话人（程序）。
  */
@@ -111,15 +111,18 @@ export function createIdleHandoff({ core, usage, capabilities, agentOf, defaults
     /** 到点：逐条再核，都满足才投。 */
     async function fire(id, seen) {
         const settings = await settingsOf(id)
-        if (settings === null || core.drain?.active === true) return
+        const drain = core.drain
+        if (settings === null || drain?.active === true) return
         if (attempted.get(id) === seen.epoch) return
         const agent = agentOf(id)
         if (agent !== undefined && agent.status === 'running') return
-        if (agent !== undefined && ((agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0)) return
+        const inboxPending = [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]
+            .some(message => drain?.discardable?.(message) !== true)
+        if (inboxPending || drain?.hasPendingHeld?.(id) === true) return
         const caps = await capabilities(id)
         const activity = typeof caps.activity === 'function' ? await caps.activity(id) : null
         if (activity?.busy === true || (activity?.background ?? 0) > 0) return
-        if (caps.quotaGate?.state?.() === 'limited') return
+        if (await core.quota?.state?.(id) === 'limited') return
         attempted.set(id, seen.epoch)
         const messageId = `idle-handoff-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
         pending.set(id, { messageId, outcome: null })

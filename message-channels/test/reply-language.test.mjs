@@ -73,9 +73,9 @@ languageTest('回复语言核对：核心有 hooks 时在 turnEnd 上登记一�
     }
 
     await apply(ctx)
-    assert.deepEqual(registrations.map(({ event, options }) => [event, options.id]), [['turnEnd', 'channels-reply-language']])
+    assert.deepEqual(registrations.filter(({ event }) => event === 'turnEnd').map(({ options }) => options.id), ['channels-reply-language'])
     assert.deepEqual(disposals, [])
 
     await ctx.dispose()
-    assert.deepEqual(disposals, ['turnEnd'])
+    assert.equal(disposals.filter(event => event === 'turnEnd').length, 1)
 })

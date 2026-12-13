@@ -1,5 +1,5 @@
 /**
- * 经历库的内置来源 DSH 会话：谁说的按 source.speaker 记、去掉来源标注；启动时整份读、之后一条条收；seq 接不上整份补读；
+ * 经历库的内置来源 DSH 会话：谁说的按 source.speaker 记、去掉来源标注；启动时按磁盘修订补读，之后一条条收；seq 接不上整份补读；
  * 旧日志没有 speaker 的保留库里的旧分类；DSH 解析器先按核心段身份排除草稿、标记与显示段，再在轮末按核心结果拆回复和过程。
  * 甲留下的 `dsh-collected` 只用于首次校验；新版将 `dsh-frozen` 永久作为写入分界，失败后重交完整后缀，收藏编号不改写。
  * 核心、会话、SQLite 都是真的。
@@ -33,7 +33,7 @@ const archiveRows = (h, sessionId) => {
 const boundaryFields = ({ sessionId, through, basis, logEnd }) => ({ sessionId, through, basis, logEnd })
 
 async function mountExperience(t, h) {
-    const fiber = await h.ctx.plugin(ExperienceModule, { archiveFile: join(h.root, 'experience.sqlite'), pullSeconds: 0, startupDelaySeconds: 0 })
+    const fiber = await mountNow(h)
     t.after(() => fiber.dispose())
     return fiber
 }
@@ -53,14 +53,23 @@ function mountNow(h) {
     return h.ctx.plugin(ExperienceModule, { archiveFile: join(h.root, 'experience.sqlite'), pullSeconds: 0, startupDelaySeconds: 0 })
 }
 
-/** 这个会话记下的冻结分界；没定过是 `undefined`。 */
-function cursorOf(h, sessionId) {
+/** 游标从另一个 SQLite 连接读取，确认已经持久化。 */
+function cursorOf(h, sessionId, kind = 'frozen') {
     const archive = openArchive(join(h.root, 'experience.sqlite'))
     try {
-        return archive.cursor(`dsh-frozen:${sessionId}`)
+        return archive.cursor(`dsh-${kind}:${sessionId}`)
     } finally {
         archive.close()
     }
+}
+
+async function mountAfterStartup(t, h) {
+    const fiber = await mountExperience(t, h)
+    let pulled = false
+    // 启动依次补读会话再拉来源；`pullSeconds` 为 0，测试也不手动触发 refresh。
+    h.ctx.experience.registerSource({ id: 'development-fake-startup', label: '测试启动屏障', pull: () => { pulled = true } })
+    await waitFor(() => pulled, '启动补读已结束')
+    return fiber
 }
 
 /** 直接往会话日志里追加一句用户的话：不跑一轮，事件号就是会话的下一个号，用来精确对准某一条。
@@ -68,6 +77,162 @@ function cursorOf(h, sessionId) {
 const appendSaid = (agent, text) => agent.session.append('user/message',
     createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', speaker: { kind: 'user' } } }),
     { surfaceOp: 'append' })
+
+const preset = 'plain-preset'
+const agentOptionsFor = h => ({
+    agentOptions: { ...ROUTE },
+    setup: async agentCtx => { await h.ctx.agentPresets.mount(agentCtx, preset) },
+})
+
+async function createColdSession(h, sessionId, text, origin) {
+    // 核心也会在启动时观察磁盘会话，先等它完成，后续 spy 只计经历库的补读。
+    await waitFor(() => h.ctx.core.provenance.lastUserSpoke().status === 'ready', '核心启动恢复已结束')
+    const handle = await h.ctx.agents.create({
+        sessionId: SessionId(sessionId),
+        meta: { cwd: h.workDirectory, agentPreset: preset, ...(origin === undefined ? {} : { origin }) },
+        ...agentOptionsFor(h),
+    })
+    try {
+        appendSaid(handle.agent, text)
+        assert.equal(await h.ctx.sessions.flush(handle.agent.session), true, '会话日志已持久化')
+    } finally {
+        await handle.dispose()
+    }
+    assert.equal(h.ctx.agents.get(SessionId(sessionId)), undefined, '启动时从磁盘发现会话')
+}
+
+async function diskRevision(h, sessionId) {
+    const snapshot = await h.ctx.sessionPersistence.stat(SessionId(sessionId))
+    assert.ok(typeof snapshot?.revision === 'string' && snapshot.revision !== '', '磁盘会话有修订号')
+    return snapshot.revision
+}
+
+test('启动从磁盘发现子代理会话时跳过整份读取', async (t) => {
+    const h = await makeHarness(t)
+    const sessionId = 'development_fake-cold-subagent'
+    await createColdSession(h, sessionId, '子代理会话里的话', 'subagent')
+    const record = (await h.ctx.sessionQuery.listSessions()).find(item => item.header.id === sessionId)
+    assert.equal(record?.header.origin, 'subagent')
+    assert.equal(record.live, false)
+    const reads = t.mock.method(h.ctx.sessionQuery, 'observeSession')
+    await mountAfterStartup(t, h)
+    assert.equal(reads.mock.callCount(), 0)
+    assert.equal(cursorOf(h, sessionId), undefined)
+    assert.equal(cursorOf(h, sessionId, 'rev'), undefined)
+    assert.deepEqual(await entriesOf(h, sessionId), [])
+})
+
+test('冷会话成功补读后记住修订号，同修订重启可读可查，恢复会话后从内存续收', async (t) => {
+    const h = await makeHarness(t)
+    const sessionId = 'development_fake-cold-resume'
+    const original = '风车旁边的一句话'
+    await createColdSession(h, sessionId, original)
+    const revision = await diskRevision(h, sessionId)
+    const reads = t.mock.method(h.ctx.sessionQuery, 'observeSession')
+    const first = await mountAfterStartup(t, h)
+    assert.equal(reads.mock.callCount(), 1)
+    assert.equal(cursorOf(h, sessionId, 'rev'), revision)
+    const archived = (await entriesOf(h, sessionId)).map(({ ref, text }) => [ref, text])
+    assert.deepEqual(archived.map(([, text]) => text), [original])
+    await first.dispose()
+
+    reads.mock.resetCalls()
+    await mountAfterStartup(t, h)
+    assert.equal(reads.mock.callCount(), 0, '同一份 SQLite 库跳过修订未变的冷日志')
+    assert.deepEqual((await entriesOf(h, sessionId)).map(({ ref, text }) => [ref, text]), archived)
+    const found = await h.ctx.experience.search({ sessionId, query: '风车旁边' }, HUB)
+    assert.deepEqual(found.items.map(item => item.ref), [archived[0][0]])
+
+    const handle = await h.ctx.agents.resume({ resumeSessionId: SessionId(sessionId), ...agentOptionsFor(h) })
+    t.after(() => handle.dispose())
+    reads.mock.resetCalls()
+    appendSaid(handle.agent, '恢复后接着说的第一句')
+    appendSaid(handle.agent, '恢复后接着说的第二句')
+    await waitFor(async () => (await entriesOf(h, sessionId)).some(item => item.text === '恢复后接着说的第二句'), '恢复后的真实会话事件已入库')
+    const entries = await entriesOf(h, sessionId)
+    const spoken = entries.filter(item => item.role === '用户')
+    assert.deepEqual(spoken.map(item => item.text), [original, '恢复后接着说的第一句', '恢复后接着说的第二句'])
+    assert.equal(spoken[0].ref, archived[0][0])
+    assert.equal(reads.mock.callCount(), 0, '实时续收读取已恢复的内存日志')
+    assert.equal(cursorOf(h, sessionId, 'rev'), revision, '实时收录不更新冷读修订号')
+})
+
+test('磁盘修订变更后重启重新补读并收录后来写入的条目', async (t) => {
+    const h = await makeHarness(t)
+    const sessionId = 'development_fake-cold-changed'
+    await createColdSession(h, sessionId, '第一次启动前写入的话')
+    const first = await mountAfterStartup(t, h)
+    const previous = await diskRevision(h, sessionId)
+    assert.equal(cursorOf(h, sessionId, 'rev'), previous)
+    await first.dispose()
+
+    const handle = await h.ctx.agents.resume({ resumeSessionId: SessionId(sessionId), ...agentOptionsFor(h) })
+    try {
+        appendSaid(handle.agent, '经历库停用时写进磁盘的话')
+        assert.equal(await h.ctx.sessions.flush(handle.agent.session), true)
+    } finally {
+        await handle.dispose()
+    }
+    const changed = await diskRevision(h, sessionId)
+    assert.notEqual(changed, previous)
+    const reads = t.mock.method(h.ctx.sessionQuery, 'observeSession')
+    await mountAfterStartup(t, h)
+    assert.equal(reads.mock.callCount(), 1)
+    assert.deepEqual((await entriesOf(h, sessionId)).filter(item => item.role === '用户').map(item => item.text), ['第一次启动前写入的话', '经历库停用时写进磁盘的话'])
+    assert.equal(cursorOf(h, sessionId, 'rev'), changed)
+})
+
+test('列磁盘修订失败时退回逐个补读，不取消整批启动收录', async (t) => {
+    const h = await makeHarness(t)
+    const sessionId = 'development_fake-cold-list-fail'
+    const original = '修订号列举失败仍要补读的话'
+    await createColdSession(h, sessionId, original)
+    const originalList = h.ctx.sessionPersistence.list.bind(h.ctx.sessionPersistence)
+    let listCalls = 0
+    t.mock.method(h.ctx.sessionPersistence, 'list', async (...args) => {
+        listCalls += 1
+        if (listCalls >= 2) throw new Error('模拟修订列举失败')
+        return originalList(...args)
+    })
+    const reads = t.mock.method(h.ctx.sessionQuery, 'observeSession')
+    await mountAfterStartup(t, h)
+    assert.equal(reads.mock.callCount(), 1)
+    assert.deepEqual((await entriesOf(h, sessionId)).map(item => item.text), [original])
+    assert.equal(cursorOf(h, sessionId, 'rev'), undefined)
+})
+
+test('冷读后写库失败只保留待补分界，同修订重启会重读并补上条目', async (t) => {
+    const h = await makeHarness(t)
+    const sessionId = 'development_fake-cold-retry'
+    const original = '需要在重启后补回的话'
+    await createColdSession(h, sessionId, original)
+    const revision = await diskRevision(h, sessionId)
+    const archive = openArchive(join(h.root, 'experience.sqlite'))
+    try {
+        archive.db.exec(`create trigger test_fail_cold_write before insert on entries when new.session_id = '${sessionId}' begin select raise(abort, '冷读写库失败（测试替身）'); end;`)
+        const reports = []
+        h.ctx.core.onReport(item => reports.push(item))
+        const reads = t.mock.method(h.ctx.sessionQuery, 'observeSession')
+        const first = await mountAfterStartup(t, h)
+        assert.equal(reads.mock.callCount(), 1)
+        assert.ok(reports.some(item => item.kind === 'experience/ingest-failed' && /冷读写库失败（测试替身）/.test(item.text)))
+        assert.equal(cursorOf(h, sessionId)?.pending, true)
+        assert.equal(cursorOf(h, sessionId, 'rev'), undefined)
+        assert.deepEqual(await entriesOf(h, sessionId), [])
+        await first.dispose()
+
+        archive.db.exec('drop trigger test_fail_cold_write')
+        assert.equal(await diskRevision(h, sessionId), revision)
+        reads.mock.resetCalls()
+        await mountAfterStartup(t, h)
+        assert.equal(reads.mock.callCount(), 1)
+        assert.deepEqual((await entriesOf(h, sessionId)).map(item => item.text), [original])
+        assert.equal(cursorOf(h, sessionId)?.pending, false)
+        assert.equal(cursorOf(h, sessionId, 'rev'), revision)
+    } finally {
+        archive.close()
+    }
+})
 
 test('谁说的按 source.speaker 记，来源标注去掉；启动时整份读，之后的一轮一条条收进来', async (t) => {
     const h = await makeHarness(t)
@@ -207,11 +372,14 @@ for (const shape of ['two-blocks', 'recalled-new', 'silent', 'wait', 'interrupte
         const restarted = await makeHarness(lifecycle, { root })
         assert.equal(restarted.ctx.agents.get(SessionId(sessionId)), undefined, '新 Host 无活会话，确实走冷日志整份读取')
         const rereadEvents = (await restarted.ctx.sessionQuery.readSession(SessionId(sessionId))).events
+        // readSession 每读一份先把全部会话列一遍，启动收录逐份读会成平方级；冷读只能走不列全部的那条路。
+        const listingReads = t.mock.method(restarted.ctx.sessionQuery, 'readSession')
         const reopened = restarted.ctx.storageDomain.get(repliesDomainSpec.name)
         for (const table of ['turns', 'segments', 'hook_turns']) assert.equal([...reopened.table(table).entries()].length, 0, '新实例从真实持久域确认记录已经删除')
         fiber = await mountNow(restarted)
         cleanup.push(() => fiber.dispose())
         await waitFor(async () => (await entriesOf(restarted, sessionId)).some(row => row.text === 'development_fake：轮末处理屏障'), '新实例重建经历条目')
+        assert.equal(listingReads.mock.callCount(), 0, '重启后整份补读不经 readSession')
         assert.deepEqual(rereadEvents, events, '实时与重启补读使用同一组完整事件')
         assert.deepEqual(await restarted.ctx.core.replyOf(sessionId, 1, rereadEvents), liveReply, '记录删除后核心默认读法也不漂移')
         assert.deepEqual(contents(archiveRows(restarted, sessionId).entries), live, '逐行比较回复和过程的编号、类别与正文')

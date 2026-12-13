@@ -14,17 +14,19 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
-import { z } from 'zod'
+import { channelTableSchemas, mainTurnSchema, PLATFORM_ID } from './storage-spec.js'
 import { CHANNEL_RELAY_PREFIX, NUDGE_ID_PREFIX, RELAY_ID_PREFIX, channelInputs, englishAsides, inputOrigin, relayedInput, extractReplyBatches, extractSessionTurns, replyObligations, incomingFingerprintOf, latestDesktopInput, splitReplyText, userLanguageOf } from './replies.js'
 import { computeRequestId } from './channel-ingress.js'
 import { composeImages } from './compose.js'
 import { IMAGE_MEDIA_TYPES, MAX_OUTBOUND_IMAGE_BYTES, MAX_OUTBOUND_FILE_BYTES, MAX_OUTBOUND_VOICE_BYTES, plainFileLinks, readOutboundFile, readOutboundImage, readOutboundVoice, splitReplySegments } from './media.js'
 import { QUOTA_NOTICE_DEFAULTS, quotaKey, quotaNoticeText, scopesOfKey, usageKey, usageWarningText, warningLevel } from './quota-notices.js'
 
+export { channelDefaultSchema, channelTableSchemas, mainTurnSchema } from './storage-spec.js'
+
+const { bindings: bindingSchema, incoming: incomingSchema, outgoing: outgoingSchema } = channelTableSchemas
+
 /** 内置的平台：官方 QQ 机器人、微信。别的平台由插件经 `registerPlatform` 登记（README“接新平台”）。 */
 export const BUILTIN_PLATFORMS = Object.freeze(['qq', 'weixin'])
-/** 平台名：小写字母开头，字母、数字、连字符。它也是绑定、凭据键里的名字，登记过就不要再改。 */
-const PLATFORM_ID = /^[a-z][a-z0-9-]*$/
 /** 内置平台对方看到的渠道名；登记的平台用登记时给的。 */
 const BUILTIN_LABELS = Object.freeze({ qq: 'QQ', weixin: '微信' })
 
@@ -35,6 +37,7 @@ const RECONNECT_WORDS = Object.freeze({ reconnecting: '已重连一次', pairing
 /** 渠道自己报的异常类别（渠道经框架核心的 core.report 报，谁来收由核心管）。 */
 export const CHANNEL_REPORTS = Object.freeze({
     down: 'channels/down',
+    incomingStuck: 'channels/incoming-stuck',
     undelivered: 'channels/undelivered',
     englishAside: 'channels/english-aside',
     replyBlocked: 'channels/reply-blocked',
@@ -66,8 +69,12 @@ export const downNoticeOf = (word, returns) => `（${word}断开了，我暂时�
 const BUSY_STALE_MS = 60 * 60_000
 /** 会话忙的时候，连发的几条从第一条算起最多等这么久就准入（照样进队，和转来的话按到达先后排）。 */
 const BUSY_MERGE_CAP_MS = 90_000
-/** 本人来信从原发到渠道收件至少隔这么久，准入时才带上这两个时刻。 */
+/** 本人来信从原发到收到至少隔这么久，准入时才带上这两个时刻。 */
 const LATE_RECEIPT_MS = 60_000
+/** 准入晚于收件这么久时用准入时刻；阈值大于连发合并上限，正常合并仍按收件时刻算。 */
+const LATE_ADMISSION_MS = 5 * 60_000
+/** 收件单个阶段等待这么久时报告当前卡点。 */
+const RECEIVE_SLOW_MS = 30_000
 
 /** 凭据域固定为 galatea-channels（JS 字符串即公开 brand 值）。 */
 const CREDENTIAL_SCOPE = 'galatea-channels'
@@ -506,226 +513,10 @@ function isCredentialValue(value) {
     return isRecord(value) && isJsonValue(value, 0)
 }
 
-/* ------------------------------------------------------------------ *
- * 持久表严格 schema（Host defineDomain 复用）
- * ------------------------------------------------------------------ */
-
-const platformSchema = z.string().regex(PLATFORM_ID)
-const nonEmpty = z.string().min(1)
-const createdAtSchema = z.number().int().nonnegative()
-
-const bindingSchema = z.object({
-    platform: platformSchema,
-    bindingId: nonEmpty,
-    accountId: nonEmpty,
-    senderId: nonEmpty,
-    conversationId: nonEmpty,
-    sessionId: nonEmpty,
-    credentialKey: nonEmpty,
-    enabled: z.boolean(),
-    // 平台自己的续收位置（例如微信的 `get_updates_buf`）：运行态不解析、不比较，只按平台给的原值存取；
-    // 跟着绑定走（重新配对、断开时随绑定一起换掉或删掉）。用不着的平台从不写它。
-    cursor: z.string().optional(),
-    createdAt: createdAtSchema,
-    // 群绑定（只有支持群的平台）：挂在这个私聊绑定上，借它的连接与凭据；会话是群解析规则或中枢的工具指定的。
-    // conversationId 是 `group:<群号>`，表里的键是 `<平台>-group-<群号>`。群名只用于显示；projectTitle 只在旧行里有（以前按项目名自动绑定时写的）。
-    ownerBindingId: nonEmpty.optional(),
-    groupName: nonEmpty.optional(),
-    projectTitle: nonEmpty.optional(),
-    // 群可以接任意会话。sessionTitle 是绑定时的会话标题（只用于显示与说明）；unboundAt 是用户明确解绑的时间
-    // （这一行 enabled 为 false，按群名自动绑定也跳过它）；gone 表示已经在群里说过“原会话不在了”。
-    sessionTitle: nonEmpty.optional(),
-    unboundAt: createdAtSchema.optional(),
-    gone: z.object({
-        sessionId: nonEmpty,
-        reason: z.enum(['archived', 'deleted']),
-        at: createdAtSchema,
-    }).strict().optional(),
-}).strict()
-
-const incomingSchema = z.object({
-    bindingId: nonEmpty,
-    platformMessageId: nonEmpty,
-    platform: platformSchema,
-    accountId: nonEmpty,
-    conversationId: nonEmpty,
-    senderId: nonEmpty,
-    fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
-    // 只有图片的消息正文为空串；准入后与图片一起置空，原件留在原生会话里。
-    text: z.string().nullable(),
-    images: z.array(z.object({ mediaType: z.enum(IMAGE_MEDIA_TYPES), data: nonEmpty }).strict()).nullable().optional(),
-    anchorKey: nonEmpty,
-    // 合并准入：首条记下同批其余原件的键与合并后正文的指纹、回复锚点；其余原件指向首条。
-    mergeKeys: z.array(nonEmpty).min(1).optional(),
-    mergedInto: nonEmpty.optional(),
-    admittedFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-    replyAnchorKey: nonEmpty.optional(),
-    // 首次准入前写下的未送达说明（接在正文后面）与它所说明的投递：重试时原样沿用，准入后把这些投递记为已告知。
-    notice: nonEmpty.optional(),
-    noticeIds: z.array(nonEmpty).min(1).optional(),
-    // forwarded：群绑定的会话已被删除或归档，这条原件已经转交中枢（正文与图片在转交行里，这里清空）。
-    state: z.enum(['queued', 'accepted', 'unknown', 'conflict', 'forwarded']),
-    requestId: nonEmpty.nullable(),
-    nativeMessageId: nonEmpty.nullable(),
-    nativeSeq: z.number().int().nonnegative().nullable(),
-    createdAt: createdAtSchema,
-    // 原件的固定发言时刻；旧行缺省时沿用首次收件 createdAt。
-    userSpokeAt: createdAtSchema.optional(),
-    // 准入时会话在跑，所以用 steer；该条可能留到下一轮，按真正处理它的那一轮记账。
-    steered: z.literal(true).optional(),
-    steerNoted: z.literal(true).optional(),
-}).strict()
-
-const receiptSchema = z.object({
-    kind: z.literal('platform-accepted'),
-    platformMessageId: nonEmpty.nullable(),
-    clientId: nonEmpty.nullable(),
-    // refIdx：平台用来指这条消息的另一个编号（QQ 官方引用时给的就是它）。
-    refIdx: nonEmpty.optional(),
-}).strict()
-
 /** 引用标记里原文留多少字：注明开头和编号就够。 */
 const QUOTE_HEAD_CHARS = 40
 /** 按文字认引用时至少要这么多字，太短的认不准。 */
 const QUOTE_MATCH_MIN_CHARS = 8
-
-const outgoingSchema = z.object({
-    bindingId: nonEmpty,
-    sessionId: nonEmpty,
-    turn: createdAtSchema,
-    endSeq: createdAtSchema,
-    sourceSeqs: z.array(createdAtSchema).min(1),
-    inputRequestIds: z.array(nonEmpty).min(1),
-    partIndex: createdAtSchema,
-    partCount: z.number().int().positive(),
-    // 图片、文件、语音片的 text 是本机路径；文字片不写 kind，与旧记录一致。
-    // wait：助手只回复了等待标记，不发送；waitUntil 到期仍无新消息时提醒助手作答。
-    kind: z.enum(['image', 'file', 'voice', 'wait']).optional(),
-    waitUntil: z.number().int().nonnegative().optional(),
-    // deferred：QQ 回复额度用完、留到对方下一条消息之后再发的片（deferredAt 为留下的时间）。
-    // push：一轮之中由 assistant_channel_send 立即发出的片。
-    deferred: z.boolean().optional(),
-    deferredAt: z.number().int().nonnegative().optional(),
-    push: z.boolean().optional(),
-    // mainTurn：中枢里没有渠道输入的一轮的回复，借对方最近一条消息的锚点发出；同一轮只记在一个渠道名下。
-    mainTurn: z.boolean().optional(),
-    // system：渠道自己发的固定说明（task 任务进度，group 绑定确认与“会话不在了”，quota 额度用完与用量提醒，
-    // stall 模型请求在等重试，或者重试用完、这一轮失败了，account 一个平台断开太久的告警（名字沿用旧的），reroute 改道的图片、文件、语音前面插的那片说明，
-    // busy 用户本人的话在会话的一轮里排久了、渠道先回的那句“收到了”），
-    // 不是绑定会话写的话：不算回答了对方的消息，不进未送达说明，经历库记为渠道提醒。
-    system: z.enum(['task', 'group', 'quota', 'stall', 'account', 'reroute', 'busy']).optional(),
-    // failedAt：这一片记为失败或结果不明的时间；reportedAt：已经告诉助手的时间（附给会话的提示在一轮正常结束、
-    // 模型确实跑过以后才算告诉了；以前是写进对方下一条输入，或立即开一轮告诉）。
-    // nextInputOnly：以前立即开一轮告诉助手、那一轮的回复也没送到时记的（防循环）；不再开轮，旧记录照读。
-    // noticeAttached：这一片写进了附给会话的渠道提示：核心那里那条提示没了，就是告诉过了（重启后靠它补认）。
-    failedAt: z.number().int().nonnegative().optional(),
-    reportedAt: z.number().int().nonnegative().optional(),
-    nextInputOnly: z.boolean().optional(),
-    noticeAttached: z.boolean().optional(),
-    // by：中途发送是谁发的（`core.caller`；语音是语音合成插件）。
-    by: z.object({ kind: nonEmpty }).passthrough().optional(),
-    // detour：这一片的渠道发不了这种内容，改经同一范围里现在能发的渠道发出；routeNote：改了发法时告诉会话的一句，
-    // 和未送达说明一起附给会话，记下 reportedAt 后不再重复。
-    detour: z.boolean().optional(),
-    routeNote: nonEmpty.optional(),
-    // reroutedTo：这一片被平台确定没发出（state 仍是 failed），改经同一范围里别的渠道发出时那条改道记录的投递编号。
-    // 送没送到看那一条；有了它就不再改道（重启后也靠它认）。
-    reroutedTo: nonEmpty.optional(),
-    // lateNote：记成结果不明、已经告诉会话“可能已经送到”以后，平台才回了确定结果（发出或没发出）：附给会话
-    // 补一句后来的结果，说过就去掉。
-    lateNote: nonEmpty.optional(),
-    // sentText：0.1.0-preview.1 的投递记录可能带着它（当时平台改写了文字就记下实际发出的那一版）。存储层按结构严格校验，
-    // 去掉这个字段，旧记录就打不开、整个渠道起不来，所以照旧收下；现在不再写，也不读。
-    sentText: z.string().optional(),
-    waitState: z.enum(['waiting', 'nudged', 'superseded', 'final']).optional(),
-    text: nonEmpty,
-    anchorKey: nonEmpty,
-    state: z.enum(['prepared', 'sending', 'sent', 'failed', 'unknown']),
-    receipt: receiptSchema.nullable(),
-    errorCode: nonEmpty.nullable(),
-    // sentAt：平台收下这一片的时刻（毫秒）：真正交给平台、平台回了接收回执时记，别的状态没有它。
-    sentAt: createdAtSchema.optional(),
-}).strict()
-
-/**
- * 渠道自有的默认渠道会话关联：只有渠道在首次配对时自己创建的那条普通会话。
- * 不再读写（私聊绑到框架核心的中枢，渠道不再自己建会话）；表和数据留着，schema 只为打开表时校验。
- *
- * 单行（键固定 `CHANNEL_DEFAULT_KEY`）。只给最小状态，不是泛化事务框架：
- * - `requested`：create **之前**就落盘的创建请求身份（预留 id + 绝对工作目录）。此时还没有
- *   可用的会话关联，也还没有发出 create；重试、close 或重启都用同一个预留 id 核对，绝不换 id。
- * - `creating`：官方 create **调用之前**落盘的“已发出”阶段。这一行的存在本身就说明结果可能
- *   已经产生：恢复时先只读核对预留 id，核对不到就保留未确认，绝不再发出第二次 create。
- * - `created`：create 已发生，`sessionId` 是官方**实际返回的 id**（可能与预留 id 不同）。
- * 不存标题、Goal 或别的模块的私有工作根。这就是唯一的当前格式：读不到当前格式就明确失败，
- * 绝不做旧格式转换，也不重新挑一条可见根。
- */
-export const channelDefaultSchema = z.object({
-    state: z.enum(['requested', 'creating', 'created']),
-    requestedSessionId: nonEmpty,
-    sessionId: nonEmpty.nullable(),
-    cwd: nonEmpty,
-    createdAt: createdAtSchema,
-}).strict()
-
-/**
- * 中枢没有渠道输入的轮的发送状态：每个中枢一条起点、每一轮一条决定，重启不丢、不重复。
- * - `from`：第一次启用默认发送时读到的会话最后序号（`seq`，空会话为 -1）。这一序号及之前结束的轮是启用前的历史，一概不发；
- *   之后不再移动（不随重启、不随内存状态变化）。
- * - `turn`：这一轮怎么办，一轮只有这一条——`held` 休息时段里攒着（`heldUntil` 是攒下时那一段休息时段结束的时刻）；`skipped` 整条写了
- *   不发标记或等待标记，不发；`sending` 已经定好渠道与锚点（`bindingId`、`anchorKey`、`inputRequestIds`），这一轮的普通片与留待片
- *   都是这一条决定下的投递，续发与补发一直按当初的锚点核对，不会换锚点再发一遍。
- */
-export const mainTurnSchema = z.discriminatedUnion('kind', [
-    // 轮末零投递已经报告：按会话、轮、结束序号、绑定持久去重，不代表投递或重发决定。
-    z.object({
-        kind: z.literal('reply-missing'),
-        sessionId: nonEmpty,
-        turn: createdAtSchema,
-        endSeq: createdAtSchema,
-        bindingId: nonEmpty,
-        at: createdAtSchema,
-    }).strict(),
-    z.object({
-        kind: z.literal('from'),
-        sessionId: nonEmpty,
-        seq: z.number().int().min(-1),
-        at: createdAtSchema,
-    }).strict(),
-    z.object({
-        kind: z.literal('turn'),
-        sessionId: nonEmpty,
-        turn: createdAtSchema,
-        endSeq: createdAtSchema,
-        state: z.enum(['held', 'skipped', 'sending']),
-        heldUntil: createdAtSchema.optional(),
-        bindingId: nonEmpty.optional(),
-        anchorKey: nonEmpty.optional(),
-        inputRequestIds: z.array(nonEmpty).min(1).optional(),
-        // 攒着时记下发送要用的：之后这一轮可能被边界换掉，从记录里再也枚举不到它，到点照样按这里发。
-        sourceSeqs: z.array(createdAtSchema).min(1).optional(),
-        files: z.array(z.string()).optional(),
-        // detached：这一轮已经不在当前记录里（落过边界），发的是这里存的，发送前不再和当前记录比。
-        detached: z.boolean().optional(),
-        // 定下要发时记下的文字（按这一轮的结果，不发、只交文件的轮为空串）；以前的记录没有，发时用这一轮的文字。
-        text: z.string().optional(),
-        at: createdAtSchema,
-    }).strict(),
-])
-
-/**
- * bindings/incoming/outgoing/channel_default/main_turns 五张表的严格 schema。
- *
- * 物理表名必须满足官方 Domain 的 `/^[a-z][a-z0-9_]*$/`（camel 键会被拒绝），
- * 因此关联表的 schema 集合 key 是 `channel_default`；模块内部变量仍沿用 camel 名。
- */
-export const channelTableSchemas = Object.freeze({
-    bindings: bindingSchema,
-    incoming: incomingSchema,
-    outgoing: outgoingSchema,
-    channel_default: channelDefaultSchema,
-    main_turns: mainTurnSchema,
-})
 
 /* ------------------------------------------------------------------ *
  * 入参校验
@@ -854,6 +645,7 @@ function normalizeOptions(options) {
     if (report !== null && typeof report !== 'function') fail('INVALID_OPTIONS', 'report 必须是函数')
     // 自查（`checkHealth`）：已绑定的平台连续几次不是"已连接"才算断开；回复没送到、又没能立即告诉会话，过多久才报。
     const downChecks = options.downChecks ?? 2
+    const staleIncomingMinutes = options.staleIncomingMinutes ?? 30
     const undeliveredGraceMs = options.undeliveredGraceMs ?? 0
     // 暂停：同一个绑定连着几片被平台确定没发出就暂停它多久；0 片表示不暂停。
     const pauseRejects = options.pauseRejects ?? 2
@@ -869,7 +661,7 @@ function normalizeOptions(options) {
     }
     if (!Number.isSafeInteger(downChecks) || downChecks < 1) fail('INVALID_OPTIONS', 'downChecks 必须是正整数')
     if (!Number.isSafeInteger(pauseRejects) || pauseRejects < 0) fail('INVALID_OPTIONS', 'pauseRejects 必须是非负整数')
-    return { platforms: normalizedPlatforms, createIngress, domain, now, sleep, random, mergeTextMs, mergeImageMs, mergeUserSet, mergeOverrideMs, mergeCapMs, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, busyNoticeMs, replyOrder, rerouteNote, pairCommitTimeoutMs, compositeDir, resolveGroup, isArchived, quotaNotices, mainTurnReplies, report, downChecks, undeliveredGraceMs, pushed, pauseRejects, pauseMs, orderStallMs, orderMaxHoldMs, pushWaitMs, pushReturnMs, log, cutRetryWakeMs, recordSteered }
+    return { platforms: normalizedPlatforms, createIngress, domain, now, sleep, random, mergeTextMs, mergeImageMs, mergeUserSet, mergeOverrideMs, mergeCapMs, waitTimeoutMs, qqRelayWindowMs, downAlarmMs, busyNoticeMs, replyOrder, rerouteNote, pairCommitTimeoutMs, compositeDir, resolveGroup, isArchived, quotaNotices, mainTurnReplies, report, downChecks, staleIncomingMinutes, undeliveredGraceMs, pushed, pauseRejects, pauseMs, orderStallMs, orderMaxHoldMs, pushWaitMs, pushReturnMs, log, cutRetryWakeMs, recordSteered }
 }
 
 function openTables(domain) {
@@ -1030,6 +822,8 @@ export async function createChannelRuntime(ctx, options) {
     let quietTimer
     /** 串行链：同一 incoming key 的接收/准入，以及同平台配对提交。 */
     const keyChains = new Map()
+    const watchedAdmissionChains = new WeakSet()
+    const receiveSlowTimers = new Set()
     /** wake 合并：一个循环内多次请求只增量再跑一轮。 */
     let reconcileRunning = false
     let reconcileRequested = false
@@ -1593,9 +1387,42 @@ export async function createChannelRuntime(ctx, options) {
                         state, listener, binding, envelope, replyContext,
                     )),
                     onCursor: next => track(persistCursor(state, listener, binding, next)),
+                    onGroupObserved: ({ platform, accountId, groupOpenid, eventType }) => track((async () => {
+                        const eventName = isNonEmptyString(eventType) ? eventType : 'unknown'
+                        let outcome = 'binding-mismatch'
+                        try {
+                            const status = await updateBindingExact('qq', binding.bindingId, current => {
+                                if (closing || state.listener !== listener || platform !== 'qq' || current.accountId !== accountId) {
+                                    outcome = 'ignored'
+                                    return current
+                                }
+                                const groups = current.observedBotGroups ?? []
+                                if (groups.includes(groupOpenid)) {
+                                    outcome = 'already-recorded'
+                                    return current
+                                }
+                                outcome = 'saved'
+                                return { ...current, observedBotGroups: [...groups, groupOpenid] }
+                            })
+                            if (status === 'gone') outcome = 'binding-gone'
+                            const persisted = outcome === 'saved' || outcome === 'already-recorded'
+                            config.log?.(`QQ 群事件观测：event=${eventName} hasGroupOpenid=true persisted=${persisted} outcome=${outcome}`)
+                        } catch (error) {
+                            const errCode = isRecord(error) && isNonEmptyString(error.code) ? error.code : (error?.name ?? 'UNKNOWN')
+                            config.log?.(`QQ 群事件观测：event=${eventName} hasGroupOpenid=true persisted=false outcome=error(${errCode})`)
+                            throw error
+                        }
+                    })()),
+                    onGroupEvent: ({ eventType, hasGroupOpenid, reason }) => {
+                        const eventName = isNonEmptyString(eventType) ? eventType : 'unknown'
+                        config.log?.(`QQ 群事件观测：event=${eventName} hasGroupOpenid=${hasGroupOpenid === true} persisted=false outcome=${reason ?? 'ignored'}`)
+                    },
                     onReady: () => markReady(state, listener),
                     onLive: up => markLive(state, listener, up),
                     onAlert: alert => noteAlert(state, listener, alert),
+                    noticeHub: ({ id, content }) => track(noticeHub(hubSessionId(), {
+                        key: `platform-notice-${state.platform}-${id}`, text: content, onBehalfOfUser: false,
+                    })),
                     signal,
                 })
                 if (!signal.aborted && !closing && state.listener === listener) {
@@ -1668,6 +1495,7 @@ export async function createChannelRuntime(ctx, options) {
             messageId: raw.messageId,
             time: raw.time,
             text: raw.text,
+            originalText: typeof raw.originalText === 'string' ? raw.originalText : raw.text,
             images: images.map(image => ({ mediaType: image.mediaType, data: image.data })),
             ...isRecord(raw.quote) ? { quote: raw.quote } : {},
         }
@@ -1701,12 +1529,12 @@ export async function createChannelRuntime(ctx, options) {
             return flat.length > QUOTE_HEAD_CHARS ? `${flat.slice(0, QUOTE_HEAD_CHARS)}…` : flat
         }
         const row = findQuoted(quote, sessionId)
-        if (row !== null) {
+        if (row !== null && row.system !== 'program') {
             const what = row.kind === undefined ? head(row.text) : `一个${row.kind === 'image' ? '图片' : '文件'}`
             return `〔引用你发的：${what}，全文见 dsh:${row.sessionId}:${row.sourceSeqs.at(-1)}〕`
         }
         const label = isNonEmptyString(quote.label) ? ` ${quote.label}` : ''
-        if (isNonEmptyString(quote.text)) return `〔引用${label}：${head(quote.text)}〕`
+        if (isNonEmptyString(quote.text)) return `〔引用${label}：${row?.system === 'program' ? quote.text : head(quote.text)}〕`
         if (quote.image !== undefined && quote.image !== null) return `〔引用了一张图片${isNonEmptyString(quote.image) ? `（${quote.image}）` : ''}〕`
         return '〔引用了一条消息〕'
     }
@@ -1737,7 +1565,42 @@ export async function createChannelRuntime(ctx, options) {
         return anchor
     }
 
+    function receiveTiming(platform, key, startedAt) {
+        let timer
+        let slowStage
+        function clear() {
+            clearTimeout(timer)
+            receiveSlowTimers.delete(timer)
+        }
+        return {
+            stage(stage) {
+                clear()
+                if (closing || slowStage !== undefined) return
+                timer = setTimeout(() => {
+                    receiveSlowTimers.delete(timer)
+                    slowStage = stage
+                    host.core.report?.('channels/receive-slow', {
+                        text: `${platform} 收件 ${key} 在「${stage}」已等待 30 秒`,
+                        data: { platform, key, stage },
+                    })
+                }, RECEIVE_SLOW_MS)
+                timer.unref?.()
+                receiveSlowTimers.add(timer)
+            },
+            finish() {
+                clear()
+                if (slowStage === undefined) return
+                const elapsedMs = Date.now() - startedAt
+                host.core.report?.('channels/receive-slow', {
+                    text: `${platform} 收件 ${key} 已结束，总耗时 ${elapsedMs} 毫秒`,
+                    data: { platform, key, stage: slowStage, elapsedMs },
+                })
+            },
+        }
+    }
+
     async function receiveMessage(state, listener, binding, envelope, replyContext) {
+        const startedAt = Date.now()
         if (closing) fail('RUNTIME_CLOSED', '渠道运行态已关闭，拒绝新输入')
         const owner = readBinding(state.platform)
         if (owner === null
@@ -1767,7 +1630,16 @@ export async function createChannelRuntime(ctx, options) {
         // 认重推按平台给的原话：引用那一行是按当时的投递记录写的，同一条重推时可能不一样，不算不同的消息。
         const fingerprint = fingerprintOf(message.text)
         const key = incomingKeyOf(current.bindingId, message.messageId)
-        return serialize(key, async () => {
+        if (tables.incoming.get(key) !== undefined) {
+            const row = readIncoming(key)
+            if (row !== null && row.fingerprint === fingerprint && row.state !== 'conflict') {
+                return { status: RECEIVE.DUPLICATE }
+            }
+        }
+        const timing = receiveTiming(current.platform, key, startedAt)
+        let userSpokeAt
+        const persist = async () => {
+            timing.stage('查行')
             const existing = tables.incoming.get(key)
             if (existing !== undefined) {
                 const row = readIncoming(key)
@@ -1781,18 +1653,22 @@ export async function createChannelRuntime(ctx, options) {
                 // 任何不同正文命中都要持久标冲突：已准入的行保留真实 native 引用与原
                 // text（accepted 的 null 也保留），只让它不再参与这一身份的回复。
                 if (row.state !== 'conflict') {
+                    timing.stage('写原件')
                     await putIncoming(key, { ...row, state: 'conflict' })
                 }
                 return { status: RECEIVE.CONFLICT }
             }
             const anchorKey = anchorCredentialKey(current.bindingId, message.messageId)
             // 只写一次：进会话的正文从这里定下来，准入时按它核对（`admittedFingerprint`）。
-            let text = message.text
+            const toTeam = isGroupBinding(current) && !relayedInput(message.messageId)
+                && teamGroupInbound(current.sessionId)
+            let text = toTeam && message.originalText !== '' ? message.originalText : message.text
             if (message.quote !== undefined) {
                 const line = quoteLine(message.quote, current.sessionId)
                 text = text === '' ? line : `${line}\n${text}`
             }
             // 先持久锚点凭据，再持久 incoming：两者成功后才 resolve 给平台。
+            timing.stage('写凭据')
             await writeGrant(anchorKey, {
                 bindingId: current.bindingId,
                 platform: current.platform,
@@ -1801,7 +1677,9 @@ export async function createChannelRuntime(ctx, options) {
                 anchor,
             })
             const receivedAt = config.now()
-            const userSpokeAt = Number.isSafeInteger(message.time) && message.time >= 0 && message.time <= receivedAt ? message.time : receivedAt
+            const platformSpokeAt = Number.isSafeInteger(message.time) && message.time >= 0 ? Math.min(message.time, receivedAt) : undefined
+            userSpokeAt = platformSpokeAt ?? receivedAt
+            timing.stage('写原件')
             await putIncoming(key, {
                 bindingId: current.bindingId,
                 platformMessageId: message.messageId,
@@ -1810,8 +1688,11 @@ export async function createChannelRuntime(ctx, options) {
                 conversationId: current.conversationId,
                 senderId: current.senderId,
                 fingerprint,
-                ...text === message.text ? {} : { admittedFingerprint: fingerprintOf(text) },
+                ...!toTeam && text !== message.text ? { admittedFingerprint: fingerprintOf(text) } : {},
                 text,
+                ...isGroupBinding(current) && current.platform === 'qq-account'
+                    && !toTeam && teamGroupReplies(current.sessionId)
+                    ? { groupOriginalText: message.originalText, groupOriginalSpokeAt: platformSpokeAt } : {},
                 ...message.images.length === 0 ? {} : { images: message.images },
                 anchorKey,
                 state: 'queued',
@@ -1821,17 +1702,35 @@ export async function createChannelRuntime(ctx, options) {
                 createdAt: receivedAt,
                 userSpokeAt,
             })
+            return { status: RECEIVE.PERSISTED }
+        }
+        async function recordUserSpoke() {
+            timing.stage('userSpoke')
             try {
                 await host.core.provenance.userSpoke({ at: userSpokeAt, entry: current.platform,
                     original: { sessionId: current.sessionId, incomingKey: key } })
             } catch (error) {
                 // 原件已经收下，不因独立的活动事实写入失败而拒收或卡住准入。
                 host.core.report?.('channels/user-spoke-write-failed', { sessionId: current.sessionId, text: describeError(error) })
+            } finally {
+                timing.finish()
+                requestWakeSafely()
             }
-            // 平台在这之后才推进续收位置（微信）或回确认（例如经手机转发的平台）；这里只请求一次合并对账。
+        }
+        timing.stage('等锁')
+        let result
+        try {
+            result = await serialize(key, persist)
+        } finally {
+            if (result?.status !== RECEIVE.PERSISTED) timing.finish()
+        }
+        // 原件已持久，平台可确认。马上唤醒一次，对账按合并安静期排上准入，不等发言记录；
+        // 发言记录在锁外完成，落定后再唤醒一次。
+        if (result.status === RECEIVE.PERSISTED) {
             requestWakeSafely()
-            return { status: RECEIVE.PERSISTED }
-        })
+            void recordUserSpoke()
+        }
+        return result
     }
 
     /**
@@ -1927,20 +1826,25 @@ export async function createChannelRuntime(ctx, options) {
 
     /**
      * 渠道自己给中枢的通知：经核心的入口放进会话，同一个键只放一次。
-     * 都是用户刚在群里说了话引起的，回复按"代用户"对待（休息时段里也立即发到手机）。
+     * 本人来信引起的通知默认按代用户回复，平台通知可关闭此标记。
      * @returns 核心 deliver 的结果；交不出时为 `{status:'unavailable'}`，不抛错。
      */
-    async function noticeHub(sessionId, { key, text, images, speaker = CHANNEL_SPEAKER, via }) {
+    async function noticeHub(sessionId, { key, text, images, speaker = CHANNEL_SPEAKER, via, onBehalfOfUser = true }) {
+        if (sessionId === null) return { status: 'unavailable', reason: '没有中枢会话' }
         try {
-            return await host.core.deliver(sessionId, {
+            const delivery = {
                 key,
                 text,
-                ...images === undefined || images.length === 0 ? {} : { images },
                 source: { kind: CHANNEL_NOTICE_SOURCE },
                 speaker,
                 ...via === undefined ? {} : { via },
-                reply: { onBehalfOfUser: true },
-            })
+                ...onBehalfOfUser ? { reply: { onBehalfOfUser: true } } : {},
+            }
+            const result = await host.core.deliver(sessionId, images?.length > 0 ? { ...delivery, images } : delivery)
+            if (result.status === 'unavailable' && result.cause === 'image-admission') {
+                return await host.core.deliver(sessionId, { ...delivery, text: `${text}\n\n（原消息的图片未能转交：${result.reason}）` })
+            }
+            return result
         } catch (error) {
             return { status: 'unavailable', reason: describeError(error) }
         }
@@ -2088,6 +1992,93 @@ export async function createChannelRuntime(ctx, options) {
     /** 渠道自己发进群的一片：投递身份由群绑定、说明键与片序号决定。 */
     function systemDeliveryIdOf(bindingId, key, partIndex) {
         return `delivery-${sha256(JSON.stringify([SYSTEM_DELIVERY_DOMAIN, bindingId, key, partIndex]))}`
+    }
+
+    function programGroupBinding(groupId, sessionId) {
+        const binding = readBindingAt(groupBindingKey('qq-account', `${GROUP_PREFIX}${groupId}`))
+        return binding !== null && binding.sessionId === sessionId && bindingActive(binding) ? binding : null
+    }
+
+    function observedBotGroups() {
+        return [...readBinding('qq')?.observedBotGroups ?? []]
+    }
+
+    /** 每片沿用原投递身份，只有结果不明的片另记一次补发。 */
+    async function sendProgramGroup({ target, text, deliveryKey, fallback = false, retry = false }) {
+        return track(serialize(`program-group:${deliveryKey}`, async () => {
+            if (closing) return { status: 'unavailable' }
+            const parts = splitReplyText(text, REPLY_CHUNK_LIMIT)
+            const bot = target.platform === 'qq'
+            const state = stateOf(target.platform)
+            const deliveryIds = parts.map((_, index) => systemDeliveryIdOf('program', deliveryKey, index))
+            const originals = deliveryIds.map(readOutgoing)
+            const retryIds = parts.map((_, index) => systemDeliveryIdOf('program', `${deliveryKey}-retry`, index))
+            const retries = retry ? retryIds.map(readOutgoing) : []
+            const previous = originals.map((row, index) => {
+                const resent = retries[index]
+                if (row?.state === 'sent' && (resent?.state !== 'sent' || row.sentAt <= resent.sentAt)) return row
+                return resent ?? row
+            })
+            const uncertain = previous.findIndex(row => row?.state === 'unknown' || row?.state === 'sending')
+            if (uncertain !== -1 && (!retry || retries.some(Boolean))) return { status: 'unknown' }
+            if (previous.some((row, index) => row?.state === 'failed' && retries[index] === row)) return { status: 'unknown' }
+            if (previous.some(row => row?.state === 'failed' && !(fallback && row.programPlatform === 'qq'))) return { status: 'failed' }
+            if (parts.length === 0) return { status: 'failed' }
+            let sentAt = previous.reduce((latest, row) => Math.max(latest, row?.sentAt ?? 0), 0) || undefined
+            if (previous.every(row => row?.state === 'sent')) return { status: 'sent', sentAt }
+            if (bot && previous.some(row => row?.programPlatform === 'qq-account')) return { status: 'failed' }
+            const owner = bot ? readBinding('qq') : null
+            const binding = bot ? owner : programGroupBinding(target.groupId, target.sessionId)
+            if (!bot && binding !== null && !hasReadyListener(state, binding)) return { status: 'unavailable' }
+            if (binding === null || (bot && (!bindingActive(binding) || !hasReadyListener(state, binding)
+                || typeof config.platforms.qq?.sendGroup !== 'function' || !observedBotGroups().includes(target.groupOpenid)))) {
+                return { status: uncertain === -1 && !retries.some(row => row?.state === 'prepared') ? 'failed' : 'unknown' }
+            }
+            const peer = bot ? { ...binding, conversationId: `bot-group:${target.groupOpenid}` } : binding
+            const anchorKey = bot ? binding.credentialKey : anchorCredentialKey(binding.bindingId, `${SYSTEM_ANCHOR_ID}:${binding.conversationId}`)
+            if (!bot && await readAnchor(binding, anchorKey) === null) {
+                await writeGrant(anchorKey, {
+                    bindingId: binding.bindingId,
+                    platform: binding.platform,
+                    conversationId: binding.conversationId,
+                    platformMessageId: SYSTEM_ANCHOR_ID,
+                    anchor: { groupId: target.groupId },
+                })
+            }
+            const status = await inPeerBatch(peer, `program:${deliveryKey}`, '程序群发', async order => {
+                const endSeq = config.now()
+                for (let index = 0; index < parts.length; index += 1) {
+                    if (previous[index]?.state === 'sent') continue
+                    if (closing) return 'unavailable'
+                    const retryPart = index === uncertain || retries[index] != null
+                    const id = retryPart ? retryIds[index] : deliveryIds[index]
+                    const prepared = {
+                        bindingId: binding.bindingId,
+                        sessionId: binding.sessionId,
+                        turn: 0,
+                        endSeq,
+                        sourceSeqs: [0],
+                        inputRequestIds: [`${SYSTEM_ANCHOR_ID}:${deliveryKey}`],
+                        anchorKey,
+                        partIndex: index,
+                        partCount: parts.length,
+                        text: parts[index],
+                        state: 'prepared',
+                        receipt: null,
+                        errorCode: null,
+                        system: 'program',
+                        programPlatform: target.platform,
+                    }
+                    await putOutgoing(id, prepared)
+                    const outcome = await sendPrepared(state, binding, null, id, prepared, { order, groupOpenid: bot ? target.groupOpenid : undefined })
+                    if (outcome === 'unavailable' || outcome === 'unknown') return outcome
+                    if (outcome !== 'sent') return retryPart ? 'unknown' : 'failed'
+                    sentAt = Math.max(sentAt ?? 0, readOutgoing(id).sentAt)
+                }
+                return 'sent'
+            })
+            return status === 'sent' ? { status, sentAt } : { status }
+        }))
     }
 
     /**
@@ -2407,6 +2398,7 @@ export async function createChannelRuntime(ctx, options) {
             const { gone, ...rest } = current
             return { ...rest, enabled: false, unboundAt: at }
         })
+        resolveStaleIncoming(group.bindingId, group)
         await closeIngress(group.bindingId)
         await supersedeWaits(group.bindingId, group.sessionId)
         const dropped = readIncomingRows().filter(row => row.bindingId === group.bindingId && row.state === 'queued'
@@ -2433,7 +2425,7 @@ export async function createChannelRuntime(ctx, options) {
 
     /**
      * 把一个群接到一个会话（新建、或原地改绑），见 。调用者：中枢任何群；接着群的会话只动自己的群；
-     * 没接群的会话只能把群接到自己。目标不能是中枢、任务会话、子代理、打不开或已归档的会话；
+     * 没接群的会话只能把群接到自己。目标不能是中枢、值班会话、任务会话、子代理、打不开或已归档的会话；
      * 一个会话只接一个群，目标已接别的群时要 `replace` 才先解绑那个群。
      * @param {{ caller: string, group?: string, sessionId: string, sessionTitle?: string, replace?: boolean }} request
      */
@@ -2454,6 +2446,7 @@ export async function createChannelRuntime(ctx, options) {
         if (entry === undefined) return { status: 'refused', reason: 'GROUP_UNKNOWN', candidates: [] }
         if (sessionId.startsWith(TASK_SESSION_PREFIX)) return { status: 'refused', reason: 'SESSION_TASK' }
         if (hubSessions().has(sessionId)) return { status: 'refused', reason: 'SESSION_MAIN' }
+        if (host.core.sessions.isStoredDuty?.(sessionId)) return { status: 'refused', reason: 'SESSION_DUTY' }
         if (await observeOwnedSession(sessionId) === null) return { status: 'refused', reason: 'SESSION_UNKNOWN' }
         if (config.isArchived !== null && await Promise.resolve(config.isArchived(sessionId)).catch(() => false) === true) {
             return { status: 'refused', reason: 'SESSION_ARCHIVED' }
@@ -2714,9 +2707,10 @@ export async function createChannelRuntime(ctx, options) {
             if (as === 'hub' && !config.mainTurnReplies) continue
             if (scope === null || scope.has(sessionId)) deliverMainTurns(sessionId, as)
         }
+        if (staleIncomingReported?.size > 0) checkStaleIncoming()
     }
 
-    /** 同一 incoming key 的冲突落盘：只改仍处于 pending 的原件，不覆盖已建立的原生引用。 */
+    /** 冲突或确定的图片拒收用现有 conflict 状态终止，只改仍待准入的原件。 */
     async function markConflict(key) {
         const latest = readIncoming(key)
         if (latest === null) return
@@ -2724,12 +2718,27 @@ export async function createChannelRuntime(ctx, options) {
         await putIncoming(key, { ...latest, state: 'conflict' })
     }
 
+    // 以前接在正文里的说明：准入了就算说过（旧原件才有 noticeIds）。
+    async function markInputNoticesReported(row) {
+        for (const deliveryId of row.noticeIds ?? []) {
+            const stored = readOutgoing(deliveryId)
+            if (stored === null) continue
+            // 后来的结果写进了这段说明才算说过（说明在准入前就定下了，之后才到的结果留给下一条输入）。
+            if (stored.lateNote !== undefined && row.notice?.includes(stored.lateNote)) {
+                const { lateNote: _told, ...rest } = stored
+                await putOutgoing(deliveryId, { ...rest, reportedAt: stored.reportedAt ?? config.now() })
+            } else if (stored.reportedAt === undefined) {
+                await putOutgoing(deliveryId, { ...stored, reportedAt: config.now() })
+            }
+        }
+    }
+
     /**
      * 准入一条 pending 原件。与 receive 共用同一 key 锁：入锁后重读，await 之后再重读，
      * 绝不用旧快照覆盖并发写入的 conflict 或新 native 引用。
      */
-    async function admitOne(state, binding, ingress, key) {
-        let row = readIncoming(key)
+    async function admitOne(state, binding, key) {
+        const row = readIncoming(key)
         if (row === null) return 'skipped'
         if (row.bindingId !== binding.bindingId) return 'skipped'
         if (row.state !== 'queued' && row.state !== 'unknown') return 'skipped'
@@ -2742,16 +2751,69 @@ export async function createChannelRuntime(ctx, options) {
         }
         // 没有保留原件就无法核对原生来源，保持原状态等待人工确认。
         if (members.some(member => member.text === null)) return 'skipped'
-        // 给会话的渠道提示改走核心的附提醒，不再接在对方的话后面。以前已经接上说明、
-        // 结果不明的旧原件重试时照接，正文要和第一次一样才对得上会话里的原件。
-        const body = members.length === 1 ? row.text : members.map(member => member.text).filter(part => part.trim() !== '').join('\n')
-        const text = row.notice === undefined ? body : body.trim() === '' ? row.notice : `${body}\n\n${row.notice}`
-        const images = members.flatMap(member => member.images ?? [])
         // 请求号前缀分开用户本人的和渠道代为放进来的：一组里有一条是代为放进来的，整组都不算用户本人说的；
         // 已经准入过、记着请求号的（结果不明重试），沿用原来的前缀，才对得上会话里已有的原件。
         const relayed = row.requestId !== null
             ? row.requestId.startsWith(CHANNEL_RELAY_PREFIX)
             : members.some(member => relayedInput(member.platformMessageId))
+        // 已经尝试向原会话准入的 unknown 原件继续用原请求核对，避免切换入口时把同一组消息交到两个地方。
+        const groupId = row.state === 'queued' && !relayed && isGroupBinding(binding)
+            ? binding.conversationId.slice(GROUP_PREFIX.length) : null
+        const toTeam = groupId !== null && teamGroupInbound(binding.sessionId)
+        // 给会话的渠道提示改走核心的附提醒，不再接在对方的话后面。以前已经接上说明、
+        // 结果不明的旧原件重试时照接，正文要和第一次一样才对得上会话里的原件。
+        const body = members.length === 1 ? row.text : members.map(member => member.text)
+            .filter(part => (toTeam ? part : part.trim()) !== '').join('\n')
+        const text = row.notice === undefined ? body : body.trim() === '' ? row.notice : `${body}\n\n${row.notice}`
+        const images = members.flatMap(member => member.images ?? [])
+        const admissionFingerprint = incomingFingerprintOf({ ...row, text, imageCount: images.length })
+        const spokeAt = row.userSpokeAt ?? row.createdAt
+        const admittedAt = config.now()
+        const receivedAt = admittedAt - row.createdAt >= LATE_ADMISSION_MS ? admittedAt : row.createdAt
+        if (toTeam) {
+            // 相同首条身份的重试必须带上相同正文。单条一旦交过团队，就单独重试，避免带入后来到的原件。
+            if (row.mergeKeys === undefined && row.admittedFingerprint === undefined) {
+                await putIncoming(key, { ...row, admittedFingerprint: admissionFingerprint })
+            }
+            let result
+            try {
+                result = await options.admitTeamGroupMessage?.({
+                    groupId,
+                    bindingId: binding.bindingId,
+                    platformMessageId: row.platformMessageId,
+                    text,
+                    images,
+                    spokeAt,
+                    receivedAt,
+                })
+            } catch {
+                return 'failed'
+            }
+            if (result?.status !== 'accepted') return 'failed'
+
+            const latest = readIncoming(key)
+            if (latest?.state === 'conflict') return 'conflict'
+            if (latest?.state !== 'queued' || latest.fingerprint !== row.fingerprint) return 'skipped'
+            await markInputNoticesReported(latest)
+            for (const inputKey of [key, ...row.mergeKeys ?? []]) {
+                const input = readIncoming(inputKey)
+                if (input?.state !== 'queued') continue
+                await putIncoming(inputKey, {
+                    ...input,
+                    state: 'forwarded',
+                    text: null,
+                    ...input.images === undefined ? {} : { images: null },
+                })
+            }
+            return 'accepted'
+        }
+        let ingress
+        try {
+            ingress = getIngress(binding)
+        } catch {
+            state.errorCode = 'INGRESS_UNAVAILABLE'
+            return 'failed'
+        }
         // 准入之前先看会话在不在跑：真实上游常常在 `ingress.admit` 还没返回时就把这一轮开起来（`turn/start` 先到），
         // 准入之后再看，会话空闲时说的第一句也会被当成“排在后面”。
         const busyBefore = await busyTurnOf(binding.sessionId)
@@ -2759,8 +2821,8 @@ export async function createChannelRuntime(ctx, options) {
         // 渠道代为放进来的话不是用户本人说的，照旧排成新的一轮；结果不明后重试的那条可能早被某一轮领走了，也排队（上游按请求号去重）。
         const steer = !relayed && busyBefore !== undefined && row.requestId === null
         const origin = originOf(binding, relayed, labelOf(binding.platform))
-        if (!relayed && row.userSpokeAt !== undefined && row.createdAt - row.userSpokeAt >= LATE_RECEIPT_MS) {
-            Object.assign(origin, { spokeAt: row.userSpokeAt, receivedAt: row.createdAt })
+        if (!relayed && receivedAt - spokeAt >= LATE_RECEIPT_MS) {
+            Object.assign(origin, { spokeAt, receivedAt })
         }
         let result
         try {
@@ -2787,6 +2849,21 @@ export async function createChannelRuntime(ctx, options) {
                 for (const memberKey of row.mergeKeys ?? []) await markConflict(memberKey)
                 return 'conflict'
             }
+            if (code === 'ATTACHMENT_INVALID') {
+                // 确定未准入：全批用已有的终止状态落盘，后续原件继续准入。
+                await markConflict(key)
+                for (const memberKey of row.mergeKeys ?? []) await markConflict(memberKey)
+                const reason = describeError(error)
+                const notice = body.trim() === ''
+                    ? `刚才的图片未能送达：${reason}；请检查图片或分批重发。`
+                    : `刚才这一批消息（含文字和图片）未能送达：${reason}；请调整图片后连同文字一起重发。`
+                track(sendSystem(binding, notice, {
+                    key: `attachment-invalid-${row.platformMessageId}`,
+                    system: 'stall',
+                    anchor: members.at(-1).anchorKey,
+                })).catch(() => {})
+                return 'rejected'
+            }
             state.errorCode = code
             return 'failed'
         }
@@ -2807,26 +2884,16 @@ export async function createChannelRuntime(ctx, options) {
             }
             // 真实 producer 交付后才写 native 引用；正文置空，原文留在原生会话里。
             const native = { requestId: result.requestId, nativeMessageId: result.messageId, nativeSeq: result.seq }
-            const merged = members.length === 1 && row.notice === undefined ? {} : {
-                // 准入正文（合并的、或接了未送达说明的）的指纹用于回复归属核对；合并时回复锚定本组最后一条。
-                admittedFingerprint: incomingFingerprintOf({
-                    platform: latest.platform,
-                    accountId: latest.accountId,
-                    conversationId: latest.conversationId,
-                    senderId: latest.senderId,
-                    platformMessageId: latest.platformMessageId,
-                    text,
-                    imageCount: images.length,
-                }),
-                ...members.length === 1 ? {} : { replyAnchorKey: members[members.length - 1].anchorKey },
-            }
             await putIncoming(key, {
                 ...latest,
                 state: 'accepted',
                 text: null,
                 ...latest.images === undefined ? {} : { images: null },
                 ...native,
-                ...merged,
+                // 准入正文的指纹用于回复归属核对；合并时回复锚定本组最后一条。
+                ...admissionFingerprint !== latest.fingerprint || members.length > 1 || row.notice !== undefined
+                    ? { admittedFingerprint: admissionFingerprint } : {},
+                ...members.length === 1 ? {} : { replyAnchorKey: members[members.length - 1].anchorKey },
                 ...steer ? { steered: true } : {},
             })
             for (const memberKey of row.mergeKeys ?? []) {
@@ -2840,18 +2907,7 @@ export async function createChannelRuntime(ctx, options) {
                     ...native,
                 })
             }
-            // 以前接在正文里的说明：准入了就算说过（旧原件才有 noticeIds）。
-            for (const deliveryId of latest.noticeIds ?? []) {
-                const stored = readOutgoing(deliveryId)
-                if (stored === null) continue
-                // 后来的结果写进了这段说明才算说过（说明在准入前就定下了，之后才到的结果留给下一条输入）。
-                if (stored.lateNote !== undefined && latest.notice?.includes(stored.lateNote)) {
-                    const { lateNote: _told, ...rest } = stored
-                    await putOutgoing(deliveryId, { ...rest, reportedAt: stored.reportedAt ?? config.now() })
-                } else if (stored.reportedAt === undefined) {
-                    await putOutgoing(deliveryId, { ...stored, reportedAt: config.now() })
-                }
-            }
+            await markInputNoticesReported(latest)
             // 会话在准入前就在这一轮里、准入后还是同一轮：用户本人的话插进了这一轮，记下这次等待，排久了还没被
             // 领走（比如这一轮一直没到下一步）渠道自己回用户一句“收到了”。渠道代为放进来的话不是用户本人的话，不记；
             // 结果不明后重试的那条可能早被某一轮领走了，也不记。
@@ -3059,6 +3115,40 @@ export async function createChannelRuntime(ctx, options) {
         }
     }
 
+    /** 从本轮实际领走的输入找对应原件，合并的各条仍可分别取原话。 */
+    async function groupDecisionInput({ sessionId, groupId, quote }) {
+        const binding = programGroupBinding(groupId, sessionId)
+        if (binding === null) return null
+        const events = await sessionEvents(sessionId)
+        if (events === null || programGroupBinding(groupId, sessionId)?.bindingId !== binding.bindingId) return null
+        const inputs = new Map()
+        let open = false
+        for (const { type, data } of events) {
+            if (type === 'turn/start' || type === 'turn/end') {
+                open = type === 'turn/start'
+                inputs.clear()
+            } else if (open && type === 'user/message' && data?.source?.kind === 'user'
+                && host.core.provenance.resolve(data).speaker.kind === 'user') {
+                inputs.set(data.source.rpcId, data.id)
+            }
+        }
+        if (inputs.size === 0) return null
+        for (const row of readIncomingRows()) {
+            if (row.bindingId !== binding.bindingId || row.senderId !== binding.senderId || row.conversationId !== binding.conversationId
+                || !isNonEmptyString(quote) || row.groupOriginalText !== quote || row.state === 'conflict' || row.state === 'forwarded') continue
+            const lead = row.mergedInto === undefined ? row : readIncoming(row.mergedInto)
+            if (lead === null || lead.state === 'conflict' || lead.state === 'forwarded') continue
+            const requestId = computeRequestId(binding, lead.platformMessageId, false)
+            if (!inputs.has(requestId) || (lead.nativeMessageId !== null && inputs.get(requestId) !== lead.nativeMessageId)) continue
+            return {
+                quote: row.groupOriginalText,
+                spokeAt: row.groupOriginalSpokeAt,
+                source: `QQ 群 ${groupId} 消息 ${row.platformMessageId}，${new Date(row.userSpokeAt ?? row.createdAt).toISOString()}`,
+            }
+        }
+        return null
+    }
+
     /** 一轮里排着的这条消息的说明键：同一轮里用户连发几条，只回一句“收到了”。 */
     function busyNoticeKeyOf(wait) {
         return `busy-${wait.binding.bindingId}-${wait.busySince}`
@@ -3114,10 +3204,26 @@ export async function createChannelRuntime(ctx, options) {
         busyTimer.unref?.()
     }
 
+    const channelReply = { to: 'exit' }
+
+    function queuedBySession() {
+        const bindings = new Map()
+        for (const [, raw] of readEntries(tables.bindings)) {
+            const parsed = parseBinding(raw)
+            if (parsed.success && bindingActive(parsed.data)) bindings.set(parsed.data.bindingId, parsed.data.sessionId)
+        }
+        const counts = new Map()
+        for (const row of readIncomingRows()) {
+            const sessionId = bindings.get(row.bindingId)
+            if (row.state === 'queued' && sessionId !== undefined) counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1)
+        }
+        return counts
+    }
+
     /** queued/unknown 的原件按同一平台消息身份重新核对，绝不生成新身份。 */
     async function admitQueued(state, binding) {
-        // 排空中先不准入：原件保持 queued，和“没有中枢时先留在渠道里”是同一个状态，排空结束或重启后再按先后准入。
-        if (host.core.drain.active === true) return
+        // 目标还在补交时保留 queued 原件，释放后沿用平台消息身份重新准入。
+        if (host.core.drain.blocks(binding.sessionId, channelReply)) return
         const pending = readIncomingRows()
             .filter(row => row.bindingId === binding.bindingId)
             .filter(row => row.state === 'queued' || row.state === 'unknown')
@@ -3126,8 +3232,23 @@ export async function createChannelRuntime(ctx, options) {
             .sort((left, right) => left.createdAt - right.createdAt
                 || (left.platformMessageId < right.platformMessageId ? -1 : 1))
         if (pending.length === 0) return
+        // 保持绑定内的准入顺序，分组前也要检查已经并入首条的原件。
+        for (const row of pending) {
+            const keys = [incomingKeyOf(row.bindingId, row.platformMessageId), ...row.mergeKeys ?? []]
+            for (const key of keys) {
+                const chain = keyChains.get(key)
+                if (chain === undefined) continue
+                if (!watchedAdmissionChains.has(chain)) {
+                    watchedAdmissionChains.add(chain)
+                    void chain.then(() => requestWakeSafely())
+                }
+                return
+            }
+        }
         // 新到、尚未分组的原件等安静一段时间再一起准入；已分组或待核对的照常继续。
-        const fresh = pending.filter(row => row.state === 'queued' && row.mergeKeys === undefined)
+        const teamInbound = isGroupBinding(binding) && teamGroupInbound(binding.sessionId)
+        const fresh = pending.filter(row => row.state === 'queued' && row.mergeKeys === undefined
+            && !(teamInbound && !relayedInput(row.platformMessageId) && row.admittedFingerprint !== undefined))
         let ready = pending.filter(row => !fresh.includes(row))
         // 会话正在一轮里也照常准入，进上游同一条队，和别的会话转来的话按到达的先后排：以前忙时一直扣到这一轮结束，
         // 中枢被转来的话接连占着时，用户的话会被压到它闲下来（压过半小时以上）。忙的时候连发的几条照样合成一条，
@@ -3143,17 +3264,10 @@ export async function createChannelRuntime(ctx, options) {
             }
         }
         if (ready.length === 0) return
-        let ingress
-        try {
-            ingress = getIngress(binding)
-        } catch {
-            state.errorCode = 'INGRESS_UNAVAILABLE'
-            return
-        }
         for (const row of ready) {
             if (closing) return
             const key = incomingKeyOf(row.bindingId, row.platformMessageId)
-            const outcome = await serialize(key, () => admitOne(state, binding, ingress, key))
+            const outcome = await serialize(key, () => admitOne(state, binding, key))
             if (outcome === 'conflict') {
                 state.errorCode = 'INPUT_CONFLICT'
                 return
@@ -3298,7 +3412,7 @@ export async function createChannelRuntime(ctx, options) {
             }
             if (!Array.isArray(observation.events)) return null
             const cursor = observation.cursor
-            if (!Number.isSafeInteger(cursor) || cursor < 0) {
+            if (!Number.isSafeInteger(cursor) || cursor < -1) {
                 return null
             }
             let surface
@@ -3312,8 +3426,9 @@ export async function createChannelRuntime(ctx, options) {
                 return null
             }
             if (!Array.isArray(surface.events)) return null
-            // surface 必须恰好停在同一 cut，否则不生成也不发送。
-            if (surface.capturedThroughSeq !== cursor) {
+            // 空日志在 observation 里是 -1，在 surface 里是 null；两份读取仍须停在同一位置。
+            const capturedThroughSeq = surface.capturedThroughSeq === null ? -1 : surface.capturedThroughSeq
+            if (capturedThroughSeq !== cursor) {
                 return null
             }
             const persistence = await confirmPersistence(observation)
@@ -3654,6 +3769,10 @@ export async function createChannelRuntime(ctx, options) {
 
     /** 未调用平台发送的确定事实：记 failed（notSent），不伪报 unknown。 */
     async function markNotSent(deliveryId, prepared, code) {
+        if (prepared.system === 'program' && closing) {
+            await putOutgoing(deliveryId, prepared)
+            return 'unavailable'
+        }
         await putOutgoing(deliveryId, {
             ...prepared,
             state: 'failed',
@@ -3672,20 +3791,33 @@ export async function createChannelRuntime(ctx, options) {
      * @returns `sent`；`rejected` 是调了平台、平台确定没发出（只对它改道、计数）；`failed` 是渠道自己在发之前拦下的
      *   （markNotSent）；`unknown` 是可能已经发出；`paused` 见上。
      */
-    async function sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield = false, order = null, firstSend = batch?.firstSend } = {}) {
+    async function sendPrepared(state, binding, batch, deliveryId, prepared, { mayYield = false, order = null, firstSend = batch?.firstSend, groupOpenid } = {}) {
         const platform = config.platforms[binding.platform]
         const yields = () => mayYield && pausedNow(binding) && pickCarrier(binding, prepared.kind ?? 'text') !== null
+        const markUnauthorized = async () => {
+            if (prepared.system === 'program' && binding.platform === 'qq-account') {
+                const current = readBindingAt(bindingKeyOf(binding))
+                if (current?.bindingId === binding.bindingId && current.sessionId === binding.sessionId
+                    && bindingActive(current) && !hasReadyListener(state, current)) {
+                    await putOutgoing(deliveryId, prepared)
+                    return 'unavailable'
+                }
+            }
+            return markNotSent(deliveryId, prepared, 'BINDING_STALE')
+        }
         if (platform === undefined) return markNotSent(deliveryId, prepared, 'PLATFORM_UNAVAILABLE')
-        const peerKey = `${binding.platform}\u0000${binding.conversationId}`
         const own = order ?? soloPeerBatch(binding, deliveryId)
+        const peerKey = own.peerKey
         const piece = async () => {
             // 进入 peer 队列后重新取凭据与锚点（不缓存旧授权）。
             const credential = await readAccountCredential(binding)
             if (credential === null) return markNotSent(deliveryId, prepared, 'CREDENTIAL_MISSING')
             if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
-            const anchor = await readAnchor(binding, prepared.anchorKey)
-            if (anchor === null) return markNotSent(deliveryId, prepared, 'ANCHOR_MISSING')
-            if (!anchorSendable(binding, anchor)) return markNotSent(deliveryId, prepared, 'ANCHOR_INCOMPLETE')
+            const anchor = groupOpenid === undefined ? await readAnchor(binding, prepared.anchorKey) : null
+            if (groupOpenid === undefined) {
+                if (anchor === null) return markNotSent(deliveryId, prepared, 'ANCHOR_MISSING')
+                if (!anchorSendable(binding, anchor)) return markNotSent(deliveryId, prepared, 'ANCHOR_INCOMPLETE')
+            }
             // 等的工夫这一批可能被后面的批接管（占着太久或停滞）：那样这一片不插进新占队那批的中间，重新排到队尾，
             // 轮到了再等一次间隔。
             for (;;) {
@@ -3709,7 +3841,7 @@ export async function createChannelRuntime(ctx, options) {
                 if (peerOrders.get(own.peerKey)?.holder === own) break
                 if (await takePeerTurn(own) !== 'turned') return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
             }
-            if (!isSendAuthorized(state, binding, prepared)) return markNotSent(deliveryId, prepared, 'BINDING_STALE')
+            if (!isSendAuthorized(state, binding, prepared)) return markUnauthorized()
             // 发送前持久 sending 意图；崩溃恢复会把它转 unknown。
             await putOutgoing(deliveryId, { ...prepared, state: 'sending' })
             // 一轮之外的片（batch 为 null：留待下次的片已在原批核对过，立即发出的片来自本会话的工具调用）
@@ -3741,7 +3873,7 @@ export async function createChannelRuntime(ctx, options) {
                 }
             }
             if (closing) return markNotSent(deliveryId, prepared, 'RUNTIME_CLOSED')
-            if (!isSendAuthorized(state, binding, prepared)) return markNotSent(deliveryId, prepared, 'BINDING_STALE')
+            if (!isSendAuthorized(state, binding, prepared)) return markUnauthorized()
             // 来源、归属都核过了，这一片本可以发：这个绑定还在暂停里就不试它，交给调用方改道。到点了（排队期间过了暂停）照常试。
             if (yields()) {
                 await markNotSent(deliveryId, prepared, 'SEND_PAUSED')
@@ -3792,16 +3924,18 @@ export async function createChannelRuntime(ctx, options) {
             }
             let result
             try {
-                result = await platform.send({
-                    credential,
-                    peerId: binding.conversationId,
-                    anchor,
-                    ...payload,
-                    deliveryId,
-                    signal: controller.signal,
-                    // 记成结果不明以后平台才回的确定结果（例如手机转发晚回的），改记这一片。
-                    onLateResult: late => { settleLateSend(deliveryId, late).catch(() => {}) },
-                })
+                result = groupOpenid !== undefined
+                    ? await platform.sendGroup({ credential, groupOpenid, text: prepared.text, signal: controller.signal })
+                    : await platform.send({
+                        credential,
+                        peerId: binding.conversationId,
+                        anchor,
+                        ...payload,
+                        deliveryId,
+                        signal: controller.signal,
+                        // 记成结果不明以后平台才回的确定结果（例如手机转发晚回的），改记这一片。
+                        onLateResult: late => { settleLateSend(deliveryId, late).catch(() => {}) },
+                    })
             } catch (error) {
                 const outcome = classifySendError(error)
                 await putOutgoing(deliveryId, {
@@ -3812,6 +3946,7 @@ export async function createChannelRuntime(ctx, options) {
                 })
                 if (outcome.state !== 'failed') return outcome.state
                 // 调了平台、平台确定没发出：和渠道自己拦下的分开（只对这种改道，也只数这种）。
+                if (prepared.system === 'program') return 'rejected'
                 if (config.platforms[binding.platform]?.rejectEndsReplies === true && outcome.code === 'SEND_REJECTED') {
                     // 拒的是这条消息，不是这个账号：不算进暂停，对方再说一句就能接着发。说一次，带上平台的原话。
                     const sent = usedReplies(prepared.anchorKey)
@@ -3851,7 +3986,7 @@ export async function createChannelRuntime(ctx, options) {
             }
             // 晚返回的真实回执尽力保存；状态 sent 只代表平台已接受。sentAt 记平台收下这一片的时刻。
             await putOutgoing(deliveryId, { ...prepared, state: 'sent', receipt, errorCode: null, sentAt: config.now() })
-            noteSendResult(binding, true)
+            if (prepared.system !== 'program') noteSendResult(binding, true)
             if (prepared.kind === undefined && prepared.system === undefined) noteEnglishAsides(binding, deliveryId, prepared)
             return 'sent'
         }
@@ -4137,6 +4272,7 @@ export async function createChannelRuntime(ctx, options) {
                 state: 'sent',
                 receipt: { kind: 'platform-accepted', platformMessageId: isNonEmptyString(late.platformMessageId) ? late.platformMessageId : null, clientId: null },
                 errorCode: null,
+                ...(row.system === 'program' ? { sentAt: config.now() } : {}),
             }
             : { state: 'failed', errorCode: isNonEmptyString(late.code) ? late.code : 'SEND_FAILED_LATE' }
         if (told) {
@@ -4266,18 +4402,27 @@ export async function createChannelRuntime(ctx, options) {
         const ordered = platform === 'qq' && texts.length > 1
             ? [{ kind: 'text', text: texts.map(segment => segment.text.trim()).join('\n\n') }, ...segments.filter(segment => segment.kind === 'image')]
             : platform === 'qq' ? [...texts, ...segments.filter(segment => segment.kind === 'image')] : segments
+        const imageTotal = ordered.filter(segment => segment.kind === 'image').length
+        let imageIndex = 0
         const parts = []
         for (const segment of ordered) {
-            if (segment.kind === 'image') parts.push({ kind: 'image', text: segment.path })
-            else for (const chunk of splitReplyText(plain(segment.text), REPLY_CHUNK_LIMIT)) parts.push({ text: chunk })
+            if (segment.kind === 'image') {
+                if (platform === 'qq-account' && imageTotal >= 2) {
+                    imageIndex += 1
+                    const label = `图 ${imageIndex}/${imageTotal}`
+                    const description = segment.alt && !/^(?:图|图片)$/.test(segment.alt) ? `：${segment.alt}` : ''
+                    parts.push({ text: `${label}${description}` })
+                }
+                parts.push({ kind: 'image', text: segment.path })
+            } else for (const chunk of splitReplyText(plain(segment.text), REPLY_CHUNK_LIMIT)) parts.push({ text: chunk })
         }
         for (const path of files) parts.push({ kind: 'file', text: path })
         return parts
     }
 
     /** 相邻的几张图拼成一张（或放不下时几张）大图；QQ 上文字在前，所以一条回复的图都相邻。 */
-    async function stitchImages(parts) {
-        if (config.compositeDir === null) return parts
+    async function stitchImages(platform, parts) {
+        if (platform === 'qq-account' || config.compositeDir === null) return parts
         const result = []
         for (let index = 0; index < parts.length;) {
             if (parts[index].kind !== 'image') {
@@ -5056,7 +5201,7 @@ export async function createChannelRuntime(ctx, options) {
             && existing.every(item => deliveredRow(item.record))) return
         const detourIdOf = index => deliveryIdOf({ bindingId: binding.bindingId, sessionId: binding.sessionId, turn: batch.turn, endSeq: batch.endSeq }, DETOUR_PART_BASE + index)
         // 这个渠道发不了的内容按能力改道或改成文字。
-        const routed = await routeParts(binding, await stitchImages(replyParts(binding.platform, batch.text, batch.files)),
+        const routed = await routeParts(binding, await stitchImages(binding.platform, replyParts(binding.platform, batch.text, batch.files)),
             { what: `第 ${batch.turn} 轮回复`, detourIdOf })
         const whole = routed.parts.flat()
         // 已经开始投递的一批沿用当时的片数：只在首次投递时按剩余额度切分，不给早已发完的旧批补出留待片。
@@ -5271,8 +5416,20 @@ export async function createChannelRuntime(ctx, options) {
         heldReleases.set(sessionId, promise)
     }
 
+    function teamGroupReplies(sessionId) {
+        const groupId = options.teamGroupTarget?.(sessionId)
+        return isNonEmptyString(groupId) && programGroupBinding(groupId, sessionId) !== null
+    }
+
+    function teamGroupInbound(sessionId) {
+        const groupId = options.teamGroupTarget?.(sessionId)
+        return isNonEmptyString(groupId) && programGroupBinding(groupId, sessionId) !== null
+            && options.teamGroupInbound?.(groupId) === true
+    }
+
     async function planTurn(sessionId, as, item, { awake = false } = {}) {
         if (!replySendable(item)) return { send: false }
+        if (as === 'group' && teamGroupInbound(sessionId)) return { send: false }
         const routed = await host.core.turnRoute(sessionId, item.turn)
         if (routed === null) {
             const subject = `${sessionId}-${item.endSeq}`
@@ -5289,9 +5446,14 @@ export async function createChannelRuntime(ctx, options) {
             return { send: true, now: route.onBehalfOfUser === true || item.byUser || awake, text }
         }
         if (route.onBehalfOfUser === true) return { send: true, now: true, text }
+        const opener = item.speakers?.[String(routed.trigger)] ?? null
+        if (teamGroupReplies(sessionId)) {
+            if (item.byUser) return { send: true, now: true, text }
+            // 只回用户开的轮；程序、别的会话、外部调用方、认不出是谁开的都不回群，和轮首说明的判定一致。
+            if (opener !== 'user') return { send: false }
+        }
         if (route.to === 'exit') return { send: true, now: false, text }
         if (route.to !== 'origin') return { send: false }
-        const opener = item.speakers?.[String(routed.trigger)] ?? null
         // 别的会话、外部调用方开的轮：开头已经写明回复不进群。只有用户在桌面上真插了话，这一轮的回复才是给他的，才发。
         if (opener === 'session' || opener === 'external') return item.desktop === true ? { send: true, now: true, text } : { send: false }
         // 用户本人开的、插了话、或接着回用户没回完的话（byUser）的轮，和中枢一样立即发。
@@ -5936,7 +6098,7 @@ export async function createChannelRuntime(ctx, options) {
      * 一轮之中立即发给对方，不必等这一轮结束：文字照发图规则拆片，文件原样发送，语音（本机 WAV）在最后。
      * 锚定对方最近一条真实消息；QQ 给这一轮的最终回复留一次额度，放不下的片不发，并在结果里说明。
      * `prefer: 'weixin'` 时微信还在上下文里就先走微信，否则照常选路。
-     * @param {{ sessionId: string, text?: string, files?: string[], voice?: string, prefer?: 'weixin' }} request
+     * @param {{ sessionId: string, text?: string, files?: string[], voice?: string, prefer?: 'weixin', privateOnly?: boolean }} request
      * `failed` 是确定没发出去的片（平台在发出之前就出错了），`unknown` 是交给平台后没确认到、可能到了也可能没到的片；两种都不自动重发。
      * @returns {Promise<{ status: 'sent', platform: string, sent: number, failed: number, unknown: number, held: number, unsent: number,
      *   pieces: { kind: string, platform: string, outcome: string, label?: string }[],
@@ -5945,20 +6107,21 @@ export async function createChannelRuntime(ctx, options) {
     /**
      * `avoid`：这次不用的绑定（按 bindingId）。例如要停掉某个渠道做维护时，通知用户不能再经它发。
      */
-    async function push({ sessionId, text = '', files = [], voice, prefer, avoid = [], by } = {}) {
+    async function push({ sessionId, text = '', files = [], voice, prefer, avoid = [], by, privateOnly = false } = {}) {
         if (!isNonEmptyString(sessionId) || typeof text !== 'string' || !Array.isArray(files)
             || !files.every(isNonEmptyString) || (voice !== undefined && !isNonEmptyString(voice))
             || !Array.isArray(avoid) || !avoid.every(isNonEmptyString)) {
             throw new ChannelRuntimeError('INVALID_PUSH', 'push 需要 sessionId，text 为字符串，files 为路径数组，voice 为路径')
         }
         if (replyParts('weixin', text, files).length === 0 && voice === undefined) throw new ChannelRuntimeError('INVALID_PUSH', 'push 没有可发送的内容')
-        const bindings = sessionScope(sessionId).filter(binding => !avoid.includes(binding.bindingId))
+        const scope = privateOnly ? mainScope(sessionId) : sessionScope(sessionId)
+        const bindings = scope.filter(binding => !avoid.includes(binding.bindingId))
         if (bindings.length === 0) return { status: 'unavailable', reason: 'NOT_BOUND' }
         const picked = pickReplyAnchor(bindings, { need: 2, prefer })
         if (picked === null) return { status: 'unavailable', reason: 'NO_REPLY_ANCHOR' }
         const { binding, anchorKey, latest } = picked
         const stamp = config.now()
-        const whole = await stitchImages(replyParts(binding.platform, text, files))
+        const whole = await stitchImages(binding.platform, replyParts(binding.platform, text, files))
         if (voice !== undefined) whole.push({ kind: 'voice', text: voice })
         // 这个渠道发不了的内容按能力改道或改成文字；怎么发的写进结果，助手当场就知道。
         const routed = await routeParts(binding, whole, {
@@ -6307,7 +6470,7 @@ export async function createChannelRuntime(ctx, options) {
                 const level = warningLevel(type, window, options.usageWarnLevels, key => systemNoticeExists(key, exceptDeliveryId))
                 if (level === undefined) continue
                 plans.push({ kind: 'usage', window: type, level, resetsAt: window.resetsAt,
-                    key: usageKey(type, window.resetsAt, level), text: usageWarningText(type, window, level, now, host.core.timezone) })
+                    key: usageKey(type, window.resetsAt, level), text: usageWarningText(type, window, level, now, host.core.timezone, quota.label) })
             }
         }
         return plans
@@ -6339,7 +6502,7 @@ export async function createChannelRuntime(ctx, options) {
      * 额度现状：状态和补充的字段问框架核心（`core.quota.detail(中枢)`，按中枢的执行方作答，渠道不认具体执行方）；
      * 哪些会话撞了额度、还有没答复的输入，从日志现推：接着渠道的会话最后一轮以错误结束，而这个错误码是那个会话的执行方
      * 额度闸门管的（`core.executors.gatedFailure`）。核心给的补充字段原样带上（含这次停用的 `cause`、`reason`）。
-     * @returns `{ state, since, resetsAt, window, outageId, windows, cause, reason, backlog: { <会话>: { at } } }`；没有中枢时为 null。
+     * @returns `{ state, since, resetsAt, window, outageId, windows, cause, reason, label, backlog: { <会话>: { at } } }`；没有中枢时为 null。
      */
     async function quotaView() {
         const hub = hubSessionId()
@@ -6805,10 +6968,12 @@ export async function createChannelRuntime(ctx, options) {
                 // 已解绑的行也删：重新配对后不再有“解绑过”的记录，群里再说话按群名或工具重新接。
                 for (const group of groupRowsOf(binding)) {
                     await tables.bindings.delete(groupBindingKey(platform, group.conversationId))
+                    resolveStaleIncoming(group.bindingId, group)
                     await closeIngress(group.bindingId)
                 }
                 // 先删绑定再删凭据：重启不会留下“有绑定无凭据”的半状态。
                 await tables.bindings.delete(platform)
+                resolveStaleIncoming(binding.bindingId, binding)
                 await closeIngress(binding.bindingId)
                 if (state.activeBindingId === binding.bindingId) state.activeBindingId = null
                 await deleteGrantQuietly(binding.credentialKey)
@@ -6872,6 +7037,65 @@ export async function createChannelRuntime(ctx, options) {
     const healthOf = new Map()
     /** 报过"没送到"的绑定：绑定 → 报的时候那几片（变了就再报一次）；null 表示这次启动以后还没看过。 */
     let undeliveredReported = null
+    // null 表示这次启动尚未扫描：首次也为已有的零卡滞绑定消警，以关闭重启前的持久告警。
+    let staleIncomingReported = null
+
+    function resolveStaleIncoming(bindingId, binding) {
+        if (config.staleIncomingMinutes === 0) return
+        host.core.report(CHANNEL_REPORTS.incomingStuck, {
+            sessionId: binding?.sessionId ?? undefined,
+            text: '该绑定的入站卡滞告警已解除',
+            data: { subject: bindingId, resolved: true },
+        })
+        staleIncomingReported?.delete(bindingId)
+    }
+
+    function checkStaleIncoming() {
+        if (closing || config.staleIncomingMinutes === 0) return
+        const bindings = new Map()
+        for (const [, raw] of readEntries(tables.bindings)) {
+            const parsed = parseBinding(raw)
+            if (parsed.success) bindings.set(parsed.data.bindingId, parsed.data)
+        }
+
+        const now = config.now()
+        const threshold = config.staleIncomingMinutes * 60_000
+        const stuck = new Map()
+        for (const row of readIncomingRows()) {
+            const binding = bindings.get(row.bindingId)
+            // 解绑在存储层以 unboundAt 表示。
+            if (binding === undefined || binding.unboundAt !== undefined) continue
+            if ((row.state !== 'queued' && row.state !== 'unknown') || now - row.createdAt < threshold) continue
+            let summary = stuck.get(row.bindingId)
+            if (summary === undefined) {
+                summary = { count: 0, oldestCreatedAt: row.createdAt, states: { queued: 0, unknown: 0 } }
+                stuck.set(row.bindingId, summary)
+            }
+            summary.count += 1
+            summary.oldestCreatedAt = Math.min(summary.oldestCreatedAt, row.createdAt)
+            summary.states[row.state] += 1
+        }
+
+        const before = staleIncomingReported
+        staleIncomingReported = new Map()
+        for (const [bindingId, summary] of stuck) {
+            const signature = JSON.stringify(summary)
+            staleIncomingReported.set(bindingId, signature)
+            if (before?.get(bindingId) === signature) continue
+            const { sessionId, sessionTitle, platform, conversationId, groupName } = bindings.get(bindingId)
+            const { count, oldestCreatedAt, states } = summary
+            const where = groupName ?? sessionTitle ?? conversationId
+            const minutes = Math.floor((now - oldestCreatedAt) / 60_000)
+            host.core.report(CHANNEL_REPORTS.incomingStuck, {
+                sessionId: sessionId ?? undefined,
+                text: `${labelOf(platform)}「${where}」有 ${count} 条入站消息卡住未送达（待准入 ${states.queued} 条、结果不明 ${states.unknown} 条），最早一条已卡住 ${minutes} 分钟`,
+                data: { subject: bindingId, persistent: true, count, oldestCreatedAt, states, platform, conversationId },
+            })
+        }
+        for (const bindingId of (before ?? bindings).keys()) {
+            if (!stuck.has(bindingId)) resolveStaleIncoming(bindingId, bindings.get(bindingId))
+        }
+    }
 
     /**
      * 自查（原来 Watchdog 读渠道的状态做的）：
@@ -6941,6 +7165,7 @@ export async function createChannelRuntime(ctx, options) {
     async function checkHealth() {
         if (closing || config.report === null) return
         await checkMissingReplies()
+        checkStaleIncoming()
         for (const platform of platformIds()) {
             if (config.platforms[platform] === undefined) continue
             const view = channelView(platform)
@@ -7074,6 +7299,7 @@ export async function createChannelRuntime(ctx, options) {
             choices,
             errorCode: state.errorCode,
             unknownCount: countUnknownForBinding(binding === null ? null : binding.bindingId),
+            ...platform === 'qq' && binding?.observedBotGroups?.length > 0 ? { observedGroupOpenids: observedBotGroups() } : {},
             // 支持群的平台：已接的群（只列启用的）：群号、群名（绑定时的名字）、会话标题与 id，会话不在了时注明原因。
             ...typeof config.platforms[platform]?.groupList === 'function' ? {
                 groups: binding === null || binding.enabled !== true ? [] : groupBindingsOf(binding).map(group => ({
@@ -7154,11 +7380,14 @@ export async function createChannelRuntime(ctx, options) {
 
     async function runClose() {
         closing = true
+        for (const timer of receiveSlowTimers) clearTimeout(timer)
+        receiveSlowTimers.clear()
         stopWatchingSpoke()
         stopRecoveringSpoke()
         clearTimeout(mergeTimer)
         clearTimeout(waitTimer)
         clearTimeout(busyTimer)
+        clearInterval(staleIncomingTimer)
         for (const entry of cutRetries.values()) clearTimeout(entry.timer)
         cutRetries.clear()
 
@@ -7229,7 +7458,15 @@ export async function createChannelRuntime(ctx, options) {
         if (closing) return
         requestWakeSafely()
     })
+    host.core.drain.onStartupProgress(() => {
+        if (closing) return
+        for (const sessionId of queuedBySession().keys()) {
+            if (!host.core.drain.blocks(sessionId, channelReply)) wake(sessionId).catch(() => {})
+        }
+    })
     // 只有存在已启用 binding 时这次 wake 才会读取中枢并开始 listen。
+    const staleIncomingTimer = config.staleIncomingMinutes === 0 ? undefined : setInterval(checkStaleIncoming, 5 * 60_000)
+    staleIncomingTimer?.unref()
     requestWakeSafely()
 
     return Object.freeze({
@@ -7244,6 +7481,7 @@ export async function createChannelRuntime(ctx, options) {
         wake,
         close,
         push,
+        queuedBySession,
         noticeStall,
         noticeFailedTurn,
         noticeUser,
@@ -7310,7 +7548,13 @@ export async function createChannelRuntime(ctx, options) {
             }
         },
         notify,
+        sendProgramGroup,
+        observedBotGroups,
+        groupDecisionInput,
+        teamGroupReplies,
+        teamGroupInbound,
         checkHealth,
+        checkStaleIncoming,
         groupOfSession,
         undelivered,
         exitSessions,

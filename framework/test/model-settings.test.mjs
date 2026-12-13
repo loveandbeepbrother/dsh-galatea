@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { makeHarness, ROUTE, SessionId, createUserMessage, waitFor } from './harness.mjs'
 import { settingsCall } from './context-settings-helper.mjs'
 import { sessionsDomainSpec } from '../core/sessions.js'
+import { executorsDomainSpec } from '../core/executors.js'
 import * as ContextModule from '../context/index.js'
 import { MindCompactionEngine } from '../context/engine.js'
 
@@ -100,6 +101,10 @@ test('跨执行方当场不换，show 列等下次；epoch 未变不换，变化
     } })
     const context = await h.ctx.plugin(ContextModule, {})
     t.after(() => context.dispose())
+    const lost = []
+    h.ctx.core.onReport(entry => {
+        if (entry.kind === 'core/executor-capability-missing' && entry.data.subject === 'session:target/imageAccounting') lost.push(entry.data)
+    }, { takes: [] })
     const result = await call(h, 'set', 'core.model', `${ROUTE.provider}/second`)
     assert.equal(result.applied, 'next-conversation')
     assert.match(result.note, /跨执行方中途换会丢上下文，等下一次新对话再换/)
@@ -113,9 +118,14 @@ test('跨执行方当场不换，show 列等下次；epoch 未变不换，变化
     await new Promise(resolve => setTimeout(resolve, 30))
     assert.equal(agent.model.current().model, ROUTE.model)
     assert.equal((await h.ctx.core.settings.resolve('target', 'core.model.next')).value, `${ROUTE.provider}/second`)
+    const capabilities = h.ctx.storageDomain.get(executorsDomainSpec.name).table('session_capabilities')
+    assert.equal(capabilities.get('target')?.executor, 'native', '首次请求为会话建立在跑的执行方基线')
+    assert.deepEqual(lost, [], '待换目标未生效时不报告能力缺失')
     epoch++
     assert.equal((await send(h, agent)).model, ROUTE.model, '发现变化这一轮仍用旧模型')
     await waitFor(() => agent.model.current().model === 'second' && domain(h).table('settings').get(rowKey('target')) === undefined, '换上并清掉')
+    await waitFor(() => lost.length === 1, '实际切换后报告能力缺失')
+    assert.deepEqual([lost[0].from, lost[0].to], ['native', 'development_fake-other'])
     assert.equal((await h.ctx.core.settings.resolve('target', 'core.model.next')).value, null)
     assert.equal((await send(h, agent)).model, 'second', '下一轮用新模型')
     assert.equal([...domain(h).table('setting_changes').entries()].map(([, row]) => row)[0].applied, 'next-conversation')

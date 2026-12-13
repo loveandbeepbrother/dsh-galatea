@@ -19,6 +19,7 @@
  * @module @loveandbeepbrother/dsh-galatea-cli/version
  */
 
+import { ACCOUNT_AUTH_PATTERN } from './agy/failure.js'
 import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { execFile as execFileCallback } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -176,5 +177,49 @@ export async function watchUpdate({ watch, last, versionOf = agyVersion, hashOf 
         return { next, update, missing: false }
     } finally {
         await rm(dir, { recursive: true, force: true })
+    }
+}
+
+/**
+ * 账号登录模式下查恢复：在临时隔离目录里跑一次 `agy models`（不耗额度），核对本机钥匙串登录态是否恢复。
+ */
+export async function probeAgyAccount({
+    path,
+    driverEnv = {},
+    env = process.env,
+    execFile = defaultExecFile,
+    tmpRoot = tmpdir(),
+    timeoutMs = 30000,
+    platform = process.platform,
+} = {}) {
+    if (typeof path !== 'string' || path === '') return { status: 'unknown', via: 'probe' }
+    const home = await mkdtemp(join(tmpRoot, 'dsh-agy-probe-'))
+    try {
+        const merged = { ...env }
+        for (const [key, value] of Object.entries(driverEnv ?? {})) {
+            if (platform === 'win32') {
+                const upper = key.toUpperCase()
+                for (const existing of Object.keys(merged)) {
+                    if (existing.toUpperCase() === upper) delete merged[existing]
+                }
+            }
+            merged[key] = value
+        }
+        const { stdout } = await execFile(path, ['models'], {
+            env: isolatedEnv(merged, home),
+            cwd: home,
+            timeout: timeoutMs,
+            windowsHide: true,
+        })
+        if (typeof stdout === 'string' && stdout.trim() !== '') return { status: 'allowed', via: 'probe' }
+        return { status: 'unknown', via: 'probe' }
+    } catch (error) {
+        const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${describeError(error)}`.trim()
+        if (ACCOUNT_AUTH_PATTERN.test(output)) {
+            return { status: 'rejected', via: 'probe', cause: 'account', reason: output.slice(0, 200) }
+        }
+        return { status: 'unknown', via: 'probe' }
+    } finally {
+        await rm(home, { recursive: true, force: true }).catch(() => {})
     }
 }

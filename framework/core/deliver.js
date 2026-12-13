@@ -10,9 +10,9 @@
  * - 落盘才算交出：`flush` 成了返回 `delivered`，没成返回 `unknown` 并写明原因（消息可能已经在会话里）。
  * - 交不出返回 `unavailable` 并写明原因，不静默吞掉。
  * - `options.expectedAgent`：调用方声明它拥有的运行实例。入箱与当前身份核对同步完成，实例已离开就 `unavailable`，不恢复或转投替代实例。
- *   声明只在进程内有效，不写进消息；排空时不能延后存储，返回 `unavailable`（已有工作的后续可照常用 `drain: 'pass'`）。
+ *   声明只在进程内有效，不写进消息；排空时不能延后存储，返回 `unavailable`，`cause` 为 `draining`（已有工作的后续可照常用 `drain: 'pass'`）。
  * - 外部调用方的会话（角色 `external`）不跑轮：交给它的一律 `unavailable`，并报一条异常（项目任务、定时提醒指错了会话时看得见）。
- * - `images`：`[{ mediaType, data }]`（base64，和渠道准入的图片同形），跟在正文后面作为图片块放进去。
+ * - `images`：收裸图片或已准入的附件引用。正文后的图片块与排空暂存只保存附件引用。
  * - 回复去向是 `{to:'exit'}` 的，先核对目标会话接着出口（`core.exits`）；没接就 `unavailable`，不放进去
  *   （放进去了回复也发不到任何地方，调用方以为对方会在群里说）。
  * - 部署前排空（`drain.js`）：校验照旧，之后先存进核心，返回 `held`，排空结束或重启后再交。
@@ -32,60 +32,76 @@ export function sendOpeningInput(agent, message, steer) {
 }
 
 export const WAKES = Object.freeze(['now', 'next-turn', 'none', 'steer'])
+export const DUTY_FALLBACK_PREFIX = '（当前未设值班会话，自动转交中枢）\n'
 /** 放进会话的图片能是哪几种（和上游的图片块、渠道准入一致）。 */
 export const IMAGE_MEDIA_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+function isAdmittedImage(image) {
+    const id = image?.attachment?.attachmentId
+    return typeof id === 'string' && id.trim() !== ''
+}
 
 /** 消息是否带有可用于挪存去重的投递键。 */
 export function hasDeliveryKey(message) {
     return typeof message?.source?.deliveryKey === 'string'
 }
 
-/**
- * 生产方声明可以随停机舍弃的输入：定时的变更通知（`form: 'notice'`），没有投递键。
- * 部署查忙放行它（经 `core.drain.discardable`），排空也不把它记成可能丢失；两处都只认这一条判据。
- */
-export function isDiscardableNotice(message) {
-    return message?.source?.kind === 'schedule' && message.source.form === 'notice' && !hasDeliveryKey(message)
+export function drainDisposition(message, declarationOf) {
+    if (hasDeliveryKey(message)) return 'stash'
+    const source = message?.source
+    return declarationOf(source?.kind, source?.form)?.onDrain ?? 'unkeyed'
 }
 
 /** 收件箱和暂存区共用：有投递原意按原意，否则看来源声明。停机能否舍弃是另一回事。 */
 export function opensTurn(message, declarationOf) {
     const source = message?.source ?? {}
     if (source.kind === 'turn-gate') return false
+    // team 的接续话先安静入箱，解除暂缓后由核心叫醒；即使没有其他输入，它也能开轮。
+    if (source.kind === 'team-message' && typeof source.memoryResume === 'string') return true
     if (source.deliveryWake !== undefined) return source.deliveryWake !== 'none'
     return (source.intent ?? declarationOf(source.kind, source.form)?.intent) !== 'context'
 }
 
-/** 会话日志里是否已有这条（进过收件箱或已经写成 `user/message`）：按消息编号或 `source.deliveryKey`。 */
-export function deliveredBefore(events, { id, key }) {
-    const matches = message => (id !== undefined && String(message?.id) === id) || message?.source?.deliveryKey === key
+/** 普通投递按编号或键查日志。保留原编号的补交只按键查旧入箱记录。 */
+export function deliveredBefore(events, { id, key }, preserveId) {
+    const matchesId = message => id !== undefined && String(message?.id) === id
+    const matchesKey = message => message?.source?.deliveryKey === key
     return events.some((event) => {
-        if (event?.type === 'user/message') return matches(event.data)
-        if (event?.type === 'agent/inbox/spliced') return (event.data?.inserted ?? []).some(matches)
+        if (event?.type === 'user/message') return matchesId(event.data) || matchesKey(event.data)
+        if (event?.type === 'agent/inbox/spliced') {
+            return (event.data?.inserted ?? []).some(message => matchesKey(message) || (!preserveId && matchesId(message)))
+        }
         return false
     })
 }
 
 /**
- * 收件箱里还没开轮的一条（经 deliver 放进去的、带 `source.deliveryKey`）还原成 deliver 的参数。
+ * 把收件箱里还没开轮的一条还原成补交参数。
  * 部署前排空时把空闲会话收件箱里的挪进核心存着：正常退出时上游会清掉收件箱，空闲会话又不会自己开轮把它们消化掉。
- * 换新键、不带原编号：原来那条已经记在日志的收件箱事件里，同一个键或编号再交会被当成交过。
- * @param queuedWake - 未标原意或原意要唤醒时，沿用队列对应的 `next-turn` 或 `none`。
+ * 每次挪存换一个键。无键来源保留原编号和具体会话，以便原生产方继续按编号认领。
  */
-export function undeliver(message, queuedWake) {
-    const { deliveryKey, speaker, reply, annotation: _annotation, via, link, ...source } = message.source ?? {}
+export function undeliver(message, queuedWake, { wakeup, declaration } = {}) {
+    const { deliveryKey, speaker, reply, annotation: _annotation, via, link, spokeAt, receivedAt, ...source } = message.source ?? {}
+    const unkeyed = !hasDeliveryKey(message)
+    const preserve = unkeyed || deliveryKey.startsWith('drain-unkeyed:')
+    if (unkeyed) source.deliveryWake = wakeup ? 'now' : 'none'
+    const wake = source.deliveryWake === 'none' || source.deliveryWake === 'now' ? source.deliveryWake : queuedWake
     const text = (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
-    const images = (message.content ?? []).filter(block => block?.type === 'image').map(block => ({ mediaType: block.mediaType, data: block.data }))
+    const images = (message.content ?? []).filter(block => block?.type === 'image')
+        .map(block => block.attachment ? { attachment: block.attachment } : { mediaType: block.mediaType, data: block.data })
     return {
-        key: `${deliveryKey}#moved`,
+        key: unkeyed ? `drain-unkeyed:${String(message.id)}` : `${deliveryKey}#moved`,
+        ...preserve ? { id: String(message.id), stashReplay: { preserveId: true, exactTarget: true } } : {},
         text,
         source,
-        speaker,
-        wake: source.deliveryWake === 'none' ? 'none' : queuedWake,
+        speaker: speaker ?? (unkeyed ? declaration?.speaker : undefined),
+        wake,
         ...images.length === 0 ? {} : { images },
         ...via === undefined ? {} : { via },
         ...link === undefined ? {} : { link },
         ...reply === undefined ? {} : { reply },
+        ...spokeAt === undefined ? {} : { spokeAt },
+        ...receivedAt === undefined ? {} : { receivedAt },
     }
 }
 
@@ -98,10 +114,11 @@ export function undeliver(message, queuedWake) {
  * @param deps.report - 报异常。
  * @param deps.roleOf - 会话角色。
  * @param deps.servedBy - 这个会话由哪些出口接（`core.exits.servedBy`）。
- * @param deps.draining - 现在是否在部署前排空。
+ * @param deps.admitImages - 经统一附件库准入尚未存储的图片块。
+ * @param deps.draining - 按目标会话和回复去向判断是否要暂存。
  * @param deps.hold - 排空时把这条存起来（`drain.hold`），返回 `{ status: 'held' }`。
  */
-export function createDeliver({ hub, readEvents, resolveAgent, currentAgent, flush, report, roleOf = () => null, servedBy = () => [], draining = () => false, hold }) {
+export function createDeliver({ hub, duty = () => null, isStoredDuty = () => false, dutyEnabled = () => false, ensureDuty, readEvents, resolveAgent, currentAgent, flush, report, roleOf = () => null, servedBy = () => [], admitImages, draining = () => false, hold }) {
     const chains = new Map()
     const serial = (key, job) => {
         const next = (chains.get(key) ?? Promise.resolve()).catch(() => {}).then(job)
@@ -115,57 +132,100 @@ export function createDeliver({ hub, readEvents, resolveAgent, currentAgent, flu
 
     /**
      * 把一条消息放进会话。
-     * @param to - 会话编号，或 `'hub'`（中枢）。
-     * @param message - `{ key, id?, text, source, speaker, via?, link?, wake?, reply?, images?, drain? }`。
+     * @param to - 会话编号，或逻辑目标 `'hub'`（中枢）、`'duty'`（值班）。
+     * @param message - `{ key, id?, text, source, speaker, via?, link?, spokeAt?, receivedAt?, wake?, reply?, images?, drain? }`。
      * @param options.expectedAgent - 可选；预期仍拥有这个会话的 Agent 对象（同一会话号的替代实例也不匹配）。
      * @param options.signal - 可选；只在本次仍有效时入箱，不允许延后持久补交；不能撤回已提交的输入。
-     * @param replay - 内部补交才设为 true；保留已存的 `source.deliveryWake`，不要把本次实际 `wake` 当成原意。
      */
-    function deliver(to, message, { expectedAgent, signal } = {}, replay = false) {
-        const { key, id, text, source, wake = 'now', images, drain } = message ?? {}
-        if (drain !== undefined && drain !== 'pass') return Promise.reject(new TypeError("drain 只能是 'pass'"))
-        if (typeof to !== 'string' || to === '') return Promise.reject(new TypeError('deliver 需要目标会话'))
-        if (typeof key !== 'string' || key === '') return Promise.reject(new TypeError('deliver 需要 key'))
-        if (typeof text !== 'string' || text.trim() === '') return Promise.reject(new TypeError('deliver 需要 text'))
-        if (typeof source?.kind !== 'string' || source.kind === '') return Promise.reject(new TypeError('deliver 需要 source.kind'))
-        if (id !== undefined && (typeof id !== 'string' || id === '')) return Promise.reject(new TypeError('id 要是非空字符串'))
-        if (!WAKES.includes(wake)) return Promise.reject(new TypeError(`wake 只能是 ${WAKES.join('、')}`))
-        if (images !== undefined && !(Array.isArray(images) && images.every(image => IMAGE_MEDIA_TYPES.includes(image?.mediaType) && typeof image.data === 'string' && image.data !== ''))) {
-            return Promise.reject(new TypeError(`images 要是 [{ mediaType, data }]，mediaType 只能是 ${IMAGE_MEDIA_TYPES.join('、')}`))
+    async function deliver(to, message, { expectedAgent, signal } = {}, replay) {
+        const { key, id, text, source, spokeAt, receivedAt, wake = 'now', images, drain } = message ?? {}
+        const { preserveId, exactTarget } = replay ?? {}
+        if (drain !== undefined && drain !== 'pass') throw new TypeError("drain 只能是 'pass'")
+        if (typeof to !== 'string' || to === '') throw new TypeError('deliver 需要目标会话')
+        if (typeof key !== 'string' || key === '') throw new TypeError('deliver 需要 key')
+        if (typeof text !== 'string' || (text.trim() === '' && !(preserveId && images?.length > 0))) {
+            throw new TypeError('deliver 需要 text')
         }
-        let origin
-        try {
-            origin = originFields(message)
-        } catch (error) {
-            return Promise.reject(error)
+        if (typeof source?.kind !== 'string' || source.kind === '') throw new TypeError('deliver 需要 source.kind')
+        if (id !== undefined && (typeof id !== 'string' || id === '')) throw new TypeError('id 要是非空字符串')
+        if (!WAKES.includes(wake)) throw new TypeError(`wake 只能是 ${WAKES.join('、')}`)
+        if (images !== undefined && !(Array.isArray(images) && images.every(image => isAdmittedImage(image)
+            || IMAGE_MEDIA_TYPES.includes(image?.mediaType) && typeof image.data === 'string' && image.data !== ''))) {
+            throw new TypeError(`images 要是由 { mediaType, data } 或 { attachment } 组成的数组，mediaType 只能是 ${IMAGE_MEDIA_TYPES.join('、')}`)
         }
-        const sessionId = to === 'hub' ? hub() : to
-        if (sessionId === null) return Promise.resolve({ status: 'unavailable', reason: '没有中枢会话' })
+        const origin = originFields(message)
+        if (spokeAt !== undefined || receivedAt !== undefined) {
+            if (!Number.isSafeInteger(spokeAt) || !Number.isSafeInteger(receivedAt) || spokeAt < 0 || spokeAt > receivedAt) {
+                throw new TypeError('core.deliver 的 spokeAt、receivedAt 须成对提供，为非负安全整数毫秒且按先后排列')
+            }
+            Object.assign(origin, { spokeAt, receivedAt })
+        }
+        if (!exactTarget && to === 'duty' && dutyEnabled() && duty() === null) {
+            await ensureDuty().catch(error => {
+                report('core/duty-unavailable', { text: `值班会话初始化失败（${describeError(error)}）` })
+            })
+        }
+        const dutyId = duty()
+        const fallback = !exactTarget && dutyId === null && (to === 'duty' || isStoredDuty(to))
+        const sessionId = exactTarget ? to : to === 'hub' || fallback ? hub() : to === 'duty' ? dutyId : to
+        if (sessionId === null) return { status: 'unavailable', reason: '没有中枢会话' }
         if (roleOf(sessionId) === 'external') {
             report('core/deliver-to-external', { sessionId, text: `有消息要交给外部调用方的会话 ${sessionId}（来源 ${source.kind}，键 ${key}），这种会话不跑轮，没交`, data: { kind: source.kind, key } })
-            return Promise.resolve({ status: 'unavailable', reason: `会话 ${sessionId} 是外部调用方的会话，不跑轮` })
+            return { status: 'unavailable', reason: `会话 ${sessionId} 是外部调用方的会话，不跑轮` }
         }
         if (message.reply?.to === 'exit' && servedBy(sessionId).length === 0) {
-            return Promise.resolve({ status: 'unavailable', reason: `会话 ${sessionId} 没接任何出口（私聊或群），回复发不出去` })
+            return { status: 'unavailable', reason: `会话 ${sessionId} 没接任何出口（私聊或群），回复发不出去` }
         }
         // 只有排空模块的内部补交沿用旧标记（包括旧消息未标记的情况）。
         const delivery = { ...message, source: replay ? source : { ...source, deliveryWake: wake } }
-        // 存原样的目标：写 'hub' 的重交时再认中枢。
-        if (drain !== 'pass' && draining()) {
-            if (expectedAgent !== undefined || signal !== undefined) return Promise.resolve({ status: 'unavailable', reason: '部署前排空中，绑定当前运行或取消信号的投递不能延后存储' })
+        if (images?.length > 0) {
+            const pending = images.filter(image => !isAdmittedImage(image))
+            let admitted = []
+            if (pending.length > 0) {
+                let reason
+                try {
+                    admitted = await admitImages?.(pending.map(({ mediaType, data }) => ({ type: 'image', mediaType, data })))
+                    if (admitted === undefined) reason = '附件服务不可用，无法保存图片'
+                } catch (error) {
+                    reason = `图片准入失败（${describeError(error)}）`
+                }
+                if (reason !== undefined) {
+                    report('core/deliver-image-failed', { sessionId, text: reason, data: { kind: source.kind, key } })
+                    return { status: 'unavailable', cause: 'image-admission', reason }
+                }
+            }
+            let index = 0
+            delivery.images = images.map(image => ({ attachment: isAdmittedImage(image) ? image.attachment : admitted[index++].attachment }))
+        }
+        // 暂存保留原目标和正文，补交时重新解析逻辑目标。
+        if (drain !== 'pass' && draining(sessionId, message.reply)) {
+            if (expectedAgent !== undefined || signal !== undefined) {
+                return { status: 'unavailable', cause: 'draining', reason: '部署前排空中，绑定当前运行或取消信号的投递不能延后存储' }
+            }
             return hold(to, delivery)
         }
-        return serial(`${sessionId}\u0000${key}`, () => deliverOnce(sessionId, { ...delivery, wake, origin }, expectedAgent, signal))
+        const result = await serial(`${sessionId}\u0000${key}`, () => deliverOnce(sessionId, {
+            ...delivery, text: fallback ? DUTY_FALLBACK_PREFIX + text : text, wake, origin,
+        }, expectedAgent, signal, preserveId))
+        if (!exactTarget && to === 'duty' && dutyId !== null && result.status === 'unavailable') {
+            const hubId = hub()
+            if (hubId !== null && hubId !== dutyId) {
+                return serial(`${hubId}\u0000${key}`, () => deliverOnce(hubId, {
+                    ...delivery, text: DUTY_FALLBACK_PREFIX + delivery.text, wake, origin,
+                }, expectedAgent, signal))
+            }
+        }
+        return result
     }
 
-    async function deliverOnce(sessionId, { key, id, text, source, speaker, reply, wake, origin, images = [] }, expectedAgent, signal) {
+    async function deliverOnce(sessionId, { key, id, text, source, speaker, reply, wake, origin, images = [] }, expectedAgent, signal, preserveId) {
         let events
         try {
             events = await readEvents(sessionId)
         } catch (error) {
             return { status: 'unavailable', reason: `读不了会话 ${sessionId} 的日志（${describeError(error)}）` }
         }
-        if (deliveredBefore(events, { id, key })) return { status: 'duplicate', ...id === undefined ? {} : { messageId: id } }
+        if (deliveredBefore(events, { id, key }, preserveId)) return { status: 'duplicate', ...id === undefined ? {} : { messageId: id } }
 
         let who = speaker
         if (!validSpeaker(who)) {
@@ -183,7 +243,10 @@ export function createDeliver({ hub, readEvents, resolveAgent, currentAgent, flu
             ...origin,
             ...reply === undefined ? {} : { reply },
         }
-        const content = [{ type: 'text', text }, ...images.map(image => ({ type: 'image', mediaType: image.mediaType, data: image.data }))]
+        const content = [
+            ...preserveId && text.trim() === '' ? [] : [{ type: 'text', text }],
+            ...images.map(image => ({ type: 'image', attachment: image.attachment })),
+        ]
         const built = id === undefined
             ? createUserMessage({ content, source: marked })
             : freezeMessage({ id, role: 'user', content, source: marked })
@@ -197,6 +260,9 @@ export function createDeliver({ hub, readEvents, resolveAgent, currentAgent, flu
             }
         } catch (error) {
             return { status: 'unavailable', reason: `会话 ${sessionId} 取不到（${[error?.code, describeError(error)].filter(Boolean).join('：')}）` }
+        }
+        if (preserveId && [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].some(message => String(message.id) === id)) {
+            return { status: 'duplicate', messageId: id }
         }
         // 此前可以等日志或恢复；取消与实际入箱之间不能再出现 await。
         if (signal?.aborted) return { status: 'unavailable', reason: '投递在入箱前已取消' }

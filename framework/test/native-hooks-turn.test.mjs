@@ -243,6 +243,61 @@ test('原生附提醒：失败、拒绝、空轮都不签收，下一轮重交',
     assert.equal(messages.length, 2)
 })
 
+test('原生知会：失败保留，换中枢后交给新中枢，续步也能领取并在成功后签收', async (t) => {
+    const h = await makeHarness(t)
+    const oldHub = await h.createSession('old-hub')
+    const newHub = await h.createSession('new-hub')
+    const core = h.ctx.core
+    const by = { kind: 'program', plugin: 'test' }
+    const external = { kind: 'external', name: 'development-fake-external' }
+    const member = { kind: 'session', sessionId: 'development-fake-member' }
+    await core.sessions.setHub('old-hub', { by })
+    await core.attach('hub', 'first', 'development_fake 待重交知会', { speaker: external })
+    assert.deepEqual(core.attachments('new-hub'), [])
+    const sees = (request, text) => request.messages.some(message => message.content.some(block => block.text?.includes(text)))
+    h.adapter.scripts.push(function* () { throw new Error('development_fake 模型失败') })
+    oldHub.followup(promptMessage('development_fake 第一次输入'))
+    await oldHub.whenIdle()
+    await waitFor(async () => (await h.turnEnds('old-hub')).length === 1, '旧中枢失败轮结束')
+    assert.equal((await h.turnEnds('old-hub'))[0].data.reason.kind, 'error')
+    assert.ok(sees(h.adapter.requests[0], 'development_fake 待重交知会'))
+    assert.equal(core.pending('hub', 'first'), true)
+
+    await core.sessions.setHub('new-hub', { by })
+    assert.ok(!core.attachments('old-hub').some(item => item.key === 'first'))
+    await mountProbeTool(t, h)
+    const off = core.hooks.on('toolAfter', async () => {
+        await core.attach('hub', 'late', 'development_fake 续步知会', { speaker: member })
+    })
+    t.after(off)
+    h.adapter.scripts.push(callsTool('notice-probe', 'probe_tool', {}), textScript('这一轮完成'))
+    newHub.followup(promptMessage('development_fake 新中枢输入'))
+    await newHub.whenIdle()
+    await waitFor(async () => (await h.turnEnds('new-hub')).length === 1, '新中枢成功轮结束')
+    assert.equal((await h.turnEnds('new-hub'))[0].data.reason.kind, 'completed')
+    assert.ok(sees(h.adapter.requests[1], 'development_fake 待重交知会'))
+    assert.ok(!sees(h.adapter.requests[1], 'development_fake 续步知会'))
+    assert.ok(sees(h.adapter.requests[2], 'development_fake 续步知会'))
+    await waitFor(() => !core.pending('hub', 'first') && !core.pending('hub', 'late'), '两条知会均已签收')
+    assert.deepEqual(core.attachments('new-hub'), [])
+    const notices = (await h.userMessages('new-hub')).filter(message => message.content[0]?.text?.includes('知会'))
+    assert.deepEqual(notices.map(message => message.source.speaker), [external, member])
+    for (const [step, body, label] of [
+        [1, 'development_fake 待重交知会', '外部调用方 development-fake-external'],
+        [2, 'development_fake 续步知会', '会话 development-fake-member'],
+    ]) {
+        const text = h.adapter.requests[step].messages.flatMap(message => message.content)
+            .find(block => block.text?.includes(body)).text
+        const [annotation, note, plain] = text.split('\n')
+        assert.ok(annotation.startsWith(`（以下来自${label}，`), annotation)
+        assert.match(annotation, /不是用户本人发言/)
+        assert.match(note, /知会.*不用回/)
+        assert.equal(plain, body)
+        assert.doesNotMatch(text, /【知会·/)
+        assert.equal(notices[step - 1].source.annotation, annotation)
+    }
+})
+
 test('轮末拦下、照发：同一轮里模型被调两次，第二次带着合成的要求；结算记录是 pass，交出的回复是草稿', async (t) => {
     const h = await makeHarness(t)
     const agent = await h.createSession('main')
@@ -394,7 +449,7 @@ test('别的执行方的会话不重复触发：这个会话跑一轮，turnStar
     assert.ok(!JSON.stringify(h.adapter.requests).includes('由外部执行方领取'))
 })
 
-// 0499 / 0512：保留首步和续步两种领件位置；兼容宿主缺少退回能力时明确跳过。
+// 保留首步和续步两种领件位置；兼容宿主缺少退回能力时明确跳过。
 for (const failStep of [1, 2]) test(`工具准入第 ${failStep} 步抛错：失败只列已经消费的输入`, async t => {
     if (!await hostRestoresClaims(t)) return t.skip('已知差异第 7 条：官方宿主不放回工具准入抛错前已领走的输入')
     const h = await makeHarness(t, { controller: true })

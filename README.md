@@ -8,7 +8,7 @@
 
 给 DeepSeek Harness（DSH）装上一个长期陪着你的助手：记得你说过的事，有自己稳定的性格，在手机上也能找到它。
 
-> **预览版（七个包都是 0.1.0-preview.5）。** 只在 Windows、单用户、DSH 0.2.2-rc.5 上验证过。这是我们的一次尝试，还很粗糙，欢迎指正。
+> **预览版（七个包都是 0.1.0-preview.6）。** 只在 Windows、单用户、DSH 0.2.2-rc.5 上验证过。这是我们的一次尝试，还很粗糙，欢迎指正。
 
 English summary: [below](#english).
 
@@ -83,6 +83,17 @@ English summary: [below](#english).
 别的聊天软件可以写成插件，经渠道包的 `registerPlatform` 接进来；群也要靠这样接进来、支持群的平台。详见[渠道包的说明](message-channels/)。
 
 设计思路、和 Super-agent 的异同、还没做好的地方，见[设计说明](docs/design.md)；各版改了什么见[变更记录](CHANGELOG.md)。
+
+## 执行方能力
+
+| 能力 | `agent-sdk`（Claude Code） | `native`（Codex / 原生） | `cli-agy`（agy） |
+|---|---|---|---|
+| MCP（含外部 `sessionMcpServers`） | 有（`dsh` + `sessionMcpServers`） | 仅 `dsh` 内置工具，**不消费 `sessionMcpServers`**（缺 `chrome`/`codex` 等外部 MCP） | 有（`dsh` + `sessionMcpServers` 写 `mcp_config.json`） |
+| 用户级 skill（`skills` / `skillFilter`） | 有（加载 `<CLAUDE_CONFIG_DIR>/skills` + `skillFilter`） | 有 `skillFilter`（过滤上游自带目录），**无 `skills`**（不加载用户级外部 skill 目录） | 有（需配 `skillsDir`，经 `skills.json` 加载 + `skillFilter`） |
+| 轮中插话（`steer`） | 有（`PostToolUse` + `steerSeen`；带图/超长留下一轮） | 有（上游 `agent.steer` 下一步交入，含图片块） | 有（`PreInvocation` + `Stop` + `steerSeen`；后台静等空档等回调，回执如实说明） |
+| 图片 | 直接输入 + `imageAccounting` 累计提醒 | 直接输入 + `imageAccounting` 累计提醒（已有声明） | 支持图片输入，模型用 `read_file` 查看本会话的只读附件 |
+| 压缩（主动 `/compact` + 兜底线） | 有（主动 + 兜底线 + 压缩后重发段） | 有（框架 `context` 压缩引擎接管 + `resendAfterCompaction`） | **无**（由 `agy` 自管；`account` 模式亦无 `resendAfterCompaction`） |
+| 后台命令跨轮（`surface`） | 有（常驻进程 + `surface` 自己开轮） | 无 | 无（一轮一进程，后台命令不跨轮） |
 
 ## 要求
 
@@ -236,7 +247,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 **Galatea** gives DeepSeek Harness (DSH) an assistant that stays with you for the long run: it remembers what you have told it, keeps a stable character, and is there on your phone too.
 
-> **Preview (all seven packages are 0.1.0-preview.5).** Tested only on Windows, single user, DSH 0.2.2-rc.5. This is an experiment and still rough; feedback is welcome.
+> **Preview (all seven packages are 0.1.0-preview.6).** Tested only on Windows, single user, DSH 0.2.2-rc.5. This is an experiment and still rough; feedback is welcome.
 
 ### What it does for you
 

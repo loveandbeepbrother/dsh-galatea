@@ -32,7 +32,7 @@ import { excerpt, literalRanges, snippetAround, textWindow } from '../memory/not
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { MARKER_KINDS, openArchive, termsOf, vectorText } from './archive.js'
-import { createDshParser, eventDigest, eventTimeOf, nextStep, titleOf } from './dsh.js'
+import { createDshParser, dshEntryProvenance, eventDigest, eventTimeOf, nextStep, titleOf } from './dsh.js'
 import { readLines } from './files.js'
 
 export const name = 'mind-framework-experience'
@@ -127,11 +127,18 @@ const opLine = op => (op.detail ? `${op.tool} ${op.detail}` : op.tool)
 /**
  * 调用方能看的时间线：`{ all: true }` 或 `{ threads: Set }`。
  * @param projectOf - 核心的 `projectOf`；`threadsOf()` 交回库里全部时间线。
+ * @param hubOf - 交回当前中枢会话编号，未设中枢时为 `null`。
  */
-export function visibilityOf(who, { projectOf, threadsOf, teamOf, membersOf }) {
+export function visibilityOf(who, { projectOf, threadsOf, teamOf, membersOf, hubOf }) {
     if (who?.kind === 'external') return { all: true }
     if (who?.kind !== 'session') return { threads: new Set() }
-    if (who.role === 'hub' || who.role === 'background' || who.role === 'tidy') return { all: true }
+    if (['hub', 'background', 'tidy', 'duty'].includes(who.role)) return { all: true }
+    if (who.role === 'own-time') {
+        const threads = new Set([who.sessionId])
+        const hub = hubOf?.()
+        if (hub != null) threads.add(hub)
+        return { threads }
+    }
     if (who?.kind === 'session' && who.role === 'team') {
         const team = teamOf?.(who.sessionId)
         return { threads: new Set(team === null || team === undefined ? [] : membersOf?.(team.team) ?? []) }
@@ -163,8 +170,15 @@ export async function apply(ctx, config, options = {}) {
         core.report(kind, detail)
     }
     const threadsStatement = archive.db.prepare('select distinct session_id from entries')
+    const timelineStatement = archive.db.prepare('select * from entries where session_id = ? order by at, tie, id')
     const threadsOf = () => threadsStatement.all().map(row => row.session_id)
-    const visibility = who => visibilityOf(who, { projectOf: id => core.sessions.projectOf(id), threadsOf, teamOf: id => core.sessions.teamOf(id), membersOf: team => core.sessions.membersOf(team) })
+    const visibility = who => visibilityOf(ctx.get('ruleReview')?.readerOf(who?.sessionId) ?? who, {
+        projectOf: id => core.sessions.projectOf(id),
+        threadsOf,
+        teamOf: id => core.sessions.teamOf(id),
+        membersOf: team => core.sessions.membersOf(team),
+        hubOf: () => core.sessions.hub(),
+    })
     const sees = (seen, thread) => seen.all === true || seen.threads.has(thread)
 
     /* ------------------------------------------------------------------ 来源 */
@@ -296,8 +310,25 @@ export async function apply(ctx, config, options = {}) {
         chains.set(key, next.catch(() => {}))
         return next
     }
+
+    /** 在同一条收录链上等前序事件写完；启动延时内漏过的实时事件从活日志补读。 */
+    function flush(sessionId) {
+        const id = String(sessionId)
+        return serial(id, async () => {
+            const state = dshState.get(id)
+            if (state === null || closed) return
+            const live = ctx.get('agents')?.get(SessionId(id))?.session
+            const lastSeq = live?.snapshotEvents().at(-1)?.seq
+            if (lastSeq === undefined || (state?.broken !== true && state?.lastSeq === lastSeq)) return
+            const ingested = await readSessionWhole(id, live)
+            if (dshState.get(id) !== null && ingested?.result?.written !== true) {
+                throw new ExperienceError('INGEST_UNAVAILABLE', `经历库未能追齐会话 ${id} 的最新记录`)
+            }
+        })
+    }
     const collectedKey = sessionId => `dsh-collected:${sessionId}`
     const frozenKey = sessionId => `dsh-frozen:${sessionId}`
+    const revisionKey = sessionId => `dsh-rev:${sessionId}`
 
     /** `legacy` 与 `unknown` 都按新分类写入；旧分类只由冻结分界保护。 */
     function settleDsh(sessionId, entries) {
@@ -412,16 +443,30 @@ export async function apply(ctx, config, options = {}) {
     }
 
     /**
+     * 冷读一个不在内存里的会话。不用 `readSession`：它每读一份都先把全部会话列一遍（每份读一次文件头），
+     * 启动时逐份收录就成了平方级，大量重复读取文件头会显著增加启动开销。
+     * `observeSession` 只 stat 这一份；补中断轮收尾、重放校验和 `readSession` 一样。
+     */
+    async function readStored(sessionId) {
+        const observation = await ctx.sessionQuery.observeSession(SessionId(sessionId), { projectionMode: 'none' })
+        try {
+            return { session: structuredClone(observation.header), inheritedEventCount: observation.inheritedEventCount, events: [...observation.events] }
+        } finally {
+            observation[Symbol.dispose]()
+        }
+    }
+
+    /**
      * 整份读一个会话。在内存里的会话读它自己的日志：`readSession` 会给读的时候没结束的一轮补一个收尾，
      * 补出来的事件占了 seq，之后真来的事件就接不上，每条都会再整份读一遍。
      */
-    async function readSessionWhole(sessionId, live = ctx.get('agents')?.get(SessionId(sessionId))?.session) {
+    async function readSessionWhole(sessionId, live, { revision } = {}) {
         if (closed) return null
         let snapshot
         try {
             snapshot = live !== undefined
                 ? { session: live.header, inheritedEventCount: live.inheritedEventCount, events: live.snapshotEvents() }
-                : await ctx.sessionQuery.readSession(SessionId(sessionId))
+                : await readStored(sessionId)
         } catch (error) {
             reportOnce('experience/session-read-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库读会话 ${sessionId} 失败（${describeError(error)}）` })
             return null
@@ -436,9 +481,10 @@ export async function apply(ctx, config, options = {}) {
         const events = allEvents.slice(snapshot.inheritedEventCount ?? 0)
         const boundary = establishBoundary(sessionId, format, allEvents)
         if (!boundary.allowed) return { sessionId, boundary }
+        // 事件数组只在喂的时候借给解析器；喂完放掉，不随 dshState 常驻。核心只在 undefined 时自己读会话。
         let replyEvents = allEvents
         const readers = {
-            replyOf: turn => core.replyOf(sessionId, turn, replyEvents),
+            replyOf: turn => core.replyOf(sessionId, turn, replyEvents ?? undefined),
             piecesOf: turn => core.replyPiecesOf(sessionId, turn),
         }
         const parser = createDshParser(sessionId, readers)
@@ -453,6 +499,7 @@ export async function apply(ctx, config, options = {}) {
             reportOnce('experience/ingest-failed', `${sessionId}:${error?.message ?? error}`, { sessionId, text: `经历库收录会话 ${sessionId} 失败（${describeError(error)}）；这一批未写入` })
             return null
         }
+        replyEvents = null
         const previous = dshState.get(sessionId)
         const state = {
             parser,
@@ -467,6 +514,10 @@ export async function apply(ctx, config, options = {}) {
             const result = await writeDsh(sessionId, parsed, { title, place: snapshot.session?.cwd, format, events, state, refill: true, boundary })
             if (!result.written) state.broken = true
             if (result.written && title !== undefined) archive.retitle(sessionId, title)
+            if (result.written === true && !state.broken && live === undefined && typeof revision === 'string' && revision !== ''
+                && ctx.get('agents')?.get(SessionId(sessionId)) === undefined) {
+                archive.setCursor(revisionKey(sessionId), revision)
+            }
             return { sessionId, boundary: result.boundary ?? boundary, result }
         } catch (error) {
             state.broken = true
@@ -476,17 +527,41 @@ export async function apply(ctx, config, options = {}) {
     }
 
     async function readAllSessions() {
-        let records
+        let records, revisions
         try {
             records = await ctx.sessionQuery.listSessions()
         } catch (error) {
             core.report('experience/session-list-failed', { text: `经历库列会话失败（${describeError(error)}）` })
             return
         }
+        const persistence = ctx.get('sessionPersistence')
+        if (typeof persistence?.list === 'function') {
+            try {
+                const snapshots = await persistence.list()
+                revisions = new Map(snapshots.map(snapshot => [String(snapshot.header.id), snapshot.revision]))
+            } catch {
+                // 取不到修订号时退回按原逻辑逐个补读。
+            }
+        }
         for (const record of records) {
             if (closed) return
             const sessionId = String(record.header.id)
-            await serial(sessionId, () => readSessionWhole(sessionId))
+            if (record.header?.origin === 'subagent') {
+                dshState.set(sessionId, null)
+                continue
+            }
+            await serial(sessionId, () => {
+                if (closed) return
+                const agent = ctx.get('agents')?.get(SessionId(sessionId))
+                const revision = revisions?.get(sessionId)
+                if (agent === undefined && typeof revision === 'string' && revision !== '' && archive.cursor(revisionKey(sessionId)) === revision) {
+                    const frozen = archive.cursor(frozenKey(sessionId))
+                    // 跳过时不建解析状态，首个实时事件会从内存日志建立状态。
+                    if (frozen !== undefined && frozen.format === record.header.version && frozen.basis !== 'paused'
+                        && frozen.pending !== true && !dshState.get(sessionId)?.broken) return
+                }
+                return readSessionWhole(sessionId, agent?.session, { revision })
+            })
         }
     }
 
@@ -508,7 +583,8 @@ export async function apply(ctx, config, options = {}) {
             if (step === 'reread') return readSessionWhole(sessionId, session)
             const events = session.snapshotEvents()
             state.updateReplyEvents?.(events)
-            const parsed = await state.parser.feed(event)
+            let parsed
+            try { parsed = await state.parser.feed(event) } finally { state.updateReplyEvents?.(null) }
             state.lastSeq = event.seq
             state.recent = [...(state.recent ?? []), event].slice(-256).sort((left, right) => left.seq - right.seq)
             const result = await writeDsh(sessionId, parsed, { place: session.header?.cwd, format, events, state })
@@ -533,7 +609,7 @@ export async function apply(ctx, config, options = {}) {
                 try {
                     snapshot = live !== undefined
                         ? { session: live.header, events: live.snapshotEvents() }
-                        : await ctx.sessionQuery.readSession(SessionId(id))
+                        : await readStored(id)
                 } catch (error) {
                     return { sessionId: id, ok: false, reason: 'session-read-failed', error: describeError(error) }
                 }
@@ -596,6 +672,34 @@ export async function apply(ctx, config, options = {}) {
     }
 
     /* ------------------------------------------------------------------ 读取用的小件 */
+
+    /** 同源服务按结构和原文读取；工具的权限、截断与使用计数仍由 read/thread 管理。 */
+    function timelineEntry(row) {
+        const provenance = row.origin === dshSource.id ? dshEntryProvenance(row.turn) : { turn: row.turn ?? undefined }
+        const { turn, speaker, teamSeqs } = provenance
+        let { sourceKind } = provenance
+        if (sourceKind === undefined && row.origin === dshSource.id) {
+            // 冻结区内的旧条目只留末条 link；旧群头仅用于辨认原账本，引用正文由账本提供。
+            const teamLink = /^([a-z0-9-]+):[1-9]\d*$/.exec(row.link ?? '')
+            if (row.kind === 'team-message' || (teamLink && row.text.startsWith(`【team ${teamLink[1]} 群消息】\n`))) sourceKind = 'team-message'
+        }
+        return {
+            ref: row.id, sessionId: row.session_id, source: row.source, origin: row.origin,
+            at: row.at, tie: row.tie, role: row.role, kind: row.kind, text: row.text,
+            ...(row.party === null ? {} : { party: row.party }),
+            ...(row.link === null ? {} : { link: row.link }),
+            ...(turn === undefined ? {} : { turn }),
+            ...(sourceKind === undefined ? {} : { sourceKind }),
+            ...(speaker === undefined ? {} : { speaker }),
+            ...(teamSeqs === undefined ? {} : { teamSeqs }),
+        }
+    }
+
+    const timeline = sessionId => timelineStatement.all(String(sessionId)).map(timelineEntry)
+    function entry(ref) {
+        const row = archive.get(String(ref))
+        return row === undefined ? undefined : timelineEntry(row)
+    }
 
     function opsOf(row) {
         if (row.role !== 'assistant') return undefined
@@ -1074,6 +1178,7 @@ export async function apply(ctx, config, options = {}) {
 
     ctx.provide(SERVICE, {
         registerSource, search, read, thread, setBoundary, refresh: pullAll, stats: () => archive.stats(), sample, digest, parsers,
+        flush, timeline, entry,
         noteUsage, favoriteRefs,
         /** 回复前核对断言的记录（检索模块写、读；表在经历库里，重建不清）。 */
         checks: {
@@ -1183,7 +1288,7 @@ export async function apply(ctx, config, options = {}) {
         parameters: {
             source: { type: 'string', description: '"memory", "notes", "documents" or "experience". Default all.' },
             order: { type: 'string', description: '"most" (default): most used first; "least_recent": longest unused first; "never": never used (memory or notes only).' },
-            roles: { type: 'array', items: { type: 'string' }, description: 'Callers to count: hub, worker (project sessions), background, tidy, external. Default hub and worker; ["all"] for every caller.' },
+            roles: { type: 'array', items: { type: 'string' }, description: 'Callers to count: hub, worker (project sessions), duty, background, tidy, external. Default hub and worker; ["all"] for every caller.' },
             refs: { type: 'array', items: { type: 'string' }, description: 'Only these entries.' },
             limit: { type: 'integer', description: '1-100, default 20.' },
         },

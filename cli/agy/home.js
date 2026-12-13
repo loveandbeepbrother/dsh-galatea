@@ -5,7 +5,7 @@
  * 都会和用户自己的用法互相踩。所以每个会话把进程的 `USERPROFILE`、`HOME` 指到
  * `<dataRoot>/galatea-cli/sessions/<目录名>/home`（`sessionHome`），agy 读写的都是这一份。
  *
- * 三个文件每次起进程前整份重写（`writeHome`）：钩子命令和 MCP 配置里带着这一轮才有效的令牌，轮结束就
+ * 配置文件每次起进程前整份重写（`writeHome`）：钩子命令和 MCP 配置里带着这一轮才有效的令牌，轮结束就
  * 作废，上一次写下的不能留着用；agy 换了字段名时也在这里一次改掉，不用去清旧目录里的残留。
  *
  * 不放规则文件：开头上下文（人格、记忆目录、这一轮的交接）由 DSH 的转发接在系统提示末尾，比 agy 的规则
@@ -19,8 +19,8 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { access, constants, mkdir, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 
 /** 目录名里原样留下的字符；别的换成 `_`。 */
 const NAME_SAFE = /[^A-Za-z0-9._-]/g
@@ -41,6 +41,34 @@ export function sessionHome(dataRoot, sessionId) {
     const id = String(sessionId)
     const name = `${id.replace(NAME_SAFE, '_')}-${shortHash(id)}`
     return join(dataRoot, 'galatea-cli', 'sessions', name, 'home')
+}
+
+/** 读取这一轮最近的 transcript 或任务日志时间；收到 init 前按会话目录扫描。 */
+export async function latestAgyProgress(home, conversationId) {
+    if (typeof home !== 'string' || home === '') return 0
+    const brain = join(home, '.gemini', 'antigravity-cli', 'brain')
+    let directories
+    if (conversationId == null) {
+        const entries = await readdir(brain, { withFileTypes: true }).catch(() => [])
+        directories = entries.filter(entry => entry.isDirectory()).map(entry => entry.name)
+    } else {
+        if (typeof conversationId !== 'string' || !/^[^/\\:]+$/.test(conversationId) || conversationId === '.' || conversationId === '..') return 0
+        directories = [conversationId]
+    }
+    const progress = await Promise.all(directories.map(async directory => {
+        const generated = join(brain, directory, '.system_generated')
+        const paths = [join(generated, 'logs', 'transcript.jsonl'), join(generated, 'logs', 'transcript_full.jsonl')]
+        const tasks = await readdir(join(generated, 'tasks'), { withFileTypes: true }).catch(() => [])
+        for (const task of tasks) {
+            if (task.isFile() && task.name.endsWith('.log')) paths.push(join(generated, 'tasks', task.name))
+        }
+        const times = await Promise.all(paths.map(async path => {
+            const info = await stat(path).catch(() => null)
+            return info?.isFile() ? info.mtimeMs : 0
+        }))
+        return times.reduce((latest, at) => Math.max(latest, at), 0)
+    }))
+    return progress.reduce((latest, at) => Math.max(latest, at), 0)
 }
 
 /** agy 叫钩子的四个事件。 */
@@ -104,10 +132,61 @@ async function writeFileAtomic(path, text) {
     await rename(temporary, path)
 }
 
-/** 三个配置文件相对会话目录的位置。 */
+/** 配置文件相对会话目录的位置。 */
 const SETTINGS = ['.gemini', 'antigravity-cli', 'settings.json']
 const HOOKS = ['.gemini', 'config', 'hooks.json']
 const MCP = ['.gemini', 'config', 'mcp_config.json']
+const SKILLS = ['.gemini', 'config', 'skills.json']
+
+/** 按会话授权解析用户级 skill，并按真实父目录生成 agy 的扫描条目。 */
+export async function resolveSessionSkills(skillsDir, allowedNames, { logger } = {}) {
+    const entries = []
+    const roots = new Set()
+    if (typeof skillsDir !== 'string' || skillsDir.trim() === '') return { entries, roots: [] }
+    const filtered = Array.isArray(allowedNames)
+    if (filtered && allowedNames.length === 0) return { entries, roots: [] }
+
+    let names
+    try {
+        names = await readdir(skillsDir)
+    } catch (error) {
+        if (error.code !== 'ENOENT') logger?.warn?.(`galatea-cli: 读取 skill 目录 ${skillsDir} 失败：${error.message}`)
+        return { entries, roots: [] }
+    }
+
+    const groups = new Map()
+    for (const name of names.sort()) {
+        if (name === 'synced' || name.startsWith('.') || (filtered && !allowedNames.includes(name))) continue
+        const directory = join(skillsDir, name)
+        const skill = join(directory, 'SKILL.md')
+        let realDir
+        try {
+            const info = await stat(skill).catch(error => {
+                if (error.code !== 'ENOENT') throw error
+            })
+            if (info === undefined) {
+                // 父目录也无法解析时，单独报告坏链。
+                await realpath(directory)
+                continue
+            }
+            if (!info.isFile()) continue
+            await access(skill, constants.R_OK)
+            realDir = await realpath(directory)
+            if (!(await stat(realDir)).isDirectory()) continue
+        } catch (error) {
+            if (error.code !== 'ENOTDIR') logger?.warn?.(`galatea-cli: 读取 skill ${directory} 失败：${error.message}`)
+            continue
+        }
+        roots.add(realDir)
+        const parent = dirname(realDir)
+        if (!groups.has(parent)) groups.set(parent, new Set())
+        groups.get(parent).add(basename(realDir))
+    }
+    for (const parent of [...groups.keys()].sort()) {
+        entries.push({ path: parent.replace(/\\/g, '/'), include_only: [...groups.get(parent)].sort() })
+    }
+    return { entries, roots: [...roots].sort() }
+}
 
 /** 开头上下文由转发接，规则文件每次删掉。 */
 const RULE_FILES = [
@@ -117,24 +196,67 @@ const RULE_FILES = [
     ['.gemini', 'config', 'GEMINI.md'],
 ]
 
+/** 把框架或配置里的外部 MCP 服务器条目规整成 agy `mcp_config.json` 接受的格式。 */
+export function formatAgyMcpServer(spec) {
+    if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return null
+    const out = {}
+    const url = typeof spec.serverUrl === 'string' && spec.serverUrl !== ''
+        ? spec.serverUrl
+        : (typeof spec.url === 'string' && spec.url !== '' ? spec.url : null)
+    if (url !== null) {
+        out.serverUrl = url
+        if (spec.headers && typeof spec.headers === 'object' && !Array.isArray(spec.headers)) out.headers = { ...spec.headers }
+    } else if (typeof spec.command === 'string' && spec.command !== '') {
+        out.command = spec.command
+        if (Array.isArray(spec.args)) out.args = spec.args.map(String)
+        if (spec.env && typeof spec.env === 'object' && !Array.isArray(spec.env)) out.env = { ...spec.env }
+        if (typeof spec.cwd === 'string' && spec.cwd !== '') out.cwd = spec.cwd
+    } else {
+        return null
+    }
+    if (typeof spec.timeoutSeconds === 'number' && Number.isFinite(spec.timeoutSeconds)) out.timeoutSeconds = spec.timeoutSeconds
+    if (Array.isArray(spec.enabledTools)) out.enabledTools = spec.enabledTools.map(String)
+    if (Array.isArray(spec.disabledTools)) out.disabledTools = spec.disabledTools.map(String)
+    if (typeof spec.disabled === 'boolean') out.disabled = spec.disabled
+    return out
+}
+
 /**
- * 把这一轮的三个配置文件写进会话目录（每次都整份重写）。
+ * 把这一轮的配置写进会话目录（每次都整份重写）。
  * @param home - `sessionHome` 交回的目录。
  * @param options.hooks - `hooksConfig` 交回的对象。
  * @param options.mcpUrl - MCP 端点的地址；辅助请求不配工具时给 null。
  * @param options.mcpToken - 这一轮用的令牌。
+ * @param options.extraMcpServers - 本会话挂的外部 MCP 服务器映射（如 chrome、codex）；保留名 `dsh` 不会被覆盖。
+ * @param options.skillEntries - 本轮的 skill 扫描条目；为空时清理旧配置。
  * @returns 写完了的 Promise。
  */
-export async function writeHome(home, { hooks, mcpUrl, mcpToken }) {
+export async function writeHome(home, { hooks, mcpUrl, mcpToken, auth = 'api-key', extraMcpServers = {}, skillEntries = [] }) {
     await mkdir(join(home, '.gemini', 'config'), { recursive: true })
     for (const parts of RULE_FILES) await removeIfPresent(join(home, ...parts))
-    await writeFileAtomic(join(home, ...SETTINGS), `${JSON.stringify({ modelProvider: 'gemini' }, null, 2)}\n`)
+    // 个人账号登录模式（account）不写 modelProvider，让 agy 直接使用本机钥匙串里的自身登录态。
+    const settings = auth === 'account' ? {} : { modelProvider: 'gemini' }
+    await writeFileAtomic(join(home, ...SETTINGS), `${JSON.stringify(settings, null, 2)}\n`)
     await writeFileAtomic(join(home, ...HOOKS), `${JSON.stringify(hooks, null, 2)}\n`)
     // agy 不展开配置里的环境变量，令牌只能写进文件。辅助请求（标题、压缩这类）不配工具：`mcpUrl` 给 null，写一份空的。
-    const mcp = mcpUrl === null
-        ? { mcpServers: {} }
-        : { mcpServers: { dsh: { serverUrl: mcpUrl, headers: { Authorization: `Bearer ${mcpToken}` } } } }
-    await writeFileAtomic(join(home, ...MCP), `${JSON.stringify(mcp, null, 2)}\n`)
+    let mcpServers = {}
+    if (mcpUrl !== null) {
+        if (extraMcpServers && typeof extraMcpServers === 'object' && !Array.isArray(extraMcpServers)) {
+            for (const [serverName, spec] of Object.entries(extraMcpServers)) {
+                if (serverName === 'dsh' || serverName.startsWith('dsh__')) continue
+                const formatted = formatAgyMcpServer(spec)
+                if (formatted !== null) mcpServers[serverName] = formatted
+            }
+        }
+        mcpServers.dsh = { serverUrl: mcpUrl, headers: { Authorization: `Bearer ${mcpToken}` } }
+    }
+    await writeFileAtomic(join(home, ...MCP), `${JSON.stringify({ mcpServers }, null, 2)}\n`)
+    const skillsPath = join(home, ...SKILLS)
+    if (Array.isArray(skillEntries) && skillEntries.length > 0) {
+        await writeFileAtomic(skillsPath, `${JSON.stringify({ entries: skillEntries }, null, 2)}\n`)
+    } else {
+        await removeIfPresent(skillsPath)
+    }
 }
 
 /** 换掉、去掉的环境变量（Windows 的环境变量不分大小写，按大写比）。 */
@@ -193,7 +315,7 @@ export function agyEnv(base, options) {
  * 起进程和资源声明共用的纯环境计划。声明阶段不需要端点、令牌或会话目录写入。
  * `sessionEnv` 跟踪来源而非比较碰巧相等的强制值；Windows 同名键只留最终一项。
  */
-export function planAgyEnv(base, requested, { home, gitConfig, platform = process.platform }) {
+export function planAgyEnv(base, requested, { home, gitConfig, platform = process.platform, auth = 'api-key', driverEnv = {} }) {
     const canonical = key => platform === 'win32' ? key.toUpperCase() : key
     const merged = {}
     const keys = new Map()
@@ -207,6 +329,7 @@ export function planAgyEnv(base, requested, { home, gitConfig, platform = proces
         merged[key] = value
     }
     for (const [key, value] of Object.entries(base)) put(key, value)
+    for (const [key, value] of Object.entries(driverEnv ?? {})) put(key, value)
     for (const [key, value] of Object.entries(requested)) {
         const name = canonical(key)
         if (requestedKeys.has(name)) sessionEnv = false
@@ -219,10 +342,20 @@ export function planAgyEnv(base, requested, { home, gitConfig, platform = proces
         env[key] = value
     }
     if (Object.keys(requested).some(key => DROPPED.has(key.toUpperCase()))) sessionEnv = false
+    const account = auth === 'account'
     // 静态强制值和运行时槽位同处声明，不再另抄一份受保护变量名单。
-    const slots = { GOOGLE_GEMINI_BASE_URL: 'baseUrl', DSH_CLI_HOOK_URL: 'hookUrl', DSH_CLI_HOOK_TOKEN: 'hookToken', DSH_CLI_TURN: 'turn' }
+    const slots = account
+        ? { DSH_CLI_HOOK_URL: 'hookUrl', DSH_CLI_HOOK_TOKEN: 'hookToken', DSH_CLI_TURN: 'turn' }
+        : { GOOGLE_GEMINI_BASE_URL: 'baseUrl', DSH_CLI_HOOK_URL: 'hookUrl', DSH_CLI_HOOK_TOKEN: 'hookToken', DSH_CLI_TURN: 'turn' }
     const proxy = noProxy(merged)
-    const forced = { USERPROFILE: home, HOME: home, GEMINI_API_KEY: 'dsh-placeholder', AGY_CLI_DISABLE_AUTO_UPDATE: 'true', NO_PROXY: proxy, no_proxy: proxy }
+    const forced = {
+        USERPROFILE: home,
+        HOME: home,
+        ...account ? {} : { GEMINI_API_KEY: 'dsh-placeholder' },
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+        NO_PROXY: proxy,
+        no_proxy: proxy,
+    }
     if (typeof gitConfig === 'string' && gitConfig !== '') forced.GIT_CONFIG_GLOBAL = gitConfig
     for (const key of [...Object.keys(forced), ...Object.keys(slots)]) {
         const name = canonical(key)

@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createDrain, drainDomainSpec } from '../core/drain.js'
 
-import { makeTableOf, makeDrain, settle, seedHeld } from './drain-harness.mjs'
+import { makeTableOf, makeDrain, settle, seedHeld, startupClock } from './drain-harness.mjs'
 
 test('development_fake 长退避放行后的晚到输入欠叫醒', async () => {
     let now = 0
@@ -430,53 +430,58 @@ test('unknown 计 unknown、报告含完整原文且删除记录', async () => {
     assert.deepEqual(unknown[0].data.message, { key: 'k', text })
 })
 
-test('start 时有存着的但没人调 replayHeld：停滞定时器触发报 core/drain-replay-stalled 并补交', async () => {
+test('启动补交发现无就绪事件的依赖晚到，清空后放行', async () => {
     const delivered = []
-    const { drain, reports, timers, table } = makeDrain({
+    const clock = startupClock()
+    const issues = new Map([['channels', '渠道尚未打开']])
+    const table = makeTableOf()
+    const drain = createDrain({
+        ...clock, table,
+        startupStatus: () => ({ assembled: true, issues, required: ['channels'] }),
+        dependenciesOf: (_, reply) => reply?.to === 'exit' ? ['channels'] : [],
         deliver: async (to, message) => { delivered.push(message.key); return { status: 'delivered' } },
+        report: (_, detail) => assert.fail(detail.text),
     })
-    await seedHeld(table, 'main', { key: 'k' })
+    await seedHeld(table, 'main', { key: 'k', reply: { to: 'exit' } })
     await drain.start()
-    assert.equal(drain.active, true)
-    const stall = timers.find(item => item.ms === 10 * 60_000)
-    assert.ok(stall)
-    stall.fn()
-    await settle()
+    await drain.replayHeld('restart')
+    assert.deepEqual(delivered, [])
+    issues.clear()
+    await clock.advance(2 * 60_000)
     assert.deepEqual(delivered, ['k'])
-    assert.equal(drain.active, false)
-    const stalled = reports.filter(item => item.kind === 'core/drain-replay-stalled')
-    assert.equal(stalled.length, 1)
-    assert.match(stalled[0].text, /过了 10 分钟还没开始补交/)
+    assert.equal(drain.status().phase, 'idle')
 })
 
-test('启动补交被挡住后，十分钟兜底重查当前前提并只交一次', async () => {
-    let ready = false
+test('启动补交短退避时旧件 A、B 和新件 N 同一解析目标保序', async () => {
+    const clock = startupClock()
+    const table = makeTableOf()
     const delivered = []
-    const { drain, timers, table } = makeDrain({
-        canReplayOnStartup: () => ready,
-        deliver: async (_, message) => { delivered.push(message.key); return { status: 'delivered' } },
+    let failed = false
+    const drain = createDrain({
+        ...clock, table, resolveTarget: to => to === 'hub' ? 'main' : to,
+        report() {},
+        deliver: async (_, { key }) => {
+            if (key === 'A' && !failed) { failed = true; return { status: 'unavailable' } }
+            delivered.push(key)
+            return { status: 'delivered' }
+        },
     })
-    const id = await seedHeld(table, 'main', { key: 'original-key' })
+    await seedHeld(table, 'hub', { key: 'A' })
+    await seedHeld(table, 'main', { key: 'B' })
     await drain.start()
-    const stall = timers.find(timer => timer.ms === 10 * 60_000)
     await drain.replayHeld('restart')
-    assert.equal(table('held').get(id).key, 'original-key')
-    assert.equal(stall.cleared, undefined)
-
-    ready = true
-    stall.fn()
-    await settle()
-    stall.fn()
-    await drain.replayHeld('restart')
-    assert.deepEqual(delivered, ['original-key'])
-    assert.equal(drain.active, false)
+    assert.equal(drain.blocks('main'), true)
+    assert.equal(drain.blocks('other'), false)
+    await drain.hold('main', { key: 'N' }, { at: 10_000 })
+    assert.deepEqual(delivered, [])
+    await clock.advance(60_000)
+    assert.deepEqual(delivered, ['A', 'B', 'N'])
+    assert.equal(drain.status().phase, 'idle')
 })
 
 test('真实 Loader 等待正常兑现，渠道导入或启动失败时保留 held', async () => {
     const { Entry, EntryTree } = await import('@deepseek-ai/cordis-plugin-loader')
-    const { assertStartupReplayReady } = await import('../core/index.js')
-    const { drain, table, timers } = makeDrain({ canReplayOnStartup: () => ready })
-    let ready = false
+    const { startupReplayStatus } = await import('../core/index.js')
     const errors = []
     const channel = {
         options: { name: '@loveandbeepbrother/dsh-galatea-channels' },
@@ -493,23 +498,28 @@ test('真实 Loader 等待正常兑现，渠道导入或启动失败时保留 he
             yield { options: { name: 'unrelated-optional-plugin' }, fiber: { state: 3 } }
         },
     }
-    const domains = new Map([['mind_framework_drain', { table }]])
+    const domains = new Map([['mind_framework_drain', {}]])
     const services = new Map([['loader', loader]])
     const ctx = { storageDomain: domains, get: name => services.get(name) }
+    const status = () => startupReplayStatus(ctx, domains.get('mind_framework_drain'), true, false)
+    const { drain, table } = makeDrain({
+        startupStatus: status,
+        dependenciesOf: (_, reply) => reply?.to === 'exit' ? ['channels'] : [],
+    })
     const restore = async () => {
         await loader.await()
-        assertStartupReplayReady(ctx, domains.get('mind_framework_drain'))
-        ready = true
         await drain.replayHeld('restart')
     }
-    const id = await seedHeld(table, 'main', { key: 'original-key' })
+    const id = await seedHeld(table, 'main', { key: 'original-key', reply: { to: 'exit' } })
     await drain.start()
     const init = Entry.prototype.init.call(channel)
     await loader.await()
     await init
     assert.deepEqual(errors, ['渠道导入失败'])
     assert.equal(channel.fiber, undefined)
-    await assert.rejects(restore(), /补交依赖未启动/)
+    await restore()
+    assert.match(status().issues.get('channels'), /补交依赖未启动/)
+    assert.equal(table('held').get(id).key, 'original-key')
 
     channel.fiber = { state: 1 }
     channel.fiber.inertia = Promise.resolve().then(() => {
@@ -518,13 +528,14 @@ test('真实 Loader 等待正常兑现，渠道导入或启动失败时保留 he
         throw new Error('渠道恢复写入失败')
     })
     await assert.doesNotReject(loader.await())
-    await assert.rejects(restore(), /补交依赖未启动/)
-    timers.find(timer => timer.ms === 10 * 60_000).fn()
-    await settle()
+    await restore()
+    assert.match(status().issues.get('channels'), /补交依赖未启动/)
     assert.equal(table('held').get(id).key, 'original-key')
 
     channel.fiber.state = 2
-    await assert.rejects(restore(), /渠道恢复服务未就绪/)
+    await restore()
+    assert.match(status().issues.get('channels'), /渠道恢复服务未就绪/)
+    assert.equal(table('held').get(id).key, 'original-key')
     domains.set('galatea_channels', {})
     services.set('assistantChannels', {})
     await restore()
@@ -536,8 +547,12 @@ for (const outcome of ['晚到就绪', '核验失败后修复', '卸载后才就
     test(`Core 启动补交：Loader 已结算、团队域${outcome}`, async t => {
         const { makeHarness, waitFor, withTimeout } = await import('./harness.mjs')
         const { EntryTree } = await import('@deepseek-ai/cordis-plugin-loader')
-        const h = await makeHarness(t, { core: false, coreConfig: { contentDirectory: null } })
+        const clock = startupClock(1000)
+        const h = await makeHarness(t, { core: false, coreConfig: { contentDirectory: null }, coreDeps: clock })
         const agent = await h.createSession('main')
+        const initialCore = await h.mountCore()
+        await initialCore.sessions.assign('main', 'team', { team: 'test', member: 'member', by: { kind: 'program', plugin: 'test' } })
+        await h.unmountCore()
         const { loader, storageDomain } = h.ctx
         const teamName = '@loveandbeepbrother/dsh-galatea-team'
         const teamSpec = { ...drainDomainSpec, name: 'galatea_team' }
@@ -607,17 +622,6 @@ for (const outcome of ['晚到就绪', '核验失败后修复', '卸载后才就
         await original.table('delivered').put(terminal, { heldId: terminal, at: 0 })
         await original.close()
 
-        const setTimer = globalThis.setTimeout
-        const clearTimer = globalThis.clearTimeout
-        let stall
-        t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
-            const timer = setTimer(callback, ms, ...args)
-            if (ms === 10 * 60_000) stall = () => {
-                clearTimer(timer)
-                callback(...args)
-            }
-            return timer
-        })
         const inboxKeys = () => agent.inbox.nextStep.map(item => item.source.deliveryKey)
         try {
             const core = await h.mountCore()
@@ -635,8 +639,7 @@ for (const outcome of ['晚到就绪', '核验失败后修复', '卸载后才就
                 await h.unmountCore()
                 verification.resolve()
                 await opening
-                stall()
-                await settle()
+                await clock.advance(10 * 60_000)
                 assert.deepEqual(inboxKeys(), [])
                 const reopened = await storageDomain.open(drainDomainSpec)
                 assert.equal(reopened.table('held').get(id).key, 'original-key')
@@ -649,8 +652,7 @@ for (const outcome of ['晚到就绪', '核验失败后修复', '卸载后才就
                 verification.reject(new Error('团队域打开失败'))
                 await assert.rejects(opening, /团队域打开失败/)
             }
-            stall()
-            await settle()
+            await clock.advance(10 * 60_000)
             assert.deepEqual(inboxKeys(), [])
             assert.equal(held.get(id).key, 'original-key')
             assert.equal(core.drain.active, true)
@@ -668,8 +670,7 @@ for (const outcome of ['晚到就绪', '核验失败后修复', '卸载后才就
             assert.deepEqual(inboxKeys(), ['original-key', 'new-while-held'])
             h.ctx.reflect.notify(['loader'])
             h.ctx.reflect.notify(['loader'])
-            stall()
-            await settle()
+            await clock.advance(10 * 60_000)
             assert.equal((await core.deliver('main', message('new-after-replay'))).status, 'delivered')
             assert.deepEqual(inboxKeys(), ['original-key', 'new-while-held', 'new-after-replay'])
         } finally {

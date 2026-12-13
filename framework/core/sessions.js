@@ -19,7 +19,7 @@ import { z } from 'zod'
 import { settingsTables } from './settings.js'
 
 /** 存起来的角色；`subagent` 现算、不存。 */
-export const STORED_ROLES = Object.freeze(['hub', 'worker', 'background', 'tidy', 'external', 'team'])
+export const STORED_ROLES = Object.freeze(['hub', 'worker', 'background', 'tidy', 'external', 'team', 'own-time', 'duty'])
 /** 需要准入的角色；准入名单是核心定义，不由角色自行登记。 */
 export const ADMISSION_ROLES = Object.freeze(['team'])
 export const ROLES = Object.freeze([...STORED_ROLES, 'subagent'])
@@ -59,7 +59,7 @@ export const sessionsDomainSpec = defineDomain({
  * @param deps.headerOf - 按会话编号取上游会话 header（会话不在内存里时为 `undefined`）。
  * @param deps.now - 取当前时间（测试用）。
  */
-export function createSessions(domain, { headerOf, workspaces = () => [], excludedRoot = null, now = Date.now }) {
+export function createSessions(domain, { headerOf, workspaces = () => [], excludedRoot = null, now = Date.now, dutyEnabled = () => true }) {
     const roles = () => domain.table('roles')
     const changes = () => domain.table('role_changes')
     const listeners = new Set()
@@ -84,6 +84,14 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
         return null
     }
 
+    function storedDuty() {
+        for (const [sessionId, value] of roles().entries()) if (value.role === 'duty') return sessionId
+        return null
+    }
+
+    const duty = () => dutyEnabled() ? storedDuty() : null
+    const isStoredDuty = sessionId => roles().get(String(sessionId))?.role === 'duty'
+
     /** 定了某个角色的会话（存储里的，不管在不在内存里）。 */
     function withRole(role) {
         return [...roles().entries()].filter(([, value]) => value.role === role).map(([sessionId]) => String(sessionId))
@@ -92,7 +100,7 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
     function roleOf(sessionId) {
         const id = String(sessionId)
         const stored = roles().get(id)
-        if (stored !== undefined) return stored.role
+        if (stored !== undefined) return stored.role === 'duty' && !dutyEnabled() ? null : stored.role
         if (subagents.has(id) || headerOf(id)?.origin === 'subagent') return 'subagent'
         return null
     }
@@ -125,10 +133,23 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
         })
     }
 
-    /** 给会话定一个角色（中枢只能经 `setHub`，子代理现算）。 */
+    /** 换值班会话：旧的值班会话解除角色。 */
+    function setDuty(sessionId, { by } = {}) {
+        checkBy(by)
+        const id = String(sessionId)
+        return serial(async () => {
+            const previous = storedDuty()
+            if (previous === id) return
+            if (previous !== null) await change(previous, null, { by })
+            await change(id, 'duty', { by })
+        })
+    }
+
+    /** 给会话定一个角色（中枢和值班各有专用入口，子代理现算）。 */
     function assign(sessionId, role, { label, by, team, member } = {}) {
         checkBy(by)
         if (role === 'hub') throw new TypeError('中枢只能经 setHub 换')
+        if (role === 'duty') throw new TypeError('值班只能经 setDuty 换')
         if (!STORED_ROLES.includes(role)) throw new TypeError(`没有这种会话角色：${role}`)
         if (role === 'team' && (team === undefined || member === undefined)) throw new TypeError('team 角色需要 team 和 member')
         if (role === 'team' && (!/^[a-z0-9-]+$/.test(team) || !/^[a-z0-9-]+$/.test(member))) throw new TypeError('team 和 member 只能包含小写字母、数字和连字符')
@@ -209,5 +230,5 @@ export function createSessions(domain, { headerOf, workspaces = () => [], exclud
     /** 创建方登记的稳定标签，不从可编辑的会话标题推断。 */
     const labelOf = sessionId => roles().get(String(sessionId))?.label ?? null
     const cwdOf = id => headerOf(String(id))?.cwd || cwds.get(String(id))
-    return Object.freeze({ hub, roleOf, labelOf, withRole, setHub, assign, release, on, noteAgent, cwdOf, projectOf, teamOf, membersOf })
+    return Object.freeze({ hub, duty, isStoredDuty, roleOf, labelOf, withRole, setHub, setDuty, assign, release, on, noteAgent, cwdOf, projectOf, teamOf, membersOf })
 }

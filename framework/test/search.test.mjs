@@ -16,8 +16,8 @@ const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 const T0 = Date.parse('2026-11-05T10:00:00+08:00')
 const entry = (id, thread, minute, role, kind, text) => ({ id, thread, at: T0 + minute * 60_000, tie: minute, role, kind, text })
 
-async function setup(t, { embed, documents = [] } = {}) {
-    const h = await makeHarness(t, { controller: true })
+async function setup(t, { embed, documents = [], coreConfig } = {}) {
+    const h = await makeHarness(t, { controller: true, coreConfig })
     const dir = await mkdtemp(join(tmpdir(), 'search-'))
     const fibers = []
     t.after(async () => {
@@ -133,10 +133,16 @@ test('可见范围：项目会话只看本项目的经历和记忆、自己的�
     const shared = await mkdtemp(join(tmpdir(), 'search-shared-'))
     t.after(() => rm(shared, { recursive: true, force: true }))
     await writeFile(join(shared, 'all.md'), '# 共用文档\n共同词\n')
-    const { h, call } = await setup(t, { documents: [{ path: docs, label: '私', scope: 'hub' }, { path: shared, label: '公', scope: 'shared' }] })
+    const { h, call } = await setup(t, {
+        documents: [{ path: docs, label: '私', scope: 'hub' }, { path: shared, label: '公', scope: 'shared' }],
+        coreConfig: { duty: { enabled: true } },
+    })
     const source = h.ctx.experience.registerSource({ id: 'test-scope', label: '来源', category: 'dsh' })
-    source.append([entry('s-main', 'main', 1, 'user', '用户', '共同词 中枢说的'), entry('s-writer', 'writer', 2, 'user', '用户', '共同词 项目里说的')])
+    source.append([entry('s-main', 'main', 1, 'user', '用户', '共同词 中枢说的'), entry('s-writer', 'writer', 2, 'user', '用户', '共同词 项目里说的')], {
+        ops: [{ id: 's-op', thread: 'main', at: T0 + 180_000, tie: 3, tool: 'Grep', detail: '共同词 工具轨迹' }],
+    })
     await call('main', 'assistant_memory_write', { title: '共同词 全局', summary: '摘要', body: '正文' })
+    await call('writer', 'assistant_memory_write', { title: '共同词 项目', summary: '摘要', body: '正文' })
     await call('main', 'assistant_note_write', { action: 'add', body: '共同词 中枢便签' })
     await call('writer', 'assistant_note_write', { action: 'add', body: '共同词 项目便签' })
     await h.ctx.search.syncNow()
@@ -153,7 +159,14 @@ test('可见范围：项目会话只看本项目的经历和记忆、自己的�
     assert.match(groupOf(worker, '文档').items[0].line, /all\.md/)
     assert.equal(refs(worker, '便签').length, 1)
     assert.match(groupOf(worker, '便签').items[0].line, /项目便签/)
-    assert.equal(refs(worker, '记忆').length, 1, '全局记忆看得到')
+    assert.equal(refs(worker, '记忆').length, 2, '全局和本项目记忆看得到')
+
+    await h.ctx.core.sessions.setDuty('stranger', { by: BY })
+    const duty = await call('stranger', 'assistant_search', { query: '共同词', perSource: 20 })
+    for (const label of ['经历', '工具轨迹', '记忆', '便签', '文档']) {
+        assert.ok(refs(hub, label).length > 0, label)
+        assert.deepEqual(refs(duty, label).sort(), refs(hub, label).sort(), label)
+    }
 })
 
 test('向量：两路合并；向量挂了退回关键词并写明；连续失败熔断，不再等；文档算向量，只算一次', async (t) => {

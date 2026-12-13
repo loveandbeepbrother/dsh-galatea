@@ -14,19 +14,23 @@
  * @module @loveandbeepbrother/dsh-galatea-channels
  */
 
+import { openStorageDomain, sqliteDomainPath } from '@loveandbeepbrother/dsh-galatea/storage'
 import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, mkdir, readFile, realpath, stat } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import QRCode from 'qrcode'
 import Schema from '@deepseek-ai/schemastery'
-import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createMainTextIngress } from './channel-ingress.js'
-import { CHANNEL_NOTICE_SOURCE, CHANNEL_SPEAKER, createChannelRuntime, channelTableSchemas, NO_SEND_MARKERS, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, SENDING_VOICE_DETAIL, sendingPushText, WAIT_MARKERS } from './runtime.js'
+import { detectImageType } from './media.js'
+import { CHANNEL_NOTICE_SOURCE, CHANNEL_SPEAKER, createChannelRuntime, NO_SEND_MARKERS, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, SENDING_VOICE_DETAIL, sendingPushText, WAIT_MARKERS } from './runtime.js'
 import { QUOTA_NOTICE_DEFAULTS } from './quota-notices.js'
 import { replyLanguageOf } from './replies.js'
+import { buildChannelDomainSpec } from './storage-spec.js'
+
+export { buildChannelDomainSpec } from './storage-spec.js'
 
 /** 绑定会话里给助手的等待约定（第一句按会话接的是私聊还是群另写）。 */
 const WAIT_GUIDANCE = [
@@ -60,22 +64,45 @@ export const CHANNEL_RULES = [
 ].join('')
 
 /**
- * 绑定会话的渠道约定（`galatea-channels-wait` 节）：接着群的会话写明是哪个群、怎么改；中枢写明回复走哪个渠道、群可以各接一个会话。
+ * 会话的渠道约定（`galatea-channels-wait` 节）：接着群的会话写明是哪个群、怎么改；中枢写明回复走哪个渠道、群可以各接一个会话。
  * 两种都带上发送约定 `CHANNEL_RULES`。绑定、改绑后这一节变了，Claude Code 会话下一轮会收到“渠道约定已更新”。
+ * 自己的时间会话只说明如何主动发私聊。
  * @param runtime - 渠道运行态。
  * @param sessionId - 会话 id。
- * @returns 这一节的文字；不是绑定会话时为空串。
+ * @returns 这一节的文字。
  */
-export function channelGuidance(runtime, sessionId, quiet) {
+export function channelGuidance(runtime, sessionId, quiet, role) {
+    if (role === 'duty') return '本会话的最终回复留在 DSH 桌面。需要转告中枢时，用 `assistant_session_send`。'
+    if (runtime != null && role === 'own-time') {
+        const order = runtime.replyPlan?.().order ?? []
+        const route = order.length === 0
+            ? '优先用用户最近说话的渠道。'
+            : `按中枢设置的 ${order.join('、')} 顺序发送，都发不了时用用户最近说话的渠道。`
+        return [
+            '本会话每一轮的最终回复只留在 DSH 桌面。要给用户发手机私聊时，调用 `assistant_channel_send`。',
+            route,
+            '要发图片，在 `text` 里用 Markdown 图片写本机绝对路径（`![说明](绝对路径)`）。支持 PNG、JPEG、WebP、GIF，单张不超过 10MB。要发文件，在 `files` 里填写本机绝对路径。',
+        ].join('\n')
+    }
     if (runtime === null || typeof runtime?.boundSessionIds !== 'function' || !runtime.boundSessionIds().has(sessionId)) return ''
     const group = typeof runtime.groupOfSession === 'function' ? runtime.groupOfSession(sessionId) : null
     if (group !== null) {
+        if (runtime.teamGroupInbound?.(sessionId)) {
+            return [
+                `本会话接着用户的${group.label ?? ''}群「${group.name}」（群号 ${group.groupId}）。群里用户本人发来的原话和图片进入团队，制作人可在团队里查看。`,
+                '要让用户看到消息，用 `team_post` 并传入 `to: ["user"]`。直接回复团队投递的这条用户消息时，最终回复会自动加上成员署名并同步到群。',
+                '用户要解绑这个群、或把它改接到别的会话时，请用户在中枢里说（`assistant_channel_group` 只有中枢能用）。',
+            ].join('\n')
+        }
+        const teamSync = runtime.teamGroupReplies?.(sessionId)
         return [
             `本会话接着用户的${group.label ?? ''}群「${group.name}」（群号 ${group.groupId}）：群里用户本人说的话进这个会话，你的回复发回这个群。`,
-            '每一轮最后的那段文字发不发到群里，看这一轮由什么开始：用户在群里或桌面上说的话、派活完成、持续工作、后台任务完成这类程序开的轮，都发到群里；'
+            teamSync
+                ? '用户开启、插话或接着回答用户的轮，回复发回这个群。程序开启的轮在看板 @user，写给用户看的内容会同步到群。'
+                : '每一轮最后的那段文字发不发到群里，看这一轮由什么开始：用户在群里或桌面上说的话、派活完成、持续工作、后台任务完成这类程序开的轮，都发到群里；'
                 + `程序开的轮在休息时段（${quiet}）里攒到时段结束再发。中枢转来的话（除非开头写明回复会发到群里）、team 消息、外部调用方开的轮，回复只留在这个会话里，不进群。`,
             `这一轮不需要用户看到时（例如内部进度、验收的中间步骤、已经用 \`assistant_channel_send\` 说过），整条只回复 \`${NO_SEND_MARKERS[0]}\`，不写其他任何内容。`
-                + '回复不进群的轮里要让用户知道什么，用 `assistant_channel_send` 发到这个群。',
+                + (teamSync ? '' : '回复不进群的轮里要让用户知道什么，用 `assistant_channel_send` 发到这个群。'),
             WAIT_GUIDANCE,
             STEER_GUIDANCE,
             '用户要解绑这个群、或把它改接到别的会话时，请用户在中枢里说（`assistant_channel_group` 只有中枢能用）。',
@@ -146,6 +173,8 @@ export const Config = Schema.object({
         .description('一个平台断开多久后经别的渠道告诉用户一次（短暂重连不算）；0 不告诉'),
     busyNoticeMinutes: Schema.natural().default(10)
         .description('用户本人的话在会话一轮里排着、过了这么多分钟还没交进会话时，渠道先回一句“收到了”；0 不发；最多 1440（再多按 1440 算）'),
+    staleIncomingMinutes: Schema.natural().default(30)
+        .description('入站消息在待准入或结果不明状态停留多少分钟后报 Watchdog；0 关闭'),
     quotaNotices: Schema.object({
         usageWarnLevels: Schema.array(Schema.number()).default([...QUOTA_NOTICE_DEFAULTS.usageWarnLevels])
             .description('用量提前提醒的几档（占比）；每个窗口每档提醒一次'),
@@ -174,11 +203,6 @@ export const Config = Schema.object({
 
 /** The service name the routes and the client agree on. */
 const SERVICE = 'assistantChannels'
-
-/** Domain identity: renaming either half orphans stored rows. */
-const DOMAIN_NAME = 'galatea_channels'
-// 2：绑定的续收位置 cursor 只有用得着的平台（微信）写。新装的直接从第 2 版开始。
-const DOMAIN_VERSION = 2
 
 /** 单 Host 租约目录与拼图缓存目录：官方 dshHomePath 下渠道自己的目录。 */
 const LEASE_DIRECTORY = 'galatea-channels'
@@ -331,7 +355,7 @@ export async function replyLanguageCheck(runtime, input) {
 
 /**
  * 执行 `assistant_session_send`：别的会话只能发给中枢；中枢按 `to` 找目标（会话 id、会话标题、项目标题、群号或群名）。
- * 经核心的入口 `core.deliver` 交出：出处记成调用的会话，同一次工具调用重试不重复。
+ * 普通消息经 `core.deliver` 交出，给中枢的知会写进附提醒表。同一次工具调用重试不重复。
  * 对方那一轮的回复往哪去由去向定：发给中枢的照常发到手机；发给接群会话的默认留在它自己的会话，
  * `reply: 'group'` 时发到它接的群（`{to:'exit'}`）。
  * @returns 给助手看的结果。
@@ -340,6 +364,8 @@ export async function runSessionSend(ctx, runtime, core, args, exec) {
     const agent = exec?.agent
     const caller = String(agent?.session?.id ?? '')
     if (caller === '') return '没有发出：无法确定调用会话。'
+    const imagePaths = args.images ?? []
+    if (args.notice === true && imagePaths.length > 0) return '没有发出：notice 模式只支持纯文字，不能附带图片。'
     const text = String(args.text ?? '').trim()
     if (text === '') return '没有发出：text 不能为空。'
     if (args.reply !== undefined && args.reply !== 'group') return '没有发出：reply 只能是 "group"，或者不填。'
@@ -347,6 +373,7 @@ export async function runSessionSend(ctx, runtime, core, args, exec) {
     // 发给谁按框架核心的中枢认。
     const main = core.sessions.hub() ?? undefined
     const to = typeof args.to === 'string' ? args.to.trim() : ''
+    const notice = args.notice === true && caller !== main
     let target
     let header
     if (main !== undefined && caller === main) {
@@ -380,23 +407,66 @@ export async function runSessionSend(ctx, runtime, core, args, exec) {
         if (to !== '' && to !== main && to !== '中枢' && to !== 'hub') return '没有发出：这个会话只能发给中枢（不填 to）。'
         if (args.reply === 'group') return '没有发出：reply: "group" 只在中枢发给接群的会话时用。'
         target = main
-        header = `【项目会话转来：${await sessionTitleOf(ctx, caller) ?? caller}】`
+        if (core.sessions.duty?.() === caller) {
+            header = '【值班转来】'
+        } else if (!notice) {
+            const sender = await sessionTitleOf(ctx, caller) ?? caller
+            header = `【项目会话转来：${sender}】`
+        }
     }
     const group = target !== main && runtime.exitSessions?.().some(item => item.sessionId === target && item.as === 'group') === true
     if (args.reply === 'group' && !group) return '没有发出：对方没有接群，reply: "group" 用不了。'
     const toGroup = args.reply === 'group'
-    const where = toGroup ? '（这一轮的回复会发到你接的群里。）' : group ? '（这一轮的回复留在这个会话里，不发到群里，也不会转回给中枢。）' : ''
+    // 中枢转来的话写明回复去向：不回群的轮，对方不知道回复回不到中枢，查完只回在自己会话里。
+    const tell = '要让中枢知道，用 assistant_session_send 发给中枢。'
+    const where = toGroup ? '（这一轮的回复会发到你接的群里。）'
+        : target === main ? ''
+        : group ? `（这一轮的回复留在这个会话里，不发到群里，也不会转回给中枢；${tell}）`
+        : `（这一轮的回复留在这个会话里，不会转回给中枢；${tell}）`
     const key = `session-${caller}-${String(exec?.callId ?? `${Date.now()}`)}`
     // 这次转话的关联编号：接收方的条目带着它，结果里也写出来，发送方记录里的这次调用就能和接收方对上（同一次调用重试时不变）。
     const link = linkOf(key)
+    const speaker = { kind: 'session', sessionId: caller }
     let result
     try {
+        if (notice) {
+            const body = header === undefined ? text : `${header}\n${text}`
+            await core.attach('hub', `notice:session:${JSON.stringify([caller, exec.callId])}`, body, { speaker })
+            return '已附给中枢，等中枢处理时一起读。'
+        }
+        const images = []
+        for (const path of imagePaths) {
+            if (!isAbsolute(path)) return `没有发出：图片路径必须是本机绝对路径（${path}）。`
+            const verdict = await core.hooks.run('toolBefore', {
+                sessionId: caller,
+                executor: 'host',
+                tool: { kind: 'read', name: 'read_file', target: path },
+                cwd: core.sessions.cwdOf(caller) ?? '',
+            })
+            if (verdict?.deny) return `没有发出：没有权限读取该图片（${verdict.deny}）。`
+            const real = await realpath(path)
+            if (real !== path) {
+                const realVerdict = await core.hooks.run('toolBefore', {
+                    sessionId: caller,
+                    executor: 'host',
+                    tool: { kind: 'read', name: 'read_file', target: real },
+                    cwd: core.sessions.cwdOf(caller) ?? '',
+                })
+                if (realVerdict?.deny) return `没有发出：没有权限读取该图片（${realVerdict.deny}）。`
+            }
+            if (!(await stat(real)).isFile()) return `没有发出：图片路径不是常规文件（${path}）。`
+            const bytes = await readFile(real)
+            const mediaType = detectImageType(bytes)
+            if (mediaType === null) return `没有发出：不是 PNG、JPEG、WebP 或 GIF 图片（${path}）。`
+            images.push({ mediaType, data: bytes.toString('base64') })
+        }
         result = await core.deliver(target, {
             key,
             text: `${header}${where}\n${text}`,
             source: { kind: SESSION_SOURCE, from: caller },
-            speaker: { kind: 'session', sessionId: caller },
+            speaker,
             link,
+            ...images.length > 0 ? { images } : {},
             ...toGroup ? { reply: { to: 'exit' } } : {},
         })
     } catch (error) {
@@ -432,6 +502,7 @@ function groupRefusal(result, label) {
         case 'NOT_CONNECTED': return `没有执行：${account}现在没连上，查不了它在哪些群里，稍后再试。`
         case 'SESSION_REQUIRED': return '没有执行：要写明接到哪个会话。'
         case 'SESSION_TASK': return '没有执行：项目任务会话不能接群。'
+        case 'SESSION_DUTY': return '没有执行：值班会话不能接群。'
         case 'SESSION_MAIN': return '没有执行：中枢已经接着私聊，不能再接群。'
         case 'SESSION_UNKNOWN': return '没有执行：这个会话打不开。'
         case 'SESSION_ARCHIVED': return '没有执行：这个会话已经归档。'
@@ -442,7 +513,7 @@ function groupRefusal(result, label) {
 }
 
 /**
- * 执行 `assistant_channel_group`：调用者与目标的规则在运行态里核对，这里只找会话、写中文结果。
+ * 执行 `assistant_channel_group`：查找目标会话并给出中文结果。
  * @param ctx - 插件上下文。
  * @param runtime - 渠道运行态。
  * @param args - 工具参数。
@@ -497,6 +568,7 @@ export async function runGroupTool(ctx, runtime, args, exec) {
         }
         target = { sessionId: caller }
     }
+    if (ctx.core?.sessions.isStoredDuty?.(target.sessionId)) return refused({ reason: 'SESSION_DUTY' })
     const result = await runtime.bindGroup({ caller, group, sessionId: target.sessionId, sessionTitle: target.title, replace: args.replace === true })
     if (result.status === 'refused') return refused(result)
     if (result.status === 'same') return `群「${result.name}」（${result.groupId}）本来就接着「${result.session}」，没有改。`
@@ -516,27 +588,6 @@ export async function runGroupTool(ctx, runtime, args, exec) {
  */
 function qrToSvg(text) {
     return QRCode.toString(text, { type: 'svg', errorCorrectionLevel: 'M' })
-}
-
-/**
- * 渠道三张表的域声明。
- *
- * schema 直接来自 runtime 的 `channelTableSchemas`；官方 `defineDomain` 校验
- * 域名、版本、布局和表名，配置错误在模块加载期失败。
- *
- * @returns 交给 `storageDomain.open` 的域 spec。
- */
-export function buildChannelDomainSpec() {
-    const tables = {}
-    for (const table of Object.keys(channelTableSchemas)) {
-        tables[table] = { valueSchema: channelTableSchemas[table] }
-    }
-    return defineDomain({
-        name: DOMAIN_NAME,
-        version: DOMAIN_VERSION,
-        layout: 'per-record',
-        tables: tables,
-    })
 }
 
 /**
@@ -568,14 +619,14 @@ export async function apply(ctx, config = {}) {
         closing: null,
     }
 
-    // 绑定渠道的会话里，助手可以先不回复、等对方说完；其他会话不出现这段说明。
+    // 绑定会话与自己的时间会话在开场时收到各自的渠道约定。
     ctx.effect(() => ctx.core.segment({
         name: 'galatea-channels-wait',
         order: 9_500,
         // 只描述这个会话接着哪个渠道、回复怎么发：所有执行方开对话都要。
         audience: 'opening',
         nativeTarget: 'section',
-        text: ({ sessionId }) => channelGuidance(state.runtime, String(sessionId), ctx.core.quietHours.describe()),
+        text: ({ sessionId, role }) => channelGuidance(state.runtime, String(sessionId), ctx.core.quietHours.describe(), role),
     }), 'message-channels-framework: wait segment')
 
     const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
@@ -617,6 +668,13 @@ export async function apply(ctx, config = {}) {
     }), 'message-channels-framework: exit')
     // 回复语言核对：登记在核心的 `turnEnd`，插件停用时注销。
     ctx.effect(() => core.hooks.on('turnEnd', input => replyLanguageCheck(state.runtime, input), { id: REPLY_LANGUAGE_CHECK }), 'message-channels-framework: reply language check')
+    ctx.effect(() => core.hooks.on('turnStart', ({ sessionId, origin, messages }) => {
+        if (origin === 'steer' || !state.runtime?.teamGroupReplies(sessionId)) return {}
+        if (state.runtime.teamGroupInbound(sessionId)) return {}
+        const opener = messages?.[0]
+        if (opener?.source?.reply?.onBehalfOfUser === true || (opener && core.provenance.resolve(opener).speaker.kind === 'user')) return {}
+        return { context: '这一轮的回复不发进群；要用户看到的话写到看板 @user，会同步到群。' }
+    }, { id: 'channels-team-group-opening' }), 'message-channels-framework: team group opening')
     // 换了中枢：私聊的消息按新中枢准入、回复，马上对一次账（攒着没交的私聊消息也是这时交进去）。
     ctx.effect(() => core.sessions.on('changed', ({ from, to }) => {
         if (from !== 'hub' && to !== 'hub') return
@@ -633,17 +691,19 @@ export async function apply(ctx, config = {}) {
         name: 'assistant_session_send',
         description: 'Send a message to another DSH session. From any session other than the hub (中枢), it always goes to the hub (omit `to`): use it to report something the hub must know or decide, instead of leaving a note. '
             + 'From the hub, `to` names the target: a session id, an exact session title, a project title (meaning its 「项目·项目会话」), or a group number or exact group name (meaning the session attached to that group). '
-            + 'The target receives it headed 【中枢转来】 or 【项目会话转来：<name>】, marked as coming from this session, not from the user; if it is idle it starts a turn right away, if it is busy it handles it right after the current turn. '
+            + 'A regular message carries its sender heading (【中枢转来】, 【值班转来】 or 【项目会话转来：<name>】) and is marked as coming from this session. If the target is idle it starts a turn right away. If it is busy it handles the message after the current turn. '
             + 'Where the target\'s reply goes: a message to the hub is answered to the user\'s phone as usual. A message to any other session is answered inside that session only: the reply is not sent to the user and does not come back to you. '
             + 'To have a session attached to a group answer in its group (e.g. "tell the group the draft is ready"), pass reply: "group". Retrying the same tool call does not send twice.',
         parameters: {
             text: { type: 'string', required: true, description: 'What to tell the other session, self-contained.' },
+            images: { type: 'array', items: { type: 'string' }, description: 'Optional local absolute paths of images (PNG/JPEG/WebP/GIF) to send alongside text.' },
             to: { type: 'string', description: 'Hub only: target session id, session title, project title, or group number/name.' },
+            notice: { type: 'boolean', description: 'When sending to the hub, attach an FYI without starting a turn.' },
             reply: { type: 'string', description: 'Hub only, target attached to a group: "group" sends the target\'s reply this turn to its group. Without it the reply stays in the target session.' },
         },
         output,
         execute: async (args, exec) => runSessionSend(ctx, state.runtime, core, args ?? {}, exec),
-    }), { effect: 'write', alwaysLoad: true, allow: who => who?.kind === 'session' && ['hub', 'worker', 'background'].includes(who.role) })
+    }), { effect: 'write', alwaysLoad: true, allow: who => who?.kind === 'session' && ['hub', 'worker', 'background', 'own-time', 'duty'].includes(who.role) })
 
     // 说一句话就能解绑、改绑群：工具只给中枢；运行态另外核对调用者与目标。
     core.tool(defineTool({
@@ -672,10 +732,10 @@ export async function apply(ctx, config = {}) {
     core.tool(defineTool({
         name: 'assistant_channel_send',
         description: 'Send a message to the user\'s phone right now, in the middle of your turn, without ending it: say what you are about to do before long work, report progress, or send images first. '
-            + 'It goes to the channel the user last wrote from among those that can deliver right now (a group session only to its own group). Images are Markdown images with a local absolute path in `text`; `files` are local absolute paths sent as files, unchanged; when that channel cannot send files, a file goes through another channel that can, or is sent as text (small text files) or as its path on the computer, and the result says how. '
+            + 'It goes to the channel the user last wrote from among those that can deliver right now (a group session only to its own group). In an own-time session, it follows the hub\'s private chat channel order. Images are Markdown images with a local absolute path in `text`; `files` are local absolute paths sent as files, unchanged; when that channel cannot send files, a file goes through another channel that can, or is sent as text (small text files) or as its path on the computer, and the result says how. '
             + 'WeChat allows 10 replies per user message and the official QQ bot 4, shared by this tool, your final reply and any parts left over from earlier; when they run out the rest waits for the next message from the user. On the official QQ bot all text of one call is one part (per 1000 characters) placed first, then one part per image and per file. '
             + 'On these two channels this tool always leaves one reply for your final reply, and the result says how many parts were sent, how many did not fit, and how many replies are left. '
-            + 'Your final reply is still sent when the turn ends; do not repeat there what you already sent.',
+            + 'In an own-time session, your final reply stays in DSH. For a turn with an automatic phone reply, the final reply is sent when the turn ends, so avoid repeating what you already sent.',
         parameters: {
             text: { type: 'string', description: 'Text to send now; may contain Markdown images with local absolute paths.' },
             files: { type: 'array', items: { type: 'string' }, description: 'Local absolute paths of files to send as files.' },
@@ -684,11 +744,24 @@ export async function apply(ctx, config = {}) {
         execute: async (args, exec) => {
             const runtime = state.runtime
             if (runtime === null) throw new Error('QQ、微信渠道还没有连接')
-            // 发送范围按调用方：子代理按父会话（不拿子代理自己的会话去查绑定），外部调用方按中枢。
+            // 发送范围按调用方：自己的时间会话与外部调用方经中枢发送。
             const who = core.caller(exec)
-            const sessionId = who.kind === 'external' ? core.sessions.hub() ?? '' : sessionOf(who) ?? ''
+            const ownTime = who.kind === 'session' && who.role === 'own-time'
+            const sessionId = ownTime || who.kind === 'external' ? core.sessions.hub() ?? '' : sessionOf(who) ?? ''
             if (sessionId === '') return '没有发出：认不出是哪个会话在发。'
-            const result = await runtime.push({ sessionId, text: String(args?.text ?? ''), files: args?.files ?? [], by: who })
+            const result = await runtime.push({
+                sessionId, text: String(args?.text ?? ''), files: args?.files ?? [], by: who,
+                ...ownTime ? { privateOnly: true, prefer: config.replyOrder } : {},
+            })
+            const delivered = (result.status === 'sent' && ((result.sent ?? 0) > 0 || (result.unknown ?? 0) > 0))
+                || result.status === 'sending' || result.status === 'queued'
+            if (ownTime && delivered) {
+                try {
+                    await ctx.get('reflection')?.recordOwnTimeSend?.()
+                } catch {
+                    // 渠道已经接下发送，记账失败时仍返回渠道的结果。
+                }
+            }
             // 排在同一个对象的别的批后面、这次还没轮到：告诉模型它还没发出，不要当作已送达、也不要重发。
             if (result.status === 'queued') return QUEUED_PUSH_TEXT
             // 交给平台了、到点还没确认发完：说清还在发、结果稍后告诉，不要重发。
@@ -696,6 +769,7 @@ export async function apply(ctx, config = {}) {
             if (result.status !== 'sent') {
                 if (result.reason === 'NOT_BOUND') return '没有发出：这个会话没有绑定 QQ 或微信。'
                 if (result.reason === 'NO_REPLIES_LEFT') {
+                    if (ownTime) return `没有发出：这条消息只剩 ${result.repliesLeft} 次回复（或已过期）。等用户下次在渠道发消息后再试。`
                     return `没有发出：这条消息只剩 ${result.repliesLeft} 次回复（或已过期），要留给最终回复。要发的内容写进最终回复。`
                 }
                 return '没有发出：对方还没有在 QQ 或微信上发过消息。'
@@ -707,7 +781,7 @@ export async function apply(ctx, config = {}) {
         alwaysLoad: true,
         // team 成员只能用 team: true 的工具；谁能调仍由 allow 管，所以 team 里只有接群的成员（制作人）拿得到。
         team: true,
-        allow: who => (who?.kind === 'session' && (who.role === 'hub' || servesGroup(who.sessionId))) || (who?.kind === 'external' && who.readOnly !== true),
+        allow: who => (who?.kind === 'session' && who.role !== 'duty' && (who.role === 'hub' || who.role === 'own-time' || servesGroup(who.sessionId))) || (who?.kind === 'external' && who.readOnly !== true),
     })
 
     ctx.effect(() => {
@@ -746,7 +820,8 @@ export async function apply(ctx, config = {}) {
             if (storage === null || typeof storage !== 'object' || typeof storage.open !== 'function') {
                 throw new TypeError('galatea-channels: storageDomain.open is unavailable')
             }
-            const domain = await storage.open(buildChannelDomainSpec())
+            const spec = buildChannelDomainSpec()
+            const domain = await openStorageDomain(ctx, spec, sqliteDomainPath(ctx, spec))
             if (domain === null || typeof domain !== 'object') {
                 throw new TypeError('galatea-channels: storageDomain.open returned no domain')
             }
@@ -767,6 +842,9 @@ export async function apply(ctx, config = {}) {
                 platforms: platforms,
                 createIngress: createMainTextIngress,
                 domain: domain,
+                teamGroupTarget: sessionId => ctx.get('assistantTeam')?.groupSyncTarget(sessionId),
+                teamGroupInbound: groupId => ctx.get('assistantTeam')?.hasGroupInbound?.(groupId) === true,
+                admitTeamGroupMessage: payload => ctx.get('assistantTeam')?.admitGroupMessage?.(payload),
                 // 手机上的话常分条发：最后一条之后安静一段（配置 mergeWaitSeconds，默认 20 秒）再一起准入，来一条顺延一次；
                 // 从第一条起最多攒 2 分钟。等多久因人而异，装好以后请用户按自己的节奏调（见 README）。
                 mergeTextMs: (config.mergeWaitSeconds ?? 20) * 1000,
@@ -785,6 +863,7 @@ export async function apply(ctx, config = {}) {
                 pushed: recordPush,
                 // 断开、没送到、英文旁白、回复被挡下经框架核心报：谁来收由核心管，渠道不认。
                 report: (kind, detail) => ctx.core.report(kind, detail),
+                staleIncomingMinutes: config.staleIncomingMinutes,
                 downChecks: Math.max(1, config?.health?.downChecks ?? 2),
                 undeliveredGraceMs: (config?.health?.undeliveredGraceMinutes ?? 2) * 60_000,
                 // 连着被平台确定没发出就暂停这个绑定一阵。

@@ -1,18 +1,18 @@
 // @runs-on: both
 /**
  * 执行方接到框架核心上：装上框架真实的核心和上游真实的设施，看执行方登记了什么、核心怎么认它。
- * 除了最后一条（看核心的钩子经执行方进到 Claude Code），不跑真正的一轮（适配器自己的测试管那些），Agent SDK 只给一个占位。
+ * 需要开轮的用例给 Agent SDK 一段模拟输出，其余用例使用占位 SDK。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import * as ExecutorModule from '../index.js'
 import { QUOTA_SOURCE, SURFACE_SOURCE } from '../plan.js'
 import { repliesDomainSpec } from '../../framework/core/replies.js'
-import { SessionId, createUserMessage, makeHarness, waitFor, withTimeout } from '../../framework/test/harness.mjs'
+import { SessionId, createUserMessage, makeHarness, memoryPressure, waitFor, withTimeout } from '../../framework/test/harness.mjs'
 
 import * as ContextModule from '../../framework/context/index.js'
 import * as SearchModule from '../../framework/search/index.js'
@@ -28,6 +28,115 @@ async function withExecutor(t, config = { auth: 'existing-login' }) {
     t.after(() => fiber.dispose())
     return h
 }
+
+test('内存守护 95% 保留有后台任务的 SDK 进程，98% 只关闭被停会话的进程', async t => {
+    const pressure = memoryPressure()
+    const h = await makeHarness(t, { coreDeps: pressure.deps, coreConfig: { memoryGuard: { reportOnly: false } } })
+    const sdkPath = join(h.root, 'development-fake-memory-guard-sdk.mjs')
+    await writeFile(sdkPath, `
+export const closed = []
+
+export function query({ prompt, options }) {
+    const interrupted = Promise.withResolvers()
+    async function* outputs() {
+        yield { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'development-fake-background' }] }
+        let turns = 0
+        for await (const { uuid } of prompt) {
+            turns += 1
+            if (options.model === 'opus' && turns === 2) await interrupted.promise
+            yield { type: 'result', subtype: 'success', result: '好了', user_message_uuids: [uuid] }
+        }
+    }
+    return Object.assign(outputs(), {
+        async interrupt() { interrupted.resolve() },
+        close() {
+            closed.push(options.model)
+            interrupted.resolve()
+        },
+    })
+}
+`)
+    const sdk = await import(pathToFileURL(sdkPath).href)
+    const fiber = await h.ctx.plugin(ExecutorModule.default ?? ExecutorModule, { sdkEntry: sdkPath, defaultCwd: h.root, auth: 'existing-login' })
+    t.after(() => fiber.dispose())
+    const send = (agent, text) => agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    const agents = new Map()
+    for (const [id, model] of [['cc-stop', 'opus'], ['cc-keep', 'sonnet']]) {
+        const handle = await h.ctx.agents.create({
+            sessionId: SessionId(id), meta: { cwd: h.root, agentPreset: 'plain-preset' },
+            agentOptions: { provider: 'agent-sdk', model },
+            setup: async agentCtx => { await h.ctx.agentPresets.mount(agentCtx, 'plain-preset') },
+        })
+        t.after(() => handle.dispose())
+        await h.ctx.core.sessions.assign(id, 'worker', { label: '项目会话', by: BY })
+        agents.set(id, handle.agent)
+        send(handle.agent, '开始后台工作')
+        await waitFor(async () => (await h.turnEnds(id)).at(-1)?.data.reason.kind === 'completed', `${id} 首轮完成`)
+        await handle.agent.whenIdle()
+        const { busy, background, backgroundJobs } = await h.ctx.core.executors.activity(id)
+        assert.deepEqual({ busy, background, backgroundJobs }, {
+            busy: false,
+            background: 1,
+            backgroundJobs: [{ id: 'development-fake-background', source: 'agent-sdk', kind: 'task', summary: '', startedAt: null }],
+        })
+    }
+
+    pressure.free = 40
+    await pressure.tick()
+    assert.deepEqual(sdk.closed, [])
+
+    send(agents.get('cc-stop'), '等到本轮被中止')
+    await waitFor(async () => (await h.ctx.core.executors.activity('cc-stop')).busy, '目标 SDK 已开始下一轮')
+    pressure.free = 10
+    await pressure.tick()
+    await waitFor(async () => (await h.turnEnds('cc-stop')).at(-1)?.data.reason.kind === 'aborted', '目标会话轮被中止')
+    await waitFor(() => sdk.closed.length > 0, '目标 SDK 进程关闭')
+    assert.deepEqual(sdk.closed, ['opus'])
+    assert.equal((await h.ctx.core.executors.activity('cc-keep')).background, 1)
+})
+
+test('SDK 知会：下一轮带入，成功后签收，后续轮不再收到', async (t) => {
+    const h = await makeHarness(t)
+    const sdkPath = join(h.root, 'notice-sdk.mjs')
+    const seen = []
+    globalThis.__noticeSdkInputs = seen
+    t.after(() => { delete globalThis.__noticeSdkInputs })
+    await writeFile(sdkPath, [
+        'export async function* query({ prompt, options }) {',
+        '    for await (const message of prompt) {',
+        '        const submit = options.hooks.UserPromptSubmit[0].hooks[0]',
+        "        const submitted = await submit({ prompt: 'development_fake SDK 提问' })",
+        "        globalThis.__noticeSdkInputs.push(submitted.hookSpecificOutput?.additionalContext ?? '')",
+        "        yield { type: 'assistant', parent_tool_use_id: null, user_message_uuids: [message.uuid], message: { content: [{ type: 'text', text: '好了' }], usage: { input_tokens: 1, output_tokens: 1 } } }",
+        "        yield { type: 'result', subtype: 'success', is_error: false, result: '好了', user_message_uuids: [message.uuid], usage: { input_tokens: 1, output_tokens: 1 } }",
+        '    }',
+        '}',
+    ].join('\n'))
+    const fiber = await h.ctx.plugin(ExecutorModule.default ?? ExecutorModule, { sdkEntry: sdkPath, defaultCwd: h.root, auth: 'existing-login' })
+    t.after(() => fiber.dispose())
+    const id = 'cc-notice'
+    const handle = await h.ctx.agents.create({
+        sessionId: SessionId(id), meta: { cwd: h.root, agentPreset: 'plain-preset' },
+        agentOptions: { provider: 'agent-sdk', model: 'opus' },
+        setup: async agentCtx => { await h.ctx.agentPresets.mount(agentCtx, 'plain-preset') },
+    })
+    t.after(() => handle.dispose())
+    await h.ctx.core.sessions.setHub(id, { by: BY })
+    await h.ctx.core.attach('hub', 'notice', 'development_fake SDK 知会正文', {
+        speaker: { kind: 'external', name: 'development-fake-external' },
+    })
+    assert.equal(seen.length, 0)
+    for (const [index, input] of ['第一轮', '第二轮'].entries()) {
+        handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: input }], source: { kind: 'user' } }))
+        await waitFor(async () => (await h.turnEnds(id)).length === index + 1, input)
+        await handle.agent.whenIdle()
+        assert.equal((await h.turnEnds(id)).at(-1).data.reason.kind, 'completed')
+        assert.equal(seen[index].includes('development_fake SDK 知会正文'), index === 0)
+        await waitFor(() => !h.ctx.core.pending('hub', 'notice'), 'SDK 知会已签收')
+    }
+    assert.match(seen[0], /^（以下来自外部调用方 development-fake-external，[^\n]*不是用户本人发言[^\n]*\n[^\n]*知会[^\n]*不用回[^\n]*\ndevelopment_fake SDK 知会正文$/m)
+    assert.doesNotMatch(seen[0], /【知会·/)
+})
 
 test('设置变更接 SDK 正式登记能力：已加载会话下一次 query 用新线，另一个会话不变', async t => {
     const h = await makeHarness(t)
@@ -169,7 +278,7 @@ test('正式 SDK 声明与实际 query 的末端自定义环境保真一致', as
     }
 })
 
-test('执行方登记：agent-sdk 路由的会话归它，额度状态问它的闸门；不登记中途插话（只有提问在轮中交）', async (t) => {
+test('执行方登记：agent-sdk 路由的会话归它，并登记轮中插话和用户级 skill 能力', async (t) => {
     const h = await withExecutor(t)
     const listed = h.ctx.core.executors.list().find(entry => entry.id === 'agent-sdk')
     assert.ok(listed, '登记了')
@@ -179,7 +288,7 @@ test('执行方登记：agent-sdk 路由的会话归它，额度状态问它的�
     // 五个时机的核对都由执行方自己在 Claude Code 的钩子里调，所以都在可选能力里声明。
     assert.ok(listed.optional.includes('hooks'), '登记了 hooks')
     assert.ok(listed.optional.includes('finalDisplay'), '登记了定稿显示能力')
-    assert.ok(!listed.optional.includes('steer'))
+    for (const capability of ['steer', 'steerSeen', 'skills', 'skillFilter']) assert.ok(listed.optional.includes(capability), capability)
     assert.ok(listed.optional.includes('boundary') && listed.optional.includes('handoffTurn'), '认得 DSH 边界、切走前能写交接')
 
     const handle = await withTimeout(h.ctx.agents.create({
@@ -192,7 +301,8 @@ test('执行方登记：agent-sdk 路由的会话归它，额度状态问它的�
     assert.equal((await h.ctx.core.executors.executorOf('cc-session')).id, 'agent-sdk')
     assert.equal((await h.ctx.core.executors.executorOf('cc-session')).optional.surface.source, SURFACE_SOURCE, '免判来源就是它交进会话用的那个')
     assert.equal(await h.ctx.core.quota.state('cc-session'), 'ok', '闸门没关')
-    assert.equal(await h.ctx.core.executors.has('cc-session', 'steer'), false)
+    assert.equal(await h.ctx.core.executors.has('cc-session', 'steer'), true)
+    assert.equal(await h.ctx.core.executors.steerState('cc-session', { messageId: 'not-queued' }), 'deferred')
     for (const event of ['turnStart', 'toolBefore', 'toolAfter', 'turnEnd', 'turnSettled']) {
         assert.equal(await h.ctx.core.executors.has('cc-session', `hooks.${event}`), true, event)
     }
@@ -396,7 +506,7 @@ test('经 harness 接上核心的钩子：core.hooks 上登记的拒绝，执行
 })
 
 
-test('0487：外部输入开轮，本人插话经 PostToolUse 触发同轮先搜；下一整轮注入不变', async t => {
+test('外部输入开轮，本人插话经 PostToolUse 触发同轮先搜；下一整轮注入不变', async t => {
     const h = await makeHarness(t)
     let release
     const state = { waiting: new Promise(resolve => { release = resolve }), started: [], after: [] }
@@ -437,6 +547,9 @@ export async function* query({ prompt, options }) {
     handle.agent.steer(short)
     handle.agent.steer(question)
     await waitFor(() => [short, question].every(input => handle.agent.inbox.nextStep.some(message => message.id === input.id)), '同批两条插话在收件箱')
+    for (const message of [short, question]) {
+        assert.equal(await h.ctx.core.executors.steerState('development-fake-search', { messageId: message.id, executorId: 'agent-sdk' }), 'queued')
+    }
     assert.equal(short.source.intent, undefined, '短句原件也不被改写')
     assert.equal(question.source.intent, undefined, '入口不改收件箱原件')
     release()

@@ -1,6 +1,6 @@
 {
     "name": "@loveandbeepbrother/dsh-galatea-cli",
-    "version": "0.1.0-preview.5",
+    "version": "0.1.0-preview.6",
     "description": "Galatea executor for command-line coding agents (Google's agy for now): runs DSH sessions through a per-turn CLI process with its own config directory, DSH hooks and tools, and a local model forwarder that keeps the API key out of the CLI. 经命令行编码代理跑 DSH 会话。",
     "keywords": [
         "dsh-plugin",
@@ -23,10 +23,13 @@
     "main": "./index.js",
     "exports": {
         ".": "./index.js",
+        "./client": "./client.js",
         "./package.json": "./package.json"
     },
     "files": [
         "index.js",
+        "routes.js",
+        "client.js",
         "adapter.js",
         "config.js",
         "store.js",
@@ -40,6 +43,7 @@
         "agy/failure.js",
         "agy/home.js",
         "agy/hooks.js",
+        "agy/quota-watch.js",
         "agy/tools.js",
         "cordis.patch.yml",
         "README.md",
@@ -50,6 +54,10 @@
         "dsh": ">=0.2.2-rc.5 <0.3.0-0"
     },
     "dsh": {
+        "client": {
+            "platform": "web",
+            "inject": ["@deepseek-ai/dsh-client-ui-workspace"]
+        },
         "bundle": {
             "patch": "./cordis.patch.yml"
         }
@@ -68,7 +76,7 @@
         "@deepseek-ai/schemastery": ">=3.18.5"
     },
     "peerDependencies": {
-        "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.5 <0.2.0",
+        "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.6 <0.2.0",
         "@deepseek-ai/cordis": ">=4.0.5",
         "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
         "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3.0-0",

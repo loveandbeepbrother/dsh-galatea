@@ -28,6 +28,7 @@ import { freezeMessage } from '@deepseek-ai/dsh-llm'
 export const INTENTS = Object.freeze(['prompt', 'context'])
 /** 这一种消息给哪些执行方：`native-only` 只对原生有用，别的执行方不交（和段、工具的 audience 同一个意思）。 */
 export const SOURCE_AUDIENCES = Object.freeze(['all', 'native-only'])
+export const ON_DRAIN_MODES = Object.freeze(['stash', 'discard'])
 const CONTEXT_FORMS = new Set(['instructions', 'catalog', 'snapshot', 'recall'])
 export const ATTACHMENT_MESSAGE_SOURCE = 'mind-framework-attachments'
 // source.kind: 'turn-gate' 是核心叫醒控制信号（历史名称）；发起插件看 source.speaker.plugin。
@@ -49,14 +50,20 @@ export const ATTACHMENT_MESSAGE_SOURCE = 'mind-framework-attachments'
 export const BUILTIN_SOURCES = Object.freeze({
     'user': { intent: 'prompt' },
     'user-question-reply': { intent: 'prompt', annotate: false },
-    'user-approval': { intent: 'context', annotate: false },
+    'user-approval': { intent: 'context', annotate: false, onDrain: 'discard' },
+    'agent-instructions': { intent: 'context', annotate: false, onDrain: 'discard' },
+    'working-directory': { intent: 'context', annotate: false, onDrain: 'discard' },
+    'plan-mode': {
+        intent: 'context', annotate: false,
+        forms: { notice: { intent: 'context', annotate: false, onDrain: 'discard' } },
+    },
     'schedule': {
         intent: 'prompt', annotate: false, speaker: { kind: 'program', plugin: 'schedule' }, reply: { onBehalfOfUser: true },
-        forms: { notice: { intent: 'context', reply: undefined } },
+        forms: { notice: { intent: 'context', reply: undefined, onDrain: 'discard' } },
     },
     ...Object.fromEntries([
         'tmux-context', 'model-selection', 'runtime-context', 'ptc-mode', 'tool-registry', 'action-cards',
-        'repeat-tool-reminder', 'plan-mode', 'working-directory', 'agent-instructions', 'skill-invocation', 'skill-catalog',
+        'repeat-tool-reminder', 'skill-invocation', 'skill-catalog',
         'session-reference', 'compact-checkpoint', 'hooks-claude-code', 'hooks-codex', 'dsh-session-title-llm',
     ].map(kind => [kind, { intent: 'context', annotate: false }])),
     // 只对原生有用的上游消息：运行时快照（别的执行方的开头上下文从核心的段拿）、DSH 自己压缩留下的摘要、
@@ -79,16 +86,17 @@ export const BUILTIN_SOURCES = Object.freeze({
     'agent-message': { annotate: true },
     'goal': { annotate: false },
     'tool-goal': { annotate: false },
-    'tool-jobs': { annotate: false },
+    'tool-jobs': { annotate: false, speaker: { kind: 'program', plugin: 'tool-jobs' }, onDrain: 'stash' },
     'cordis-host-runner': { annotate: false },
 })
 
-function validateSourceFields({ intent, annotate, audience }) {
+function validateSourceFields({ intent, annotate, audience, onDrain }) {
     if (intent !== undefined && !INTENTS.includes(intent)) throw new TypeError(`intent 只能是 ${INTENTS.join('、')}`)
     if (annotate !== undefined && typeof annotate !== 'boolean') throw new TypeError('annotate 要是 true 或 false')
     if (audience !== undefined && !SOURCE_AUDIENCES.includes(audience)) throw new TypeError(`audience 只能是 ${SOURCE_AUDIENCES.join('、')}`)
-    if (intent === undefined && annotate === undefined && audience === undefined) {
-        throw new TypeError('declareSource 至少要写 intent、annotate 或 audience')
+    if (onDrain !== undefined && !ON_DRAIN_MODES.includes(onDrain)) throw new TypeError(`onDrain 只能是 ${ON_DRAIN_MODES.join('、')}`)
+    if (intent === undefined && annotate === undefined && audience === undefined && onDrain === undefined) {
+        throw new TypeError('declareSource 至少要写 intent、annotate、audience 或 onDrain')
     }
 }
 
@@ -134,9 +142,9 @@ export function createClassifier({ report, hub = () => null, roleOf = () => unde
 
     /**
      * 替一个 kind 登记声明（给改不动的生产者用；第三方插件也可以替自己的 kind 登记）。
-     * @param declaration - `{ intent?, speaker?, reply?, annotate?, audience?, forms? }`；`annotate: false` 表示自带说明，不用标；
+     * @param declaration - `{ intent?, speaker?, reply?, annotate?, audience?, onDrain?, forms? }`；`annotate: false` 表示自带说明，不用标；
      *   `audience: 'native-only'` 表示只对原生有用，别的执行方不交（默认 `all`）。
-     *   顶层和 `forms` 中的每个声明均至少要写 `intent`、`annotate` 或 `audience`。
+     *   `onDrain` 声明无投递键消息在排空时的处置。顶层和每个 form 均至少要写上述四个行为字段之一。
      * @returns 撤销这次登记。
      */
     function declareSource(kind, declaration) {

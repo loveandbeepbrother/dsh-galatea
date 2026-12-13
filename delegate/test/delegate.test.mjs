@@ -13,7 +13,7 @@ import { mkdir } from 'node:fs/promises'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { writeFile as writeFileAsync } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { ACL_PATH_ENV, Config, apply, createAclChecker, inject, reportText, unknownRoutes, usageOf } from '../index.js'
 import { createCodexCliRoute, quote, usageFromEvents } from '../routes/codex-cli.js'
 import { createNativeRoute } from '../routes/native.js'
@@ -31,7 +31,7 @@ afterEach(async () => {
 /** 替身的上下文：工具、存储、事件、核心的 deliver/report/caller。 */
 const SERVICE_KEYS = ['core', 'storageDomain', 'agents', 'tools']
 
-function harness({ who = { kind: 'session', role: 'hub', sessionId: 'main' }, config = {}, services = {}, checkAcl = async () => ({ ok: true }), stored = [], childEvents = [], deps = {}, waitTables = new Map(), endedHook, saveHook } = {}) {
+function harness({ who = { kind: 'session', role: 'hub', sessionId: 'main' }, config = {}, services = {}, checkAcl = async () => ({ ok: true }), stored = [], childEvents = [], deps = {}, waitTables = new Map(), endedHook, saveHook, waitSaveHook } = {}) {
     const tools = new Map()
     const records = new Map(stored.map(job => [job.jobId, job]))
     const listeners = new Map()
@@ -46,7 +46,10 @@ function harness({ who = { kind: 'session', role: 'hub', sessionId: 'main' }, co
     const waitDomain = { table(name) {
         if (!waitTables.has(name)) waitTables.set(name, new Map())
         const rows = waitTables.get(name)
-        return { entries: () => [...rows], get: id => rows.get(id), put: async (id, row) => rows.set(id, structuredClone(row)) }
+        return { entries: () => [...rows], get: id => rows.get(id), put: async (id, row) => {
+            await waitSaveHook?.(name, row)
+            rows.set(id, structuredClone(row))
+        } }
     } }
     // 真等待服务，只有时钟、存储和末端投递是 development_fake。
     const waits = createWaits(waitDomain, {
@@ -179,6 +182,70 @@ function wire(h, options = {}) {
     return { settings, subagents, carriers, archived, archiveCalls }
 }
 
+function wireDiskSessions(t, h, options = {}) {
+    const base = mkdtempSync(join(tmpdir(), 'development_fake_delegate_sessions-'))
+    const root = join(base, 'sessions')
+    const paths = new Map(), agents = new Map(), sessions = new Map(), unarchived = [], lifecycle = []
+    const writeSession = (id, dir = join(root, 'cwd-bucket', id)) => {
+        const file = join(dir, 'events.jsonl')
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(file, '{"type":"development_fake"}\n')
+        paths.set(id, file)
+        return dir
+    }
+    mkdirSync(root)
+    t.after(() => rm(base, { recursive: true, force: true }))
+    const wired = wire(h, {
+        ...options,
+        onStart(spec) {
+            writeSession(spec.childId)
+            agents.set(spec.childId, { session: { id: spec.childId } })
+            options.onStart?.(spec)
+        },
+        async dispose(run) {
+            await options.dispose?.(run)
+            lifecycle.push('child-disposed')
+            agents.delete(run.spec.childId)
+        },
+    })
+    const get = h.ctx.get
+    const registry = get('workspaceRegistry')
+    h.ctx.get = key => ({
+        agents: {
+            get: id => agents.get(id),
+            async create({ sessionId, meta }) {
+                writeSession(sessionId)
+                const agent = { session: { id: sessionId, header: { cwd: meta.cwd } } }
+                agents.set(sessionId, agent)
+                return { agent, async dispose() {
+                    await options.carrierDispose?.(sessionId)
+                    lifecycle.push('parent-disposed')
+                    agents.delete(sessionId)
+                } }
+            },
+        },
+        sessions,
+        sessionPersistence: {
+            config: { root },
+            stat: async id => existsSync(paths.get(id) ?? '') ? { location: { kind: 'jsonl', path: paths.get(id) } } : undefined,
+        },
+        sessionQuery: { listSessions: async () => options.listSessions?.() ?? [] },
+        workspaceRegistry: { ...registry, async unarchiveSession(id) {
+            unarchived.push(id)
+            options.onUnarchive?.(id)
+        } },
+    })[key] ?? get(key)
+    const readEvents = h.ctx.core.readEvents
+    h.ctx.core.readEvents = async id => existsSync(paths.get(id) ?? '') ? readEvents(id) : []
+    return { ...wired, base, root, paths, agents, sessions, unarchived, lifecycle, writeSession }
+}
+
+async function waitFor(predicate, message) {
+    const limit = Date.now() + 2_000
+    while (!predicate() && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(predicate(), message)
+}
+
 /** 别的插件的路由（替身）：`start` 交回的 `done` 由测试控制，`signal` 中止时 reject；记下 cleanup 调用。 */
 function fakeRoute(name, { available = { ok: true }, cleanupError } = {}) {
     const calls = { started: [], cleaned: [], finish: null }
@@ -223,7 +290,7 @@ test('子会话第一轮激活前已绑定测试工具；非派活、别的子�
     const { subagents } = wire(h, { result, onStart(spec) {
         const tool = h.tools.get('assistant_test_run')
         const who = { kind: 'session', sessionId: 'development_fake-carrier', viaSubagent: { sessionId: spec.childId } }
-        assert.equal([...h.records.values()].at(-1).childSessionId, undefined, '任务记录尚未补子会话')
+        assert.equal([...h.records.values()].at(-1).childSessionId, spec.childId, '激活前已保存子会话号')
         assert.equal(tool.meta.subagent, true)
         assert.equal(tool.meta.allow(who), [...h.records.values()].at(-1).mode === 'workspace-write')
         if ([...h.records.values()].at(-1).mode === 'workspace-write') {
@@ -266,7 +333,7 @@ test('原生可写派活从准入占到子会话收尾，重叠派活和补权�
         await archiving.promise
         await assert.rejects(h.call('assistant_delegate', args), new RegExp(first.jobId))
     } finally { archived.resolve() }
-    while (h.records.get(first.jobId)?.state !== 'done') await new Promise(resolve => setImmediate(resolve))
+    await waitFor(() => h.records.get(first.jobId)?.state === 'done' && !writers.conflict(cwd), '清理完成后释放工作树')
     const again = await h.call('assistant_delegate', args)
     assert.notEqual(again.jobId, first.jobId)
     while (h.records.get(again.jobId)?.state !== 'done') await new Promise(resolve => setImmediate(resolve))
@@ -678,6 +745,85 @@ test('取消：只能取消自己派的，中枢能取消全部；取消后记�
     assert.equal(h.tools.get('assistant_delegate_cancel').meta.allow({ kind: 'external', name: 'outside-cli', readOnly: true }), false)
 })
 
+test('内存守护只取消中枢发起的派活，开发会话和其他调用方的活继续', async () => {
+    const h = harness()
+    const closed = Promise.withResolvers()
+    wire(h, { result: new Promise(() => {}), dispose: () => closed.promise, keepActiveOnArchive: true })
+    const args = { model: 'ds', cwd: WORKDIR, task: '继续完成派来的工作' }
+    const hub = h.caller.who
+    const main = await h.call('assistant_delegate', args)
+    h.caller.who = { kind: 'external', name: 'demo-client' }
+    const dev = await h.call('assistant_delegate', args)
+    h.caller.who = { kind: 'session', role: 'worker', sessionId: 'project' }
+    const worker = await h.call('assistant_delegate', args)
+    const service = h.provided.delegate
+    assert.deepEqual(await service.memoryCandidates(), [main.jobId])
+    assert.equal(await service.cancelForMemory(dev.jobId), null)
+    assert.equal(await service.cancelForMemory(worker.jobId), null)
+    const cancel = await service.cancelForMemory(main.jobId)
+    assert.equal(cancel.cancelling, true)
+    let stopped
+    void cancel.stopped.then(value => { stopped = value })
+    await settle()
+    h.caller.who = hub
+    const status = jobId => h.call('assistant_delegate_status', { jobId })
+    assert.equal((await status(main.jobId)).state, 'running')
+    assert.equal((await status(dev.jobId)).state, 'running')
+    assert.equal((await status(worker.jobId)).state, 'running')
+    assert.equal(stopped, undefined, '归档后守护仍等实际停下')
+    closed.resolve()
+    assert.equal(await cancel.stopped, true)
+    assert.equal((await status(main.jobId)).state, 'cancelled')
+    await h.call('assistant_delegate_cancel', { jobId: dev.jobId })
+    await h.call('assistant_delegate_cancel', { jobId: worker.jobId })
+    await settle()
+})
+
+test('内存守护重启后按原参数重派一次，等到首轮并把结局交回中枢', async () => {
+    const first = harness()
+    const closed = Promise.withResolvers()
+    const { subagents: originalRoute } = wire(first, { result: new Promise(() => {}), dispose: () => closed.promise })
+    const task = '完整任务。'.repeat(80) + '任务末尾的验收约束'
+    const source = await first.call('assistant_delegate', { model: 'ds', cwd: WORKDIR, task })
+    const before = first.provided.delegate
+    const original = await before.memoryTarget(source.jobId)
+    await before.cancelForMemory(source.jobId)
+    await settle()
+    assert.equal((await before.memoryStopStatus(source.jobId)).status, 'stopping')
+    const stored = [...first.records.values()]
+    closed.resolve()
+    await first.dispose()
+
+    const result = Promise.withResolvers()
+    const childEvents = []
+    const after = harness({ stored, waitTables: first.waitTables, childEvents,
+        who: { kind: 'session', role: 'hub', sessionId: 'current-hub' },
+        config: { models: { ds: { provider: 'replacement', model: 'replacement' } } },
+    })
+    const { subagents, archived } = wire(after, { result: result.promise })
+    await settle()
+    const service = after.provided.delegate
+    assert.equal((await service.memoryStopStatus(source.jobId)).status, 'stopped')
+    assert.ok(archived.includes(source.childSessionId))
+    const replay = await service.resumeForMemory(source.jobId, original)
+    assert.equal((await service.resumeForMemory(source.jobId, original)).jobId, replay.jobId)
+    assert.equal(subagents.started.length, 1)
+    assert.notEqual(replay.childSessionId, source.childSessionId)
+    const previous = originalRoute.started[0].spec
+    const started = subagents.started[0].spec
+    assert.deepEqual(started.agentOptions, previous.agentOptions)
+    assert.equal(started.cwd, WORKDIR)
+    assert.equal(started.prompt[0].text, previous.prompt[0].text)
+    assert.ok(started.prompt[0].text.endsWith(task))
+    assert.equal((await service.memoryResumeStatus(source.jobId)).status, 'pending')
+    childEvents.push({ type: 'turn/start', data: { turn: 1 } })
+    assert.equal((await service.memoryResumeStatus(source.jobId)).status, 'started')
+    result.resolve({ stopReason: 'error', diagnostic: '开发测试回合故障' })
+    await settle()
+    assert.equal((await service.memoryResumeStatus(source.jobId)).status, 'started', '已经开轮的失败由派活等待服务交回')
+    assert.equal(after.deliveries.filter(item => item.text.includes('开发测试回合故障') && item.sessionId === 'hub').length, 1)
+})
+
 test('native 取消：以父会话的名义打断子会话这一轮；路由在限时内没停下也按取消结束', async () => {
     {
         const h = harness({ deps: { cancelGraceMs: 10 } })
@@ -1002,6 +1148,256 @@ test('native 正常结果交回但 inbox 仍有队列：默认归档会拒绝，
     assert.equal(archiveCalls[0].options?.stopActivity, true)
     assert.equal(subagents.started[0].queued, false)
     assert.equal(h.reports.some(report => report.kind === 'delegate/unarchived'), false)
+})
+
+for (const mode of ['read-only', 'workspace-write']) test(`native ${mode}：先保存完整结局，再释放子会话、父会话并删除文件`, { timeout: 5000 }, async t => {
+    const output = 'development_fake 完整结果可从等待服务读取'
+    const usage = { inputTokens: 4, cacheReadTokens: 3, outputTokens: 2, steps: 1 }
+    const result = Promise.withResolvers(), saving = Promise.withResolvers(), persist = Promise.withResolvers()
+    const childDisposing = Promise.withResolvers(), childDispose = Promise.withResolvers()
+    const parentDisposing = Promise.withResolvers(), parentDispose = Promise.withResolvers()
+    const h = harness({
+        config: { outputChars: 5 },
+        childEvents: [{ type: 'assistant/message', data: { usage } }],
+        async waitSaveHook(table) {
+            if (table !== 'endings') return
+            saving.resolve()
+            await persist.promise
+        },
+    })
+    const disk = wireDiskSessions(t, h, {
+        result: result.promise,
+        dispose() { childDisposing.resolve(); return childDispose.promise },
+        carrierDispose() { parentDisposing.resolve(); return parentDispose.promise },
+        onUnarchive(id) { disk.lifecycle.push(`unarchived:${id}`) },
+    })
+    const job = await h.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR, mode })
+    const ids = [job.childSessionId, job.parentSessionId]
+    const files = ids.map(id => disk.paths.get(id))
+    assert.ok(files.every(existsSync))
+    try {
+        result.resolve({ output: [{ type: 'text', text: output }] })
+        await saving.promise
+        assert.equal(h.waits.resultOf('delegate-job', job.jobId), null)
+        assert.deepEqual(disk.archived, [])
+        assert.ok(files.every(existsSync))
+        persist.resolve()
+        await childDisposing.promise
+        assert.equal(h.waits.resultOf('delegate-job', job.jobId)?.text, output)
+        assert.ok(files.every(existsSync))
+        assert.deepEqual(disk.lifecycle, [])
+        childDispose.resolve()
+        await parentDisposing.promise
+        assert.deepEqual(disk.lifecycle, ['child-disposed'])
+        assert.ok(files.every(existsSync))
+    } finally {
+        persist.resolve()
+        childDispose.resolve()
+        parentDispose.resolve()
+    }
+    await waitFor(() => disk.unarchived.length === 2, '子、父会话文件清理后应移除归档记录')
+    assert.deepEqual(disk.archived, ids)
+    assert.deepEqual(disk.lifecycle, ['child-disposed', 'parent-disposed', ...ids.map(id => `unarchived:${id}`)])
+    assert.ok(files.every(path => !existsSync(path)))
+    assert.equal(existsSync(join(disk.root, 'cwd-bucket')), false)
+    const stored = h.records.get(job.jobId)
+    assert.equal(stored.state, 'done')
+    assert.equal(stored.truncated, true)
+    assert.deepEqual(stored.usage, usage)
+    assert.deepEqual(h.waits.resultOf('delegate-job', job.jobId)?.usage, usage)
+    assert.equal((await h.call('assistant_delegate_status', { jobId: job.jobId, fullText: true })).result, output)
+})
+
+test('native 取消：读取 dispose 落盘的正文和用量，保存结局后才清理日志', async t => {
+    const output = 'development_fake 中止前的正文'
+    const usage = { inputTokens: 4, cacheReadTokens: 3, outputTokens: 2, steps: 2 }
+    const disposing = Promise.withResolvers(), flush = Promise.withResolvers()
+    const h = harness()
+    const disk = wireDiskSessions(t, h, {
+        result: new Promise(() => {}),
+        async dispose({ spec }) {
+            disposing.resolve()
+            await flush.promise
+            const events = [
+                { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: output }] }, usage } },
+                { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'read_file' }] } } },
+            ]
+            writeFileSync(disk.paths.get(spec.childId), events.map(e => JSON.stringify(e)).join('\n') + '\n')
+        },
+        onUnarchive(id) {
+            if (id === job.childSessionId) endingAtPurge = h.waits.resultOf('delegate-job', job.jobId)
+        },
+    })
+    h.ctx.core.readEvents = async id => readFileSync(disk.paths.get(id), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    let endingAtPurge
+    const job = await h.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR })
+    try {
+        await h.call('assistant_delegate_cancel', { jobId: job.jobId })
+        await disposing.promise
+        assert.equal(h.waits.resultOf('delegate-job', job.jobId), null)
+    } finally { flush.resolve() }
+    await waitFor(() => disk.unarchived.includes(job.parentSessionId), '取消结局保存后清理父子会话')
+    assert.equal(endingAtPurge?.status, 'cancelled')
+    assert.equal(endingAtPurge?.text, output)
+    assert.deepEqual(endingAtPurge?.usage, usage)
+    assert.equal(h.records.get(job.jobId).result, output)
+    assert.deepEqual(h.records.get(job.jobId).usage, usage)
+    assert.equal(existsSync(disk.paths.get(job.childSessionId)), false)
+})
+
+for (const failAtStartup of [false, true]) test(`native ${failAtStartup ? '提交后启动失败' : '取消'}：读取用量异常时只清理父会话`, async t => {
+    const h = harness()
+    const disk = wireDiskSessions(t, h, { result: new Promise(() => {}) })
+    const readError = new Error('development_fake_log_read_error')
+    h.ctx.core.readEvents = async () => { throw readError }
+    const args = { model: 'ds', task: 'development_fake', cwd: WORKDIR }
+    if (failAtStartup) {
+        const get = h.ctx.get
+        h.ctx.get = key => key === 'approval' ? { setPolicy() { throw new Error('development_fake_setup_failure') } } : get(key)
+        await assert.rejects(h.call('assistant_delegate', args), /development_fake_setup_failure/)
+    } else {
+        const job = await h.call('assistant_delegate', args)
+        await h.call('assistant_delegate_cancel', { jobId: job.jobId })
+    }
+    const job = [...h.records.values()][0]
+    await waitFor(() => disk.unarchived.includes(job.parentSessionId), '子日志读取失败后清理空父会话')
+    const route = createNativeRoute(h.ctx, { preset: 'delegate', allowTools: [] })
+    await assert.rejects(route.usage(job), readError)
+    assert.ok(h.reports.some(report => report.kind === 'delegate/usage-failed' && report.text.includes(readError.message)))
+    assert.deepEqual(disk.unarchived, [job.parentSessionId])
+    assert.ok(existsSync(disk.paths.get(job.childSessionId)))
+    assert.equal(existsSync(disk.paths.get(job.parentSessionId)), false)
+})
+
+test('native 内存守护重派失败：保留首轮日志供重派状态核对', async t => {
+    const result = Promise.withResolvers()
+    const childEvents = []
+    const h = harness({ childEvents })
+    const disk = wireDiskSessions(t, h, { result: result.promise })
+    const service = h.provided.delegate
+    const source = await h.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR })
+    const original = await service.memoryTarget(source.jobId)
+    const cancel = await service.cancelForMemory(source.jobId)
+    assert.equal(await cancel.stopped, true)
+    const replay = await service.resumeForMemory(source.jobId, original)
+    childEvents.push({ type: 'turn/start', data: { turn: 1 } })
+    result.resolve({ stopReason: 'error', diagnostic: 'development_fake_turn_error' })
+    await waitFor(() => disk.unarchived.includes(replay.parentSessionId), '重派失败后清理空父会话')
+    assert.equal(h.records.get(replay.jobId).state, 'failed')
+    assert.equal(h.records.get(replay.jobId).memoryResumeLaunched, true)
+    assert.equal((await service.memoryResumeStatus(source.jobId)).status, 'started')
+    assert.ok(existsSync(disk.paths.get(replay.childSessionId)))
+    assert.equal(disk.unarchived.includes(replay.childSessionId), false)
+})
+
+for (const condition of ['dispose 超时', 'agents 仍持有会话', 'sessions 仍持有会话']) test(`native ${condition}：保留对应会话文件与归档记录`, async t => {
+    const result = Promise.withResolvers(), disposed = Promise.withResolvers()
+    const h = harness({ deps: { nativeStopWaitMs: 15 } })
+    const disk = wireDiskSessions(t, h, { result: result.promise,
+        dispose: () => condition === 'dispose 超时' ? disposed.promise : undefined,
+        carrierDispose() {
+            if (condition === 'agents 仍持有会话') disk.agents.set(job.childSessionId, { session: { id: job.childSessionId } })
+        },
+    })
+    const job = await h.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR, mode: 'workspace-write' })
+    if (condition === 'sessions 仍持有会话') disk.sessions.set(job.childSessionId, { id: job.childSessionId })
+    try {
+        result.resolve({ output: [{ type: 'text', text: 'development_fake' }] })
+        await waitFor(() => disk.unarchived.includes(job.parentSessionId), '正常释放的空父会话应删除')
+        assert.deepEqual(disk.unarchived, [job.parentSessionId])
+        assert.equal(existsSync(disk.paths.get(job.parentSessionId)), false)
+        assert.equal(existsSync(disk.paths.get(job.childSessionId)), true)
+        assert.ok(disk.archived.includes(job.childSessionId))
+        assert.equal(h.waits.resultOf('delegate-job', job.jobId)?.status, 'done')
+    } finally { disposed.resolve() }
+})
+
+test('native purge 要有已保存的结局，并拒绝越界路径和目录名不匹配', async t => {
+    const h = harness()
+    const disk = wireDiskSessions(t, h)
+    const route = createNativeRoute(h.ctx, { preset: 'delegate', allowTools: [] })
+    const job = { jobId: 'development_fake-purge', state: 'done',
+        childSessionId: 'development_fake-child', parentSessionId: 'development_fake-parent',
+    }
+    const rows = [job.childSessionId, job.parentSessionId].map(id => ({ id, status: 'archived', stopped: true }))
+    const correct = disk.writeSession(job.childSessionId)
+    await route.purge(job, rows)
+    assert.ok(existsSync(correct), '没有等待结局时连合法目录也保留')
+    assert.deepEqual(disk.unarchived, [])
+    assert.deepEqual(h.reports, [])
+
+    const outside = disk.writeSession(job.childSessionId, join(disk.base, 'outside', job.childSessionId))
+    const different = disk.writeSession(job.parentSessionId, join(disk.root, 'cwd-bucket', 'development_fake-foreign'))
+    await h.waits.ended('delegate-job', job.jobId, { status: 'done', text: 'development_fake' })
+    await route.purge(job, rows)
+    assert.ok([correct, outside, different].every(existsSync))
+    assert.deepEqual(disk.unarchived, [])
+    assert.equal(h.reports.filter(report => report.kind === 'delegate/cleanup-failed').length, 2)
+})
+
+test('native purge 在 Windows 上接受绝对路径大小写差异', { skip: process.platform !== 'win32' }, async t => {
+    const h = harness()
+    const disk = wireDiskSessions(t, h)
+    const route = createNativeRoute(h.ctx, { preset: 'delegate', allowTools: [] })
+    const job = { jobId: 'development_fake-case-purge', state: 'done', childSessionId: 'development_fake-child' }
+    const dir = disk.writeSession(job.childSessionId)
+    disk.paths.set(job.childSessionId, join(disk.root.toUpperCase(), 'CWD-BUCKET', job.childSessionId, 'events.jsonl'))
+    await h.waits.ended('delegate-job', job.jobId, { status: 'done', text: 'development_fake' })
+    await route.purge(job)
+    assert.equal(existsSync(dir), false)
+    assert.deepEqual(disk.unarchived, [job.childSessionId])
+})
+
+test('native 启动失败：父子目录已建，停止并保存失败结局后清理', async t => {
+    const h = harness()
+    const disk = wireDiskSessions(t, h, { result: new Promise(() => {}) })
+    const get = h.ctx.get
+    h.ctx.get = key => key === 'approval' ? { setPolicy() { throw new Error('development_fake_setup_failure') } } : get(key)
+    await assert.rejects(h.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR }), /development_fake_setup_failure/)
+    const job = [...h.records.values()][0]
+    const ids = [job.childSessionId, job.parentSessionId]
+    assert.equal(job.state, 'failed')
+    assert.equal(h.waits.resultOf('delegate-job', job.jobId)?.status, 'failed')
+    await waitFor(() => disk.unarchived.length === 2, '启动失败也应清理已建的两个会话')
+    assert.deepEqual(disk.archived, ids)
+    assert.deepEqual(disk.unarchived, ids)
+    assert.deepEqual(disk.lifecycle, ['child-disposed', 'parent-disposed'])
+    assert.ok(ids.every(id => disk.paths.has(id) && !existsSync(disk.paths.get(id))))
+})
+
+test('native 启动扫：清理恢复为 lost 的会话和仍在磁盘的历史会话', async t => {
+    const before = harness()
+    wire(before, { result: new Promise(() => {}) })
+    const dispatched = await before.call('assistant_delegate', { model: 'ds', task: 'development_fake', cwd: WORKDIR })
+    const running = before.records.get(dispatched.jobId)
+    const mixed = { ...running, jobId: 'development_fake-history-mixed', state: 'done', endedAt: 1100,
+        childSessionId: 'development_fake-history-present', parentSessionId: 'development_fake-history-missing',
+    }
+    const offDisk = { ...mixed, jobId: 'development_fake-history-off-disk',
+        childSessionId: 'development_fake-off-disk-child', parentSessionId: 'development_fake-off-disk-parent',
+    }
+    const replay = { ...mixed, jobId: 'development_fake-history-replay', state: 'failed', memoryResumeLaunched: true,
+        childSessionId: 'development_fake-replay-child', parentSessionId: 'development_fake-replay-parent',
+    }
+    await before.dispose()
+
+    const h = harness({ stored: [running, mixed, offDisk, replay], waitTables: before.waitTables, deps: { sweepDelayMs: 0 } })
+    const removable = [running.childSessionId, running.parentSessionId, mixed.childSessionId, replay.parentSessionId]
+    const retained = ['development_fake-unrelated', replay.childSessionId]
+    const offDiskIds = [mixed.parentSessionId, offDisk.childSessionId, offDisk.parentSessionId]
+    const rows = [...removable, ...retained].map(id => ({ header: { id }, persisted: true, live: false }))
+        .concat(offDiskIds.map(id => ({ header: { id }, persisted: false, live: false })))
+    const disk = wireDiskSessions(t, h, { listSessions: () => rows })
+    for (const id of [...removable, ...retained]) disk.writeSession(id)
+    await waitFor(() => disk.unarchived.length >= removable.length, '启动扫应清理在盘的派活会话')
+
+    assert.equal(h.records.get(running.jobId).state, 'lost')
+    assert.equal(h.waits.resultOf('delegate-job', running.jobId)?.status, 'lost')
+    assert.equal(h.records.get(mixed.jobId).state, 'done')
+    assert.equal(h.records.get(offDisk.jobId).state, 'done')
+    assert.deepEqual(disk.unarchived.toSorted(), removable.toSorted())
+    assert.ok(removable.every(id => !existsSync(disk.paths.get(id))))
+    assert.ok(retained.every(id => existsSync(disk.paths.get(id))))
 })
 
 test('native 路由交回微任务中 active 先变：已提交事实和一次清理结果交给任务层', async () => {

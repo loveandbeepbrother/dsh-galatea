@@ -1,6 +1,6 @@
 {
   "name": "@loveandbeepbrother/dsh-galatea-delegate",
-  "version": "0.1.0-preview.5",
+  "version": "0.1.0-preview.6",
   "description": "Galatea delegated native agent tasks.",
   "keywords": [
     "dsh-plugin",
@@ -29,6 +29,7 @@
   },
   "files": [
     "index.js",
+    "quota.js",
     "routes/",
     "test-run.js",
     "cordis.patch.yml",
@@ -60,7 +61,7 @@
     "@deepseek-ai/schemastery": ">=3.18.5"
   },
   "peerDependencies": {
-    "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.5 <0.2.0",
+    "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.6 <0.2.0",
     "@deepseek-ai/cordis": ">=4.0.5",
     "@deepseek-ai/dsh-home-paths": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",

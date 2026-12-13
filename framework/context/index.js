@@ -23,6 +23,7 @@
  * @module @loveandbeepbrother/dsh-galatea/context
  */
 
+import { openStorageDomain, sqliteDomainPath } from '../core/open-storage-domain.js'
 import { describeError } from '../executor/errors.js'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
@@ -46,6 +47,7 @@ export const SERVICE = 'context'
 export const USAGE_REMINDER_KEY = 'context-usage'
 /** 换新对话后继续工作的程序提示来源。 */
 export const HANDOFF_RESUME_SOURCE = 'context-handoff-resume'
+export const COMPACT_RESUME_SOURCE = 'context-compact-resume'
 
 export const Config = Schema.object({
     remindFrom: Schema.natural().default(500_000).description('上下文超过这么多 token 时提醒一次；0 不提醒'),
@@ -87,7 +89,7 @@ const wan = value => `${Math.round(value / 10_000)} 万`
 export function usageReminder(tokens, fallback) {
     return `（DSH 提示，不是用户发言）上下文已到约 ${wan(tokens)} token${fallback ? `（自动压缩线 ${wan(fallback)}，只作兜底）` : ''}。`
         + '每次请求都要带着它，越大越慢。手头的事告一段落时，可以写交接文档、调用 `assistant_context_handoff` 换新对话'
-        + '（来不及时用 `assistant_context_compact` 压缩）；之前先把还没落地的约定、决定写进记忆或便签。什么时候换由你决定。'
+        + '（来不及时用 `assistant_context_compact` 压缩，团队/项目会话默认压完续跑，也可显式传 `resume`）；之前先把还没落地的约定、决定写进记忆或便签。什么时候换由你决定。'
 }
 
 /** 执行方的压缩不收额外要求时，压缩工具的结果和服务的结果里写的话。 */
@@ -112,7 +114,7 @@ const SPEAKER = Object.freeze({ kind: 'program', plugin: 'mind-framework-context
 export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     const policy = Object.freeze({ remindFrom: config.remindFrom, remindFromRoles: { ...config.remindFromRoles }, remindStep: config.remindStep, fallbackCompactAt: config.fallbackCompactAt, fallbackCompactAtRoles: { ...config.fallbackCompactAtRoles } })
     const core = ctx.core
-    const domain = await ctx.storageDomain.open(contextDomainSpec)
+    const domain = await openStorageDomain(ctx, contextDomainSpec, sqliteDomainPath(ctx, contextDomainSpec))
     ctx.effect(() => () => domain.close?.(), 'mind-framework-context: handoff refs domain')
     const handoffRefs = () => domain.table('handoff_refs')
 
@@ -221,9 +223,8 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
             compact: typeof executor?.optional?.compact === 'function' ? executor.optional.compact : undefined,
             compactInstructions: executor?.optional?.compactInstructions === true,
             fallbackThreshold: executor?.optional?.fallbackThreshold,
-            // 闲置交接到点再核用：会话的活动（后台任务数、是否在一轮之中）和额度现状。
+            // 闲置交接到点再核用：会话的活动（后台任务数、是否在一轮之中）。
             activity: typeof executor?.optional?.activity === 'function' ? executor.optional.activity : undefined,
-            quotaGate: executor?.optional?.quotaGate,
         }
         const threshold = caps.fallbackThreshold
         // 核心登记对象由执行方共用；会话能力绑定目标，消费方只调 set(tokens)。
@@ -380,12 +381,23 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
         }
         let switched = false
         let switchedAt
+        let staleCleared = false
+        const clearStaleCutoff = async () => {
+            if (staleCleared) return
+            staleCleared = true
+            try {
+                await core.handoffs.clear(id, document)
+            } catch (error) {
+                core.report('context/boundary-record-failed', { sessionId: id, text: `旧交接截止点没清掉（${describeError(error)}）` })
+            }
+        }
         const onSwitched = async ({ at, landed = false } = {}) => {
             if (switched) return
             switched = true
             switchedAt = at
             markHandoff(id, document, switchedAt)
             if (!landed) {
+                await clearStaleCutoff()
                 // 交接之前的整理可能往文档后面补过：换的时候再读。
                 const current = await readFile(document, 'utf8').then(value => value.trim()).catch(() => text)
                 // 等边界落下或失败以后再交提示，免得新一轮排到边界前面。
@@ -473,6 +485,7 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
         idle.noteHandoff(id, result)
         if (result?.scheduled !== true) core.report('context/handoff-refused', { sessionId: id, text: `交接没做：${result?.reason ?? '执行方没说原因'}` })
         if (result?.scheduled === true) {
+            if (!switched) await clearStaleCutoff()
             snapshotRefs(id, document, ready).catch(error => core.report('context/handoff-refs-failed', { sessionId: id, text: `交接文档引用的现状快照没存成（${describeError(error)}）` }))
             return { scheduled: true }
         }
@@ -503,9 +516,10 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
      * @param options.handoffDocument - 这份交接的边界落下之后的记录不算。
      */
     async function recentTurns(sessionId, { before, handoffDocument } = {}) {
-        // 交接整理、后台思考每次都是全新的一段，上一次的内容不带。
-        if (['tidy', 'background'].includes(core.sessions.roleOf(String(sessionId)))) return ''
+        // 交接整理、后台思考、自己的时间每次都是全新的一段，上一次的内容不带。
+        if (['tidy', 'background', 'own-time'].includes(core.sessions.roleOf(String(sessionId)))) return ''
         const id = String(sessionId)
+        const handoffCompactionId = handoffDocument === undefined ? null : core.handoffs.compactionOf(id, handoffDocument)
         const { sends, unread } = await core.exits.sentBetween(id)
         const events = await core.readEvents(id)
         const turns = new Set(events.filter(event => event?.type === 'assistant/message').map(event => event.data?.turn).filter(turn => turn !== undefined && turn !== null))
@@ -518,7 +532,7 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
                 core.report('context/recent-reply-unavailable', { sessionId: id, text: `交接原话读取第 ${turn} 轮定稿失败，这一轮按没有回复处理（${describeError(error)}）` })
             }
         }
-        return recentTurnsText(events, { turns: config.recentTurns, chars: config.recentChars, before, handoffDocument, sends, sendsUnread: unread, resolve: core.provenance.resolve, replyOf: turn => replies.get(turn) ?? { kind: 'open' } })
+        return recentTurnsText(events, { turns: config.recentTurns, chars: config.recentChars, before, handoffCompactionId, sends, sendsUnread: unread, resolve: core.provenance.resolve, replyOf: turn => replies.get(turn) ?? { kind: 'open' } })
     }
 
     /**
@@ -545,13 +559,37 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
 
     async function compact(sessionId, options = {}) {
         const id = String(sessionId)
+        const { resume = false } = options
+        if (typeof resume !== 'boolean') return { compacted: false, reason: 'resume 要是布尔值（true 或 false）' }
         const { executor, caps } = await capabilitiesOf(id)
         if (typeof caps.compact !== 'function') return { compacted: false, reason: cannot(executor, '主动压缩') }
         const instructions = String(options.instructions ?? '').trim()
-        if (instructions === '' || caps.compactInstructions) return caps.compact(id, { instructions })
         // 执行方的压缩不收额外要求：照默认压，结果里写明，不悄悄丢掉。
-        const result = await caps.compact(id, { instructions: '' })
-        return { ...result, note: INSTRUCTIONS_IGNORED }
+        const ignored = instructions !== '' && !caps.compactInstructions
+        const compacted = await caps.compact(id, { instructions: ignored ? '' : instructions })
+        const result = ignored ? { ...compacted, note: INSTRUCTIONS_IGNORED } : compacted
+        if (result?.compacted === true && resume === true && active) {
+            const agent = ctx.get('agents')?.get?.(SessionId(id))
+            // 有些执行方先回压缩结果，等原轮收尾再投续跑提示。
+            if (agent !== undefined && !unloaded.has(agent)) await agent.whenIdle()
+            if (!active || (agent !== undefined && unloaded.has(agent))) return result
+            const key = `compact-resume:${id}@${Date.now()}-${randomUUID()}`
+            try {
+                const delivery = await core.deliver(id, {
+                    key, id: key,
+                    text: '（DSH 提示，不是用户发言）上下文已压缩完成：请核对压缩摘要里进行中、待推进的事，接着继续做。',
+                    source: { kind: COMPACT_RESUME_SOURCE },
+                    speaker: SPEAKER,
+                    wake: 'steer',
+                })
+                if (delivery?.status === 'unavailable' || delivery?.status === 'unknown') {
+                    core.report('context/compact-resume-failed', { sessionId: id, text: `压缩后的继续提示没交成：${delivery.reason ?? delivery.status}` })
+                }
+            } catch (error) {
+                core.report('context/compact-resume-failed', { sessionId: id, text: `压缩后的继续提示没交成（${describeError(error)}）` })
+            }
+        }
+        return result
     }
 
     /** `{ tokens, window, epoch }`；执行方报不出时为 `null`。 */
@@ -573,6 +611,7 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
     ctx.effect(() => () => idle.close(), 'mind-framework-context: idle handoff timers')
     ctx.effect(() => core.declareSource(IDLE_HANDOFF_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-context: idle handoff source')
     ctx.effect(() => core.declareSource(HANDOFF_RESUME_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-context: handoff resume source')
+    ctx.effect(() => core.declareSource(COMPACT_RESUME_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-context: compact resume source')
 
     /** 一轮结束：epoch 变化统一交给核心；首次只记基线，同一次变化只交一次。 */
     async function checkUsage(sessionId, completed) {
@@ -653,21 +692,33 @@ export async function apply(ctx, config, { setTimer = setTimeout, clearTimer = c
         const { caps } = await capabilitiesOf(String(activation.agent.session.id))
         return typeof caps[capability] === 'function'
     }
+
+    function defaultCompactResume(sessionId) {
+        const role = core.sessions.roleOf(sessionId)
+        return role === 'team' || role === 'worker' || (role === null && core.sessions.projectOf(sessionId) !== null)
+    }
+
     core.tool(defineTool({
         name: 'assistant_context_compact',
-        description: 'Compact this session\'s context now: earlier conversation is replaced by a summary and old images stop being re-uploaded with every request. Use when the user asks, or when replies get slow because the context is huge. Runs right after the current turn ends; the next turn starts from the compacted context. Optional instructions say what the summary must keep.',
-        parameters: { instructions: { type: 'string', description: 'What the summary must keep (optional).' } },
+        description: 'Compact this session\'s context after the current turn ends. Earlier conversation is replaced by a summary, and old images stop being re-uploaded with every request. Use when the user asks or a large context slows replies. Set resume to true to start a new turn right after compaction. It defaults to true for team, worker and project sessions, and false for other sessions.',
+        parameters: {
+            instructions: { type: 'string', description: 'What the summary must keep (optional).' },
+            resume: { type: 'boolean', description: 'true: start a new turn right after compaction finishes to keep working without waiting for another message; false: wait for the next message. Defaults to true for team, worker and project sessions, and false for hub and other sessions. Pass false if you are only waiting on user input or delegated results.' },
+        },
         output,
         execute: async (args, exec) => {
             const sessionId = String(exec?.agent?.session?.id ?? '')
             if (sessionId === '') throw new Error('无法确定调用会话')
+            const resume = typeof args?.resume === 'boolean' ? args.resume : defaultCompactResume(sessionId)
             const { caps } = await capabilitiesOf(sessionId)
             const ignored = String(args?.instructions ?? '').trim() !== '' && !caps.compactInstructions
+            const resumeFailure = resume ? '（原计划压完自动续跑，未开新轮）' : ''
             // 不等结果：压缩要排在这一轮之后，等它就会等到自己。
-            compact(sessionId, { instructions: args?.instructions })
-                .then(result => { if (result?.compacted !== true) core.report('context/compact-failed', { sessionId, text: `压缩没做成：${result?.reason ?? '未知'}` }) })
-                .catch(error => core.report('context/compact-failed', { sessionId, text: `压缩出错（${describeError(error)}）` }))
-            return `已安排：这一轮结束后立即压缩上下文。${ignored ? `${INSTRUCTIONS_IGNORED}。` : ''}`
+            compact(sessionId, { instructions: args?.instructions, resume })
+                .then(result => { if (result?.compacted !== true) core.report('context/compact-failed', { sessionId, text: `压缩没做成：${result?.reason ?? '未知'}${resumeFailure}` }) })
+                .catch(error => core.report('context/compact-failed', { sessionId, text: `压缩出错（${describeError(error)}）${resumeFailure}` }))
+            const scheduled = resume ? '已安排：这一轮结束后立即压缩上下文，压完立即开一轮接着做。' : '已安排：这一轮结束后立即压缩上下文。'
+            return `${scheduled}${ignored ? `${INSTRUCTIONS_IGNORED}。` : ''}`
         },
     }), { effect: 'write', team: true, allow: notExternal }, { when: offers('compact') })
     // schema 仍声明必填；不用 defineTool 的执行前校验，让手动交接与工具交接统一由 handoff 返回拒绝原因。

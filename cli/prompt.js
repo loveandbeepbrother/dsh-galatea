@@ -12,15 +12,33 @@
 
 import { executorGuidance } from '@loveandbeepbrother/dsh-galatea/executor'
 
+const IMAGE_GUIDANCE = '消息里出现 [图片附件（只读，请用 read_file 读取查看内容）：…] 时，先用 read_file 读取该路径查看图片内容再回答。'
+
 /** 接在每次模型请求的系统提示末尾的产品说明，在开头上下文之前。 */
 export const PRODUCT_NOTE = executorGuidance({
     opening: '以“（DSH 会话开头上下文”开头的是你的人格、长期认知、常驻记忆、记忆目录、待告知留言和各插件的约定等，接在系统提示末尾，每次都是最新版本；',
     toolsFrom: '由名为 dsh 的 MCP 服务器提供',
     background: '这一轮结束，这个命令行进程就退出：要跑久的命令放在前台跑，不要转到后台。',
     extra: [
+        IMAGE_GUIDANCE,
         '程序检查有时会在回复发出前拦下它、写明要先处理什么；说明里写了可以照发的，处理完原稿不用改时，最后只写 [照发]，原稿会原样发出；要改就写改好的整段回复，不带标记。',
     ],
 })
+
+/** 账号登录模式（不经转发）：产品说明在新对话首轮附上，变动时另行说明。 */
+export const ACCOUNT_PRODUCT_NOTE = executorGuidance({
+    opening: '以“（DSH 会话开头上下文”开头的是你的人格、长期认知、常驻记忆、记忆目录、待告知留言和各插件的约定等，在新对话开始时是最新版本，中途由别处改动时另行附上；',
+    toolsFrom: '由名为 dsh 的 MCP 服务器提供',
+    background: '这一轮结束，这个命令行进程就退出：要跑久的命令放在前台跑，不要转到后台。',
+    extra: [
+        IMAGE_GUIDANCE,
+        '程序检查有时会在回复发出前拦下它、写明要先处理什么；说明里写了可以照发的，处理完原稿不用改时，最后只写 [照发]，原稿会原样发出；要改就写改好的整段回复，不带标记。',
+    ],
+})
+
+/** 账号登录模式的开头上下文首句。 */
+export const ACCOUNT_OPENING_LEAD = '（DSH 会话开头上下文，不是用户发言：人格、长期认知、常驻记忆、记忆目录、渠道约定与待告知留言等。'
+    + '新对话开始时是最新版本；中途由别处改动时另行附上，自己改的不重复提醒。）'
 
 /** 会话开头上下文的开头一句（各段接在后面）。 */
 export const OPENING_LEAD = '（DSH 会话开头上下文，不是用户发言：人格、长期认知、常驻记忆、记忆目录、渠道约定与待告知留言等。'
@@ -28,6 +46,13 @@ export const OPENING_LEAD = '（DSH 会话开头上下文，不是用户发言�
 
 /** 每条变更说明前的一句（说明由框架核心按各段的 onChange 给出）。 */
 export const NOTE_LEAD = '（DSH 提示，不是用户发言）'
+
+/** agy 已接收本轮输入时，在原对话里交给备选模型的续跑提示。 */
+export function fallbackContinuation(fromModel, toModel) {
+    return `${NOTE_LEAD}上一轮使用 ${fromModel} 中途遇到额度耗尽，已自动切至 Antigravity 的 ${toModel} 在同一对话继续。\n`
+        + '你刚才的对话与已完成的工具调用都在当前上下文中，请先核对哪些动作已经做过。'
+        + '已经发过的消息、改过的文件或执行过的命令绝不重复执行，只继续完成剩余未做的部分并回复。'
+}
 
 /** 系统转交给这一轮、放在用户的话前面的几样东西的开头。 */
 export const CONTEXT_LEAD = '（DSH 附加上下文，不是用户发言。）'
@@ -44,11 +69,13 @@ const COMPACT_COMMANDS = ['/compact', '/压缩']
  *   不是字符串或是空串的项跳过。
  * @returns 各段用空行隔开的一段文字；没有段时只有产品说明和开头说明。
  */
-export function systemText(entries = []) {
+export function systemText(entries = [], { inPrompt = true } = {}) {
     const texts = entries
         .map(entry => entry?.text)
         .filter(text => typeof text === 'string' && text !== '')
-    return [PRODUCT_NOTE, OPENING_LEAD, ...texts].join('\n\n')
+    const note = inPrompt ? PRODUCT_NOTE : ACCOUNT_PRODUCT_NOTE
+    const lead = inPrompt ? OPENING_LEAD : ACCOUNT_OPENING_LEAD
+    return [note, lead, ...texts].join('\n\n')
 }
 
 /**
@@ -64,15 +91,18 @@ export function isCompactCommand(plan) {
 }
 
 /** 图片块在用户消息里的写法：附件的只读路径，取不到时明说。 */
-function imageLine(block, imagePath) {
+export function imageLine(block, imagePath, onMissing) {
     const path = imagePath?.(block.attachment)
-    return path ? `[图片附件（只读）：${path}]` : '[图片附件：这里取不到路径]'
+    if (typeof path === 'string' && path !== '') return `[图片附件（只读，请用 read_file 读取查看内容）：${path}]`
+    const reason = block.attachment ? '取不到可读的附件文件' : '消息缺少图片附件引用'
+    onMissing?.(block, reason)
+    return `[图片附件读取失败：${reason}；请直接告知用户这张图片未能送达，不要假装看到了图片]`
 }
 
 /** 这一轮输入的内容块拼成一段文字：文字块取原文，图片块写附件的只读路径。 */
-function blocksText(blocks, imagePath) {
+function blocksText(blocks, imagePath, onMissingImage) {
     return blocks
-        .map(block => (block?.type === 'image' ? imageLine(block, imagePath) : String(block?.text ?? '')))
+        .map(block => (block?.type === 'image' ? imageLine(block, imagePath, onMissingImage) : String(block?.text ?? '')))
         .filter(text => text !== '')
         .join('\n\n')
 }
@@ -87,25 +117,28 @@ function blocksText(blocks, imagePath) {
  * @param handoff - 交接文档（已带“（交接”开头，可能空）。
  * @param history - 从头交接的历史（`plan.handoff`，可能空）。
  * @param imagePath - 图片附件的本机只读路径，取不到时交回 `undefined`。
+ * @param onMissingImage - 取不到路径时，接收图片块与原因。
  * @returns 这一轮写进 agy 标准输入的文字；系统转交的都在时前面加 `CONTEXT_LEAD`。
  */
 export function userText({
     blocks = [],
     reask = '',
+    opening = '',
     attachments = [],
     started = '',
     notes = [],
     handoff = '',
     history = '',
-    imagePath = () => undefined,
+    imagePath,
+    onMissingImage,
 } = {}) {
     const explained = notes
         .filter(note => typeof note === 'string' && note !== '')
         .map(note => `${NOTE_LEAD}${note}`)
-    const system = [handoff, history, ...attachments, started, ...explained]
+    const system = [opening, handoff, history, ...attachments, started, ...explained]
         .filter(part => typeof part === 'string' && part !== '')
     const input = typeof reask === 'string' && reask !== ''
         ? reask
-        : blocksText(blocks, imagePath)
+        : blocksText(blocks, imagePath, onMissingImage)
     return system.length === 0 ? input : `${CONTEXT_LEAD}\n${system.join('\n\n')}\n\n${input}`
 }

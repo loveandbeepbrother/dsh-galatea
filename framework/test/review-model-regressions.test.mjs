@@ -279,7 +279,7 @@ test('项目 SDK 长期会话交接中并发输入：兑现项目模型后原生
 
 test('team 普通建会话后 select 再绑定，首轮实际用成员模型和强度', async t => {
     const h = await setup(t, { coreConfig: { defaultModel: `${ROUTE.provider}/default` } })
-    const team = await h.ctx.plugin(Team, { memberModel: 'second', memberEffort: { lead: 'low' }, memberMemoryMB: 0, queueCheckSeconds: 3600 })
+    const team = await h.ctx.plugin(Team, { memberModel: 'second', memberEffort: { lead: 'low' }, memberMemoryMB: 0, queueCheckSeconds: 3600, gamePause: { enabled: false } })
     t.after(() => team.dispose())
     const created = await h.ctx.sessionController.create({ cwd: h.workDirectory, agentPreset: 'plain-preset' })
     const id = String(created.sessionId)

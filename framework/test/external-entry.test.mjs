@@ -18,8 +18,8 @@ import { makeHarness, waitFor } from './harness.mjs'
 const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 
-async function setup(t) {
-    const h = await makeHarness(t, { core: false, controller: true })
+async function setup(t, coreConfig) {
+    const h = await makeHarness(t, { core: false, controller: true, coreConfig })
     await h.ctx.plugin(CredentialsLocalModule.default ?? CredentialsLocalModule, { path: join(h.root, 'home', 'credentials.json'), dshHome: join(h.root, 'home'), watch: false })
     const routes = new Map()
     await h.ctx.plugin({
@@ -76,20 +76,20 @@ test('发现文件只写地址、进程号、启动时间；桥每次读它、�
     const discovered = JSON.parse(await readFile(discoveryFile, 'utf8'))
     assert.deepEqual(Object.keys(discovered).sort(), ['pid', 'startedAt', 'url'])
     assert.equal(discovered.pid, process.pid)
-    const { token } = (await route('POST', 'register', { name: 'claude-dev', readOnly: true })).body
-    const config = (await route('POST', 'bridge-config', { name: 'claude-dev' })).body
-    assert.equal(config.tokenEnv, 'MF_TEST_TOKEN_CLAUDE_DEV')
+    const { token } = (await route('POST', 'register', { name: 'demo-client', readOnly: true })).body
+    const config = (await route('POST', 'bridge-config', { name: 'demo-client' })).body
+    assert.equal(config.tokenEnv, 'MF_TEST_TOKEN_DEMO_CLIENT')
     assert.ok(!config.claudeCode.includes(token) && !config.codex.includes(token), '配置片段里没有令牌')
-    assert.match(config.codex, /env_vars = \["MF_TEST_TOKEN_CLAUDE_DEV"\]/)
+    assert.match(config.codex, /env_vars = \["MF_TEST_TOKEN_DEMO_CLIENT"\]/)
 
-    const bridge = startBridge(t, ['--discovery', discoveryFile, '--token-env', config.tokenEnv, '--client', 'claude-dev', '--instructions', instructionsFile], { [config.tokenEnv]: token })
+    const bridge = startBridge(t, ['--discovery', discoveryFile, '--token-env', config.tokenEnv, '--client', 'demo-client', '--instructions', instructionsFile], { [config.tokenEnv]: token })
     const initialized = await bridge.ask('initialize', { protocolVersion: '2025-06-18' })
     assert.equal(initialized.result.instructions, '这是测试用的说明。')
     const listed = await bridge.ask('tools/list')
     assert.ok(listed.result.tools.some(tool => tool.name === 'probe_read'))
     assert.ok(!listed.result.tools.some(tool => tool.name === ExternalModule.SAY_TOOL), '登记时没写，发话工具不交')
     const called = await bridge.ask('tools/call', { name: 'probe_read', arguments: {} })
-    assert.deepEqual(JSON.parse(called.result.content[0].text), { kind: 'external', name: 'claude-dev', readOnly: true })
+    assert.deepEqual(JSON.parse(called.result.content[0].text), { kind: 'external', name: 'demo-client', readOnly: true })
 
     await fiber.dispose()
     await waitFor(() => !existsSync(discoveryFile), '卸下时删掉发现文件')
@@ -125,3 +125,86 @@ test('给会话发话：只有登记时写了这个工具的外部调用方能�
     const grouped = (await h.userMessages('demo-group-session')).find(item => item.source?.kind === ExternalModule.SAY_SOURCE)
     assert.match(JSON.stringify(grouped.content), /这一轮的回复不发到你接的群里；要让用户在群里看到，用 assistant_channel_send。）\\n构建过了/)
 })
+
+test('外部知会：附给中枢而不开轮，相同正文的每次调用各留一条', async (t) => {
+    const { h, route, discoveryFile, mount } = await setup(t)
+    await mount()
+    const { token } = (await route('POST', 'register', { name: 'demo-client', readOnly: false, tools: [ExternalModule.SAY_TOOL] })).body
+    const url = JSON.parse(await readFile(discoveryFile, 'utf8')).url
+    for (const to of [undefined, 'main']) {
+        const response = await fetch(url, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+                name: ExternalModule.SAY_TOOL, arguments: { text: 'development_fake 构建完成', notice: true, to },
+            } }),
+        })
+        const { result } = await response.json()
+        assert.deepEqual(JSON.parse(result.content[0].text), { status: 'attached' })
+    }
+    const notices = h.ctx.core.attachments('main')
+    assert.deepEqual(notices.map(item => item.text), Array(2).fill('development_fake 构建完成'))
+    assert.deepEqual(notices.map(item => item.speaker), Array(2).fill({ kind: 'external', name: 'demo-client' }))
+    assert.equal(new Set(notices.map(item => item.key)).size, 2)
+    assert.ok(notices.every(item => h.ctx.core.pending('hub', item.key)))
+    assert.deepEqual(await h.turnEnds('main'), [])
+    assert.equal(h.adapter.requests.length, 0)
+})
+
+test('外部知会：部署排空期间直接写附提醒表', async (t) => {
+    const { h, route, discoveryFile, mount } = await setup(t)
+    await mount()
+    const { token } = (await route('POST', 'register', { name: 'demo-client', readOnly: false, tools: [ExternalModule.SAY_TOOL] })).body
+    await h.ctx.core.drain.begin({ by: 'development_fake', maxMs: 60_000 })
+    const url = JSON.parse(await readFile(discoveryFile, 'utf8')).url
+    const response = await fetch(url, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+            name: ExternalModule.SAY_TOOL, arguments: { notice: true, text: 'development_fake 部署说明' },
+        } }),
+    })
+    const { result } = await response.json()
+    assert.deepEqual(JSON.parse(result.content[0].text), { status: 'attached' })
+    const [item] = h.ctx.core.attachments('main')
+    assert.equal(item.text, 'development_fake 部署说明')
+    assert.deepEqual(item.speaker, { kind: 'external', name: 'demo-client' })
+    assert.equal(h.ctx.core.pending('hub', item.key), true)
+    assert.equal(h.ctx.core.drain.status().held, 0)
+})
+
+for (const enabled of [true, false]) {
+    test(`外部值班知会不开轮，普通消息交给${enabled ? '值班' : '中枢'}`, async (t) => {
+        const { h, route, discoveryFile, mount } = await setup(t, { duty: { enabled } })
+        await mount()
+        const { token } = (await route('POST', 'register', { name: 'demo-client', readOnly: false, tools: [ExternalModule.SAY_TOOL] })).body
+        const url = JSON.parse(await readFile(discoveryFile, 'utf8')).url
+        const say = async (text, notice) => {
+            const response = await fetch(url, {
+                method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+                    name: ExternalModule.SAY_TOOL, arguments: { to: 'duty', text, notice },
+                } }),
+            })
+            const { result } = await response.json()
+            assert.ok(!result.isError, result.content[0].text)
+            return JSON.parse(result.content[0].text)
+        }
+        const noticeText = 'development_fake 值班知会'
+        const notice = await say(noticeText, true)
+        assert.deepEqual(notice, enabled ? { status: 'attached', target: 'duty' } : { status: 'attached', target: 'hub', fallback: true })
+        assert.equal(h.ctx.core.sessions.duty(), null)
+        assert.equal(h.ctx.core.sessions.isStoredDuty('session-assistant-duty'), false)
+        assert.equal(h.adapter.requests.length, 0)
+        assert.deepEqual(h.ctx.core.attachments('main').map(item => item.text),
+            enabled ? [] : [`（当前未设值班会话，自动转交中枢）\n${noticeText}`])
+
+        const messageText = 'development_fake 值班开轮消息'
+        const sent = await say(messageText, false)
+        assert.equal(sent.status, 'delivered')
+        const target = enabled ? 'session-assistant-duty' : 'main'
+        const messages = async () => (await h.userMessages(target)).filter(item => item.source?.kind === ExternalModule.SAY_SOURCE)
+        await waitFor(async () => (await messages()).length === 1, '目标会话收到外部来信')
+        const [message] = await messages()
+        assert.match(JSON.stringify(message.content), /development_fake 值班开轮消息/)
+        assert.equal(JSON.stringify(message.content).includes('当前未设值班会话，自动转交中枢'), !enabled)
+    })
+}

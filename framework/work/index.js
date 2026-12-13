@@ -23,6 +23,7 @@
  * @module @loveandbeepbrother/dsh-galatea/work
  */
 
+import { openStorageDomain, sqliteDomainPath } from '../core/open-storage-domain.js'
 import { describeError } from '../executor/errors.js'
 import { createHash, randomUUID } from 'node:crypto'
 import Schema from '@deepseek-ai/schemastery'
@@ -93,7 +94,7 @@ export const USER_OR_SESSION = '用户或会话'
 
 export async function apply(ctx, config) {
     const core = ctx.core
-    const domain = await ctx.storageDomain.open(workDomainSpec)
+    const domain = await openStorageDomain(ctx, workDomainSpec, sqliteDomainPath(ctx, workDomainSpec))
     let closing = false
     ctx.effect(() => () => {
         // 先置 closing：之后 goal-driver 卸下时停的 Goal 记成"关机"。

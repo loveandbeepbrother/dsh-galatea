@@ -85,7 +85,7 @@ export function createFakeContext(options) {
         core: {
             provenance: createProvenance({ readEvents: async () => [] }),
             prompt: async () => ({ accepted: true }),
-            drain: { active: false, onEnded: () => () => {} },
+            drain: { active: false, blocks: () => false, onEnded: () => () => {}, onStartupProgress: () => () => {} },
             deliver: async () => ({ status: 'delivered', messageId: 'm' }),
             ...createFakeReplyCore(),
             turnRoute: async () => null,

@@ -7,13 +7,12 @@ import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import { pluginRecordOf } from '@deepseek-ai/dsh-session'
 
 import * as ContextModule from '../context/index.js'
 import { settingsCall } from './context-settings-helper.mjs'
 import { defaultReply } from '../core/outcome.js'
 import { createProvenance } from '../core/provenance.js'
-import { BOUNDARY_RECORD, HANDOFF_FAILED_KEY, HANDOFF_LEAD, MindCompactionEngine, SWITCH_LEAD } from '../context/engine.js'
+import { HANDOFF_FAILED_KEY, HANDOFF_LEAD, MindCompactionEngine, SWITCH_LEAD } from '../context/engine.js'
 import { RECENT_CUT, RECENT_LEAD, RECENT_SENDS_UNREAD, recentTurnsText } from '../context/recent.js'
 import { ROUTE, createUserMessage, makeHarness, waitFor, withTimeout } from './harness.mjs'
 
@@ -181,7 +180,7 @@ test('最近几轮原文：只有本人的话和最终回复，连发算一次�
         { type: 'turn/start', data: { turn: 1 } }, said('u1', '第一轮'), replied(1, text('答一')), ended(1),
         { type: 'turn/start', data: { turn: 2 } }, said('u2', '手机上连发一'), said('u3', '连发二', { kind: 'user', speakerOrigin: 'host', speaker: { kind: 'user' } }, '（来自 QQ 私聊）'),
         replied(2, text('中途的话'), { type: 'tool-call', name: 'x' }, text('答二')), ended(2),
-        { type: 'turn/start', data: { turn: 3 } }, said('x1', '外部调用方转来的', { kind: 'user', speakerOrigin: 'host', speaker: { kind: 'external', name: 'claude-dev' } }, '（以下来自外部调用方）'), replied(3, text('[不发]')), ended(3),
+        { type: 'turn/start', data: { turn: 3 } }, said('x1', '外部调用方转来的', { kind: 'user', speakerOrigin: 'host', speaker: { kind: 'external', name: 'demo-client' } }, '（以下来自外部调用方）'), replied(3, text('[不发]')), ended(3),
         said('old', '只有旧缓存', { kind: 'user', speaker: { kind: 'user' } }),
         said('account', '非本人账户', { kind: 'user', principal: { kind: 'account' }, speaker: { kind: 'user' } }),
         said('session', '别的会话回报', { kind: 'agent-message', senderSessionId: 'work', speaker: { kind: 'user' } }),
@@ -371,6 +370,42 @@ test('压缩工具：原生会话指定要保留的内容时，工具结果里�
     assert.equal(await call({}), '已安排：这一轮结束后立即压缩上下文。', '没指定时只说已安排')
 })
 
+test('原生会话：压缩工具指定 resume 后，当前轮结束、压缩成功，再自动开一轮', async t => {
+    const { h, agent, turn } = await setup(t)
+    await turn(long('第一章'), replyWithUsage('答一', 10))
+    await turn(long('第二章'), replyWithUsage('答二', 10))
+    await agent.whenIdle()
+    const before = (await h.events('main')).length
+    const callId = 'development-fake-compact-resume'
+    h.adapter.scripts.push(function* () {
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'assistant_context_compact', arguments: '{"resume":true}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    })
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: long('准备继续第三章') }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+
+    await waitFor(async () => (await h.turnEnds('main')).length >= 3, '调用压缩工具的轮结束')
+    const [toolResult] = (await h.events('main')).filter(event => event.type === 'tool/result' && event.data.message.toolCallId === callId)
+    assert.ok(toolResult, '原生执行方留下压缩工具结果')
+    assert.notEqual(toolResult.data.message.isError, true)
+    await waitFor(async () => (await h.turnEnds('main')).length >= 4, '压缩后的继续轮结束')
+
+    const events = (await h.events('main')).slice(before)
+    const lifecycle = events.filter(event => ['turn/start', 'turn/end', 'compaction/start', 'compaction/end'].includes(event.type))
+    assert.deepEqual(lifecycle.map(event => event.type), ['turn/start', 'turn/end', 'compaction/start', 'compaction/end', 'turn/start', 'turn/end'])
+    const [, firstEnd, compactionStart, compactionEnd, resumedStart, resumedEnd] = lifecycle
+    assert.equal(toolResult.data.turn, firstEnd.data.turn)
+    assert.equal(firstEnd.data.reason.kind, 'completed')
+    assert.equal(compactionEnd.data.compactionId, compactionStart.data.compactionId)
+    assert.equal(compactionEnd.data.error, undefined)
+    assert.equal(resumedEnd.data.turn, resumedStart.data.turn)
+    assert.equal(resumedEnd.data.reason.kind, 'completed')
+    const resumedInputs = events.filter(event => event.type === 'user/message' && event.data.source?.kind === ContextModule.COMPACT_RESUME_SOURCE)
+    assert.equal(resumedInputs.length, 1)
+    assert.ok(events.indexOf(resumedInputs[0]) > events.indexOf(compactionEnd), '压缩落下后才交继续提示')
+    assert.ok(events.indexOf(resumedInputs[0]) < events.indexOf(resumedEnd), '继续提示交给自动开启的轮')
+})
+
 /** 外部执行方用的模型：同一个假提供方下另一个模型，归测试登记的执行方。 */
 const EXTERNAL = Object.freeze({ provider: ROUTE.provider, model: 'external-model' })
 const ALL_REQUIRED = { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true, usage: () => null }
@@ -388,8 +423,6 @@ async function external(h, agent, { handoffTurn, newConversation, compact } = {}
     agent.model.select({ ...EXTERNAL })
     return landed
 }
-
-const boundaries = async (h, id) => (await h.events(id)).map(pluginRecordOf).filter(record => record?.type === BOUNDARY_RECORD).map(record => record.data)
 
 // 新增等待工具的请求开销也计 token：线要容得下工具、交接和保留节点，旧历史仍须过线。
 const SWITCH_FALLBACK = 1_000
@@ -424,7 +457,7 @@ test('外部执行方自己管上下文：它的会话过了兜底压缩线也�
     assert.equal((await compactions()).length, 0)
 })
 
-test('外部执行方换过新对话以后，DSH 记录里落交接边界：交接文档换掉之前的记录，记录写明种类，执行方知道落下的是哪一个', async (t) => {
+test('外部执行方换过新对话以后，交接内容换掉旧上下文，保存截止点并通知执行方', async (t) => {
     // 本例只验交接边界，关闭最近原文避免把检查点中的旧句算成未替换输入。
     const { h, agent, turn, compactions } = await setup(t, { recentTurns: 0 })
     const landed = await external(h, agent, {
@@ -439,18 +472,98 @@ test('外部执行方换过新对话以后，DSH 记录里落交接边界：交�
     await writeFile(doc, '进行中：第三章，写到一半。')
     assert.deepEqual(await h.ctx.context.handoff('main', doc, { resume: false }), { scheduled: true })
     await waitFor(async () => (await compactions()).length === 1, '边界落下')
-    // 插件记录在压缩结束之后才写。
-    await waitFor(async () => (await boundaries(h, 'main')).length === 1, '边界的记录写下')
-    const [record] = await boundaries(h, 'main')
-    assert.equal(record.kind, 'handoff')
-    assert.equal(record.executor, 'external')
-    assert.equal(record.document, doc)
+    const [{ data: { compactionId, error } }] = await compactions()
+    assert.equal(error, undefined)
     await waitFor(() => landed.length === 1, '执行方收到边界')
-    assert.deepEqual(landed[0], { sessionId: 'main', compactionId: record.compactionId, kind: 'handoff' })
+    assert.equal(h.ctx.core.handoffs.compactionOf('main', doc), compactionId)
+    assert.deepEqual(landed[0], { sessionId: 'main', compactionId, kind: 'handoff' })
     await turn('继续')
     const sent = JSON.stringify(h.adapter.requests.at(-1).messages)
     assert.ok(sent.includes(HANDOFF_LEAD) && sent.includes('进行中：第三章，写到一半。'))
     assert.ok(!sent.includes('第一章写好了吗'), 'DSH 侧的旧记录也换掉了')
+})
+
+test('development_fake 同一路径再次交接的开场带上两次之间的原话与手机发送', async t => {
+    const { h, agent, turn, compactions } = await setup(t)
+    const landed = await external(h, agent)
+    const document = join(h.root, '交接.md')
+    await writeFile(document, '继续写下一章。')
+    await turn(long('第一次交接前'), replyWithUsage('第一段答复', 10))
+    const handoff = () => h.ctx.context.land('main', { kind: 'handoff', document, text: '继续写下一章。' })
+    const first = await handoff()
+    assert.equal(first.landed, true, first.reason)
+    await turn(long('两次交接之间的提问'), replyWithUsage('两次交接之间的答复', 10))
+    const second = await handoff()
+    assert.equal(second.landed, true, second.reason)
+    assert.notEqual(second.compactionId, first.compactionId)
+    assert.equal(h.ctx.core.handoffs.compactionOf('main', document), second.compactionId)
+    await turn('第二次交接之后的提问', replyWithUsage('第二次交接之后的答复', 10))
+
+    const [, cutoff] = await compactions()
+    assert.equal(cutoff.data.compactionId, second.compactionId)
+    const events = await h.events('main')
+    const between = events.find(event => event.type === 'user/message' && JSON.stringify(event.data.content).includes('两次交接之间的提问'))
+    assert.ok(between.time < cutoff.time)
+    const probe = await h.pluginContext('development_fake-phone-exit')
+    probe.core.exits.register({ id: 'phone', sessions: () => [], sentBetween: () => [
+        { at: (between.time + cutoff.time) / 2, text: '两次之间发到手机的话' },
+        { at: cutoff.time, text: '截止之后发到手机的话' },
+    ] })
+    const opening = await h.ctx.context.handoffOpening('main', document)
+    assert.match(opening, /用户：两次交接之间的提问/)
+    assert.match(opening, /你：两次交接之间的答复/)
+    assert.match(opening, /你（中途发的）：两次之间发到手机的话/)
+    assert.doesNotMatch(opening, /第二次交接之后|截止之后发到手机的话/)
+    assert.deepEqual(landed.map(({ kind, compactionId }) => [kind, compactionId]), [
+        ['handoff', first.compactionId], ['handoff', second.compactionId],
+    ])
+})
+
+test('development_fake 同路径交接受理后开场用本轮输入截断，拒绝时保留已落成的截止点', async t => {
+    const { h, agent, turn } = await setup(t)
+    let attempts = 0
+    let switchAgain
+    const landed = await external(h, agent, {
+        async newConversation(_id, _doc, { onSwitched }) {
+            attempts += 1
+            if (attempts === 1) await onSwitched({ at: Date.now() })
+            else if (attempts === 2) switchAgain = onSwitched
+            else return { scheduled: false, reason: '拒绝切换' }
+            return { scheduled: true }
+        },
+    })
+    const document = join(h.root, '交接.md')
+    await writeFile(document, '继续写下一章。')
+    const handoff = () => h.ctx.context.handoff('main', document, { resume: false })
+    const cutoff = () => h.ctx.core.handoffs.compactionOf('main', document)
+    await turn(long('第一次交接前'), replyWithUsage('第一段答复', 10))
+    assert.deepEqual(await handoff(), { scheduled: true })
+    const first = landed[0]?.compactionId
+    assert.ok(first)
+    assert.equal(cutoff(), first)
+
+    await turn(long('两次交接之间的提问'), replyWithUsage('两次交接之间的答复', 10))
+    const between = (await h.events('main')).findLast(event => event.type === 'user/message')
+    const probe = await h.pluginContext('development_fake-phone-exit')
+    probe.core.exits.register({ id: 'phone', sessions: () => [], sentBetween: () => [
+        { at: between.time, text: '两次之间发到手机的话' },
+    ] })
+    assert.deepEqual(await handoff(), { scheduled: true })
+    await turn('新对话本轮的提问', replyWithUsage('新对话本轮的答复', 10))
+    const newInputId = (await h.events('main')).findLast(event => event.type === 'user/message').data.id
+    const opening = await h.ctx.context.handoffOpening('main', document, { before: [newInputId] })
+    assert.match(opening, /用户：两次交接之间的提问/)
+    assert.match(opening, /你：两次交接之间的答复/)
+    assert.match(opening, /你（中途发的）：两次之间发到手机的话/)
+    assert.doesNotMatch(opening, /新对话本轮/)
+    assert.equal(cutoff(), null)
+
+    await switchAgain({ at: Date.now() })
+    const second = landed[1]?.compactionId
+    assert.ok(second)
+    assert.notEqual(second, first)
+    assert.deepEqual(await handoff(), { scheduled: false, reason: '拒绝切换' })
+    assert.equal(cutoff(), second)
 })
 
 test('交接 resume 真引擎：第一次落边界碰上维护 busy，无 idle 事件也会补唤醒、兑现 land 并交继续提示', async (t) => {
@@ -483,7 +596,7 @@ test('交接 resume 真引擎：第一次落边界碰上维护 busy，无 idle �
     const deliver = h.ctx.core.deliver.bind(h.ctx.core)
     t.mock.method(h.ctx.core, 'deliver', async (id, message) => {
         assert.equal(landResult?.landed, true, 'land 已兑现才交继续提示')
-        assert.equal((await boundaries(h, id)).length, 1)
+        assert.equal(h.ctx.core.handoffs.compactionOf(id, document), landResult.compactionId)
         deliveries.push(message)
         return deliver(id, message)
     })
@@ -571,7 +684,7 @@ test('交接 resume 真引擎：上游持续 busy 最多重排五次，失败兑
         assert.equal(landResult.landed, false)
         assert.match(landResult.reason, /上游一直报忙/)
         assert.equal(engine.jobs.has('main'), false)
-        assert.equal((await boundaries(h, 'main')).length, 0, '没成功就不伪造边界')
+        assert.equal(h.ctx.core.handoffs.compactionOf('main', document), null, '失败压缩不写截止点')
         assert.equal(deliveries.length, 1)
         assert.equal(deliveries[0].landResult, landResult, '先失败兑现，再交继续提示')
         assert.equal(deliveries[0].reports.filter(entry => entry.kind === 'context/boundary-failed').length, 1)
@@ -607,10 +720,9 @@ test('从外部执行方切到原生、历史放不下：先请原来的执行�
     assert.equal(asked.length, 1)
     assert.match(asked[0].path, /交接[\\/]\d{8}-\d{4}-换模型\.md$/)
     assert.equal((await compactions()).length, 1)
-    const [record] = await boundaries(h, 'main')
-    assert.deepEqual([record.kind, record.executor, record.document, record.conversation], ['switch', 'external', asked[0].path, 'conv-1'])
+    const [{ data: { compactionId } }] = await compactions()
     await waitFor(() => landed.length === 1, '原来的执行方收到边界')
-    assert.equal(landed[0].conversation, 'conv-1')
+    assert.deepEqual(landed[0], { sessionId: 'main', kind: 'switch', compactionId, conversation: 'conv-1' })
     const sent = JSON.stringify(h.adapter.requests.at(-1).messages)
     assert.ok(sent.includes(SWITCH_LEAD) && sent.includes('切走前：第三章写到一半。'))
     assert.ok(!sent.includes('第一章写好了吗'))
@@ -639,7 +751,6 @@ test('预设里各带一份上游引擎（DSH 的 web 预设都这样）：自�
     const summaries = (await h.events('main')).filter(event => event.type === 'compaction/summary')
     assert.equal(summaries.length, 1)
     assert.notEqual(summaries[0].data.llmStreamCall, true, '没有走模型摘要')
-    assert.deepEqual((await boundaries(h, 'main')).map(record => record.kind), ['switch'])
     assert.equal(h.adapter.requests.length, requests + 1, '只有这一轮的请求，没有多一次摘要请求')
 })
 
@@ -679,7 +790,7 @@ test('外部执行方的会话，溢出恢复也不做 DSH 侧压缩', async (t)
 test('切走前写交接时执行方自己压缩了：旧摘要的边界不落，切过去以后原生的新记录不被换掉', async (t) => {
     const { h, agent, turn, compactions } = await setup(t, { fallbackCompactAt: SWITCH_FALLBACK })
     const answers = []
-    await external(h, agent, {
+    const landed = await external(h, agent, {
         handoffTurn: async (_id, { path }) => {
             // 这时候模型已经选了原生，请求还没发：和 agent-sdk 的 PostCompact 一样不等、不指定执行方。
             answers.push(h.ctx.context.land('main', { kind: 'auto-compact', text: '切走前的旧摘要。', conversation: 'conv-1', by: 'external' }))
@@ -697,7 +808,7 @@ test('切走前写交接时执行方自己压缩了：旧摘要的边界不落�
     assert.equal(answer.landed, false)
     assert.match(answer.reason, /切走/)
     assert.equal((await compactions()).length, 1, '只有切模型那一次')
-    assert.deepEqual((await boundaries(h, 'main')).map(record => record.kind), ['switch'])
+    assert.deepEqual(landed.map(record => record.kind), ['switch'])
     const events = await h.events('main')
     const lastCompaction = events.findLast(event => event.type === 'compaction/end')
     const message = events.find(event => event.type === 'user/message' && JSON.stringify(event.data?.content).includes('样本甲'))
@@ -705,7 +816,7 @@ test('切走前写交接时执行方自己压缩了：旧摘要的边界不落�
     assert.ok(!JSON.stringify(events).includes('切走前的旧摘要'))
 })
 
-test('执行方自己压缩过、没有切走：边界照落，记在这个执行方名下', async (t) => {
+test('执行方自动或主动压缩后收到实时边界通知', async (t) => {
     const { h, agent, turn, compactions } = await setup(t)
     const landed = await external(h, agent)
     await turn(long('第一章写好了吗'))
@@ -713,9 +824,14 @@ test('执行方自己压缩过、没有切走：边界照落，记在这个执�
     const answer = await h.ctx.context.land('main', { kind: 'auto-compact', text: '摘要：第二章在写。', conversation: 'conv-1', by: 'external' })
     assert.equal(answer.landed, true)
     assert.equal((await compactions()).length, 1)
-    const [record] = await boundaries(h, 'main')
-    assert.deepEqual([record.kind, record.executor, record.conversation], ['auto-compact', 'external', 'conv-1'])
     await waitFor(() => landed.length === 1, '执行方收到边界')
+    assert.deepEqual(landed[0], { sessionId: 'main', kind: 'auto-compact', conversation: 'conv-1', compactionId: answer.compactionId })
+    await turn(long('继续第三章'))
+    await turn(long('继续第四章'))
+    const manual = await h.ctx.context.land('main', { kind: 'compact', text: '摘要：第四章在写。', conversation: 'conv-1', by: 'external' })
+    assert.equal(manual.landed, true, manual.reason)
+    await waitFor(() => landed.length === 2, '执行方收到主动压缩边界')
+    assert.deepEqual(landed[1], { sessionId: 'main', kind: 'compact', conversation: 'conv-1', compactionId: manual.compactionId })
 })
 
 test('执行方压缩之后、边界落下之前又进来的记录：接在摘要后面，不丢', async (t) => {
@@ -760,25 +876,24 @@ test('切模型的压缩落下一次以后又失败：已经落下的那次照�
     assert.ok(done.length >= 1, '至少落下了一次')
     const ends = await h.turnEnds('main')
     assert.notEqual(ends.at(-1).data?.reason?.kind, 'completed', '切换本身失败了')
-    const records = await boundaries(h, 'main')
-    assert.deepEqual(records.map(record => record.compactionId), done.map(event => event.data.compactionId), '每次落下的都有记录')
-    assert.equal(records[0].kind, 'switch')
     await waitFor(() => landed.length === done.length, '原来的执行方收到边界')
-    assert.equal(landed[0].conversation, 'conv-1')
+    assert.deepEqual(landed, done.map(event => ({
+        sessionId: 'main', kind: 'switch', compactionId: event.data.compactionId, conversation: 'conv-1',
+    })))
 })
 
 test('切到原生前写不了交接：用最近的记录裁剪着交过去，开头写明省略、原文在经历库，报出来', async (t) => {
     const { h, agent, turn, compactions } = await setup(t, { fallbackCompactAt: SWITCH_FALLBACK })
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
-    await external(h, agent)
+    const landed = await external(h, agent)
     await turn(long('第一章写好了吗'), replyWithUsage('写好了', 4_000))
     await turn(long('接着写第二章'), replyWithUsage('在写', 4_000))
     const switched = switchToNative(t, h, agent)
     await turn('换个模型接着写')
     await switched()
     assert.equal((await compactions()).length, 1, '裁剪的记录按目标模型的线放得下，一次就够')
-    assert.equal((await boundaries(h, 'main'))[0].kind, 'switch')
+    assert.equal(landed[0]?.kind, 'switch')
     assert.ok(reports.some(entry => entry.kind === 'context/switch-handoff-failed'))
     assert.ok(JSON.stringify(h.adapter.requests.at(-1).messages).includes('切走前没能写交接'))
 })

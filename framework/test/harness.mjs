@@ -115,6 +115,37 @@ export function* textReply(text) {
     yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
+/** 推进内存守护采样的时钟，其他 Host 事件照常运行。 */
+export function memoryPressure() {
+    let at = Date.parse('2026-11-30T09:00:00Z')
+    let next
+    const pressure = {
+        free: 10,
+        deps: {
+            now: () => at,
+            memoryGuardMemory: async () => ({ commitFreeMB: pressure.free, commitLimitMB: 1000, physFreeMB: 100 }),
+            memoryGuardTimers: {
+                set(callback, ms) {
+                    return next = { callback, ms }
+                },
+                clear(timer) {
+                    if (next === timer) next = undefined
+                },
+            },
+        },
+        async tick(ms = next.ms) {
+            at += ms
+            await next.callback()
+        },
+        async cool() {
+            pressure.free = 110
+            await pressure.tick()
+            for (let index = 0; index < 20; index += 1) await pressure.tick()
+        },
+    }
+    return pressure
+}
+
 /** development_fake 提供方：按顺序消费用例脚本，没有脚本时回 "ok"；记下每次请求。 */
 class FakeAdapter extends LlmModule.LlmAdapter {
     requests = []
@@ -308,7 +339,7 @@ export async function makeHarness(t, options = {}) {
         for (const handle of handles.splice(0).reverse()) await handle.dispose?.()
         for (const fiber of fibers.splice(0).reverse()) await fiber.dispose()
         await disposeRoot(ctx)
-        if (ownsRoot) await rm(root, { recursive: true, force: true, maxRetries: 3 })
+        if (ownsRoot) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 })
     })
     return h
 }

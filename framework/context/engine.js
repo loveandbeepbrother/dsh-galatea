@@ -43,8 +43,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-import { SessionId, appendPluginRecord } from '@deepseek-ai/dsh-session'
-import { BOUNDARY_RECORD } from './recent.js'
+import { SessionId } from '@deepseek-ai/dsh-session'
 
 export const name = 'mind-framework-compaction'
 /** 交接文档在新上下文里的开头。 */
@@ -55,7 +54,6 @@ export const SWITCH_LEAD = '（换模型，不是用户发言：上一段由别�
 export const COMPACTED_LEAD = '（压缩，不是用户发言：这之前的对话已经压缩成下面的摘要，原文在经历库。）'
 /** 交接没做成时附在会话下一轮的提醒的键。 */
 export const HANDOFF_FAILED_KEY = 'context-handoff-failed'
-export { BOUNDARY_RECORD }
 /** 边界的种类：交接、切模型、执行方自己自动压缩过、执行方按指令压缩过。 */
 export const BOUNDARY_KINDS = Object.freeze(['handoff', 'switch', 'auto-compact', 'compact'])
 /** 执行方自己压缩留下的边界：正文是它那段对话的摘要。 */
@@ -303,7 +301,7 @@ export class MindCompactionEngine extends BasicCompactionEngine {
         return null
     }
 
-    /** 切模型时每次压缩一提交就记边界：提交了就在记录里了，不管上游之后再压一轮成不成。 */
+    /** 切模型时每次压缩一提交就通知执行方。 */
     async compactRegion(start, end, agent, signal) {
         const result = await super.compactRegion(start, end, agent, signal)
         const state = this.switching.get(String(agent.session.id))
@@ -365,20 +363,15 @@ export class MindCompactionEngine extends BasicCompactionEngine {
         return trimmedRecord(input.messages, state.limit)
     }
 
-    /** 记下边界的种类，告诉它替谁落的。 */
-    recordBoundary(session, compactionId, { boundary, executor, document, conversation }) {
+    /** 保存交接截止点，并通知对应的执行方。 */
+    async recordBoundary(session, compactionId, { boundary, executor, document, conversation }) {
         const sessionId = String(session.id)
-        try {
-            appendPluginRecord(session, BOUNDARY_RECORD, {
-                compactionId,
-                kind: boundary,
-                executor: executor?.id ?? NATIVE,
-                ...document === undefined ? {} : { document },
-                ...conversation === undefined ? {} : { conversation },
-                at: Date.now(),
-            })
-        } catch (error) {
-            this.ctx.core.report('context/boundary-record-failed', { sessionId, text: `边界的记录没写下（${describeError(error)}）` })
+        if (boundary === 'handoff' && typeof document === 'string' && document !== '') {
+            try {
+                await this.ctx.core.handoffs.record(sessionId, { document, compactionId })
+            } catch (error) {
+                this.ctx.core.report('context/boundary-record-failed', { sessionId, text: `边界的记录没写下（${describeError(error)}）` })
+            }
         }
         const landed = executor?.optional?.boundary?.landed
         if (typeof landed !== 'function') return
@@ -513,7 +506,7 @@ export class MindCompactionEngine extends BasicCompactionEngine {
             // 持久日志可能遗留未闭合的压缩：Agent 已空闲也一直 busy，按原失败出口兑现，不挡继续提示。
             failure = new Error(`上游一直报忙（已重试 ${BUSY_RETRIES} 次）`)
         }
-        if (job.kind === 'boundary' && failure === undefined && result !== null) this.recordBoundary(agent.session, result.compactionId, job)
+        if (job.kind === 'boundary' && failure === undefined && result !== null) await this.recordBoundary(agent.session, result.compactionId, job)
         await this.settle(sessionId, job, result, failure)
     }
 

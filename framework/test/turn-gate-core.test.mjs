@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { hostRestoresClaims, ROUTE, createUserMessage, makeHarness, textReply, waitFor, withTimeout } from './harness.mjs'
+import { recordId, turnsDomainSpec } from '../core/attach.js'
 import { turnGateDomainSpec } from '../core/turn-gate.js'
 import { worktreeWriters } from '../executor/worktree-writers.js'
 import { createCapacity } from '../../cli/capacity.js'
@@ -1487,6 +1488,128 @@ test('官方准入拒绝把已领输入按物理队列放回', async t => {
     assert.equal(endReason((await h.turnEnds('team-member'))[0]), 'blocked')
 })
 
+
+coverageTest('CLI 轮前槽满按箱位刷盘后排队，Team 放行计数留到恢复轮', async t => {
+    const h = await coverageHarness(t, { controller: true })
+    const id = 'cli-team-member'
+    const agent = await h.createSession(id)
+    await h.ctx.core.sessions.assign(id, 'team', teamRole)
+    const probe = await h.pluginContext('development-fake-cli-slot-owner')
+    let room = false
+    let allow = true
+    let admitted = 0
+    const trace = []
+    probe.core.turnGate.register('team', {
+        admit: () => { trace.push('admit'); return allow ? { ok: true } : { wait: 'development_fake Team 暂缓' } },
+        admitted: () => { admitted += 1 },
+    })
+    probe.core.executors.register({
+        id: 'development_fake-cli', handles: selection => selection.provider === ROUTE.provider,
+        required: { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true,
+            newConversation: () => ({ scheduled: false }), usage: () => null },
+        optional: {
+            quotaGate: { state: () => 'ok', handedOver: sessionId => trace.push(['handover', sessionId]) },
+            slotGate: {
+                acquire(sessionId, { turn, bypassSlots, signal }) {
+                    trace.push(['acquire', sessionId, turn, bypassSlots, signal instanceof AbortSignal])
+                    return room ? { ok: true } : { ok: false, reason: 'slot' }
+                },
+                enqueue: (sessionId, { reason, agent: owner }) => trace.push(['enqueue', sessionId, reason, owner === agent]),
+            },
+        },
+    })
+    const person = user('原开轮消息', 'opener', { reply: { to: 'none' } })
+    const context = user('随步背景', 'context', { kind: 'tmux-context' })
+    const arrival = new Map()
+    h.ctx.on('agent/inbox/inserted', ({ agent: subject, message }) => {
+        if (subject === agent && !arrival.has(message.id)) arrival.set(message.id, h.ctx.core.arrivedAt(id, message))
+    })
+    const flush = h.ctx.sessions.flush.bind(h.ctx.sessions)
+    const flushing = h.hold()
+    const flushMock = t.mock.method(h.ctx.sessions, 'flush', async session => {
+        if (session !== agent.session) return flush(session)
+        trace.push('flushing')
+        await flushing.promise
+        const result = await flush(session)
+        trace.push(['flushed', result])
+        return result
+    })
+    agent.inject(context)
+    agent.followup(person)
+    await until(() => trace.includes('flushing'), '槽满回箱后开始刷盘')
+    assert.deepEqual(trace, ['admit', ['acquire', id, 1, false, true], 'flushing'])
+    assert.deepEqual(agent.inbox.nextStep.map(message => message.id), [context.id])
+    assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [person.id])
+    for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
+        assert.ok(Number.isFinite(arrival.get(message.id)))
+        assert.equal(message.source.arrivedAt, arrival.get(message.id))
+    }
+    flushing.resolve()
+    await bounded(agent.whenIdle(), 'CLI 排队拒绝轮退出')
+    flushMock.mock.restore()
+    assert.deepEqual(trace.slice(3), [['flushed', true], ['enqueue', id, 'slot', true], ['handover', id]])
+    assert.equal(endReason((await ends(h, id))[0]), 'blocked')
+    assert.equal(h.adapter.requests.length, 0)
+    assert.equal(admitted, 0)
+    assert.deepEqual(h.ctx.core.turnGate.active('team'), [])
+    assert.deepEqual(h.ctx.core.turnGate.waiting('team'), [])
+    assert.equal(h.ctx.storageDomain.get(turnsDomainSpec.name).table('failures').get(recordId('failure', id, 1)), undefined)
+    assert.equal(h.ctx.core.pending(id, 'turn-failed:1'), false)
+
+    room = true
+    allow = false
+    assert.equal((await h.ctx.core.wake(id, { key: 'development-fake-cli-admission-denied', by: 'development-fake-cli' })).status, 'delivered')
+    await bounded(agent.whenIdle(), 'Team 准入拒绝轮退出')
+    assert.deepEqual(trace.filter(entry => Array.isArray(entry) && entry[0] === 'acquire'), [['acquire', id, 1, false, true]])
+    assert.equal(admitted, 0)
+
+    allow = true
+    assert.equal((await h.ctx.core.wake(id, { key: 'development-fake-cli-slot-ready', by: 'development-fake-cli' })).status, 'delivered')
+    await bounded(agent.whenIdle(), 'CLI 槽位恢复轮完成')
+    assert.deepEqual((await ends(h, id)).map(endReason), ['blocked', 'blocked', 'completed'])
+    assert.equal(admitted, 1)
+    assert.equal(h.adapter.requests.length, 1)
+    assert.deepEqual(await h.ctx.core.turnRoute(id, 3), { turn: 3, trigger: person.id, route: { to: 'none' } })
+})
+
+test('CLI 中枢跳过共享槽位，刷盘未确认时不排队，后继拒绝时归还轮槽', async t => {
+    const h = await makeHarness(t)
+    const id = 'cli-hub'
+    const agent = await h.createSession(id)
+    await h.ctx.core.sessions.setHub(id, { by: BY })
+    const probe = await h.pluginContext('development-fake-cli-hub-slot-owner')
+    const trace = []
+    probe.core.executors.register({
+        id: 'development_fake-cli', handles: selection => selection.provider === ROUTE.provider,
+        required: { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true,
+            newConversation: () => ({ scheduled: false }), usage: () => null },
+        optional: {
+            quotaGate: { state: () => 'ok', handedOver: () => trace.push('handover') },
+            slotGate: {
+                acquire(sessionId, { turn, bypassSlots }) {
+                    trace.push(['acquire', sessionId, turn, bypassSlots])
+                    return turn === 1 ? { ok: false, reason: 'memory' } : { ok: true }
+                },
+                enqueue: () => trace.push('enqueue'),
+                releaseTurn: (sessionId, turn) => trace.push(['release', sessionId, turn]),
+            },
+        },
+    })
+    probe.on('agent/pre-step', () => { trace.push('downstream'); return { kind: 'reject' } })
+    const flush = t.mock.method(h.ctx.sessions, 'flush', async () => false)
+    const input = user('中枢开轮输入')
+    agent.followup(input)
+    await bounded(agent.whenIdle(), '未确认刷盘的轮结束')
+    flush.mock.restore()
+    assert.equal(endReason((await ends(h, id))[0]), 'error')
+    assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [input.id])
+    assert.deepEqual(trace, [['acquire', id, 1, true]])
+
+    assert.equal((await h.ctx.core.wake(id, { key: 'development-fake-cli-memory-ready', by: 'development-fake-cli' })).status, 'delivered')
+    await bounded(agent.whenIdle(), '下游拒绝的轮结束')
+    assert.equal(endReason((await ends(h, id))[1]), 'blocked')
+    assert.deepEqual(trace.slice(1), [['acquire', id, 2, true], 'downstream', ['release', id, 2]])
+})
 
 test('官方纯控制叫醒拒绝后，空闲时补叫后来排入的真实输入', async t => {
     const h = await makeHarness(t)

@@ -19,7 +19,11 @@
  * @module @loveandbeepbrother/dsh-galatea/core
  */
 
+import { openStorageDomain, sqliteDomainPath } from './open-storage-domain.js'
 import { describeError } from '../executor/errors.js'
+import { createMemoryJobs } from '../executor/jobs.js'
+import { createMemoryGuard, memoryGuardDomainSpec } from '../executor/memory-guard.js'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { Service } from '@deepseek-ai/cordis'
@@ -28,7 +32,7 @@ import { createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { createAttachments, turnsDomainSpec } from './attach.js'
 import { ATTACHMENT_MESSAGE_SOURCE, createClassifier } from './classify.js'
-import { createDeliver, hasDeliveryKey, isDiscardableNotice, opensTurn, undeliver } from './deliver.js'
+import { createDeliver, drainDisposition, hasDeliveryKey, opensTurn, undeliver } from './deliver.js'
 import { createDrain, drainDomainSpec } from './drain.js'
 import { createTurnGate, turnGateDomainSpec } from './turn-gate.js'
 import { createWaits, waitsDomainSpec, registerWaitTool, WAIT_SOURCE } from './waits.js'
@@ -43,6 +47,7 @@ import { createReplies, repliesDomainSpec } from './replies.js'
 import { createNativeActivity } from './native-activity.js'
 import { createJobRunEvents, jobRunDomainSpec } from './job-run-events.js'
 import { createNativeHooks } from './native-hooks.js'
+import { createAnswerMapping } from './answer-mapping.js'
 import { filterSkillCatalog } from './native-skills.js'
 import { createNativeQuota, nativeQuotaDomainSpec } from './native-quota.js'
 import { createSessionPolicy } from './policy.js'
@@ -52,8 +57,11 @@ import { createExits, createQuietHours, resolveTimezone } from './quiet.js'
 import { createRefs } from './refs.js'
 import { createReports, reportsShared } from './report.js'
 import { createSegments, segmentsDomainSpec } from './segments.js'
-import { recordRoute, routeFromEvents, routeOf, physicalOpener } from './routes.js'
+import { createRoutes, routeOf, physicalOpener } from './routes.js'
+import { createHandoffs } from './handoffs.js'
 import { createSessions, requiresAdmission, sessionsDomainSpec } from './sessions.js'
+import { createSilenceNudge } from './silence-nudge.js'
+import { createSizeLimits } from './size-limits.js'
 import { createSettings, registerSettingsTool } from './settings.js'
 import { ELAPSED_NOTE_MS, arrivalStamp, spanText } from './time.js'
 import { UPSTREAM_NATIVE_ONLY_TOOLS, UPSTREAM_SHARED_TOOLS, createTools } from './tools.js'
@@ -69,38 +77,164 @@ export const HUB_COMMAND = 'hub'
 export const name = 'mind-framework-core'
 export const inject = ['storageDomain', 'sessionQuery', 'sessions', 'agents', 'systemPrompt', 'tools']
 
+const STARTUP_PLUGINS = new Map([
+    ['@loveandbeepbrother/dsh-galatea-channels', 'channels'],
+    ['@loveandbeepbrother/dsh-galatea-team', 'team'],
+    ['@deepseek-ai/dsh-api-session-controller', 'sessionController'],
+])
+
 // Loader.await() 只等任务结算。导入失败没有 fiber，启动失败保留 FAILED fiber。
-export function assertStartupReplayReady(ctx, drainDomain) {
+export function startupReplayStatus(ctx, drainDomain, assembled, teamAdmissionReady) {
     const storage = ctx.storageDomain
-    if (storage.get(drainDomainSpec.name) !== drainDomain) throw new Error('排空域未登记为当前服务实例')
-    const loader = ctx.get('loader')
-    if (!loader) return
-    for (const entry of loader.entries()) {
-        if (entry.disabled) continue
-        switch (entry.options.name) {
-            case '@loveandbeepbrother/dsh-galatea-channels':
-                requireActive(entry)
-                if (!ctx.get('assistantChannels') || !storage.get('galatea_channels')) throw new Error('渠道恢复服务未就绪')
-                break
-            case '@loveandbeepbrother/dsh-galatea-team':
-                requireActive(entry)
-                if (!storage.get('galatea_team')) throw new Error('团队准入存储未就绪')
-                break
-            case '@deepseek-ai/dsh-api-session-controller':
-                requireActive(entry)
-                if (!ctx.get('sessionController')) throw new Error('会话恢复服务未就绪')
-                break
-        }
+    const issues = new Map()
+    const required = new Set(['drain'])
+    if (storage.get(drainDomainSpec.name) !== drainDomain) issues.set('drain', '排空域未登记为当前服务实例')
+    if (!ctx.get('sessionController')) issues.set('sessionController', '会话恢复服务未就绪')
+    const channels = ctx.get('assistantChannels')
+    const team = ctx.get('team')
+    if (channels) required.add('channels')
+    if (team) required.add('team')
+    for (const entry of ctx.get('loader')?.entries() ?? []) {
+        const dependency = STARTUP_PLUGINS.get(entry.options.name)
+        if (entry.disabled || dependency === undefined) continue
+        required.add(dependency)
+        // Cordis FiberState.ACTIVE 编译进官方包，运行时不导出枚举。
+        if (entry.fiber?.state !== 2) issues.set(dependency, `补交依赖未启动：${entry.options.name}（${entry.id}）`)
     }
+    if (required.has('channels') && !issues.has('channels') && (!channels || !storage.get('galatea_channels'))) {
+        issues.set('channels', '渠道恢复服务未就绪（服务或存储）')
+    }
+    if (required.has('team') && !issues.has('team') && (!storage.get('galatea_team') || !teamAdmissionReady)) {
+        issues.set('team', team?.startupReplayError ?? '团队准入存储或登记未就绪')
+    }
+    return { assembled, issues, required: [...required] }
 }
 
-function requireActive(entry) {
-    // Cordis FiberState.ACTIVE 编译进官方包，运行时不导出枚举。
-    if (entry.fiber?.state !== 2) throw new Error(`补交依赖未启动：${entry.options.name}（${entry.id}）`)
+const STARTUP_DEPENDENCY_NAMES = {
+    drain: '排空存储', channels: '渠道', team: 'team 存储和准入', sessionController: '会话恢复服务',
 }
 
 /** 原生会话的执行方说明段；参数留在核心，因为这是框架内置执行方的专属上下文。 */
 export const EXECUTOR_GUIDANCE_SEGMENT = 'mind-framework-executor-guidance'
+
+/** 外部 MCP（chrome、codex 等）的统一使用说明段，对拿到该 MCP 的所有执行方生效。 */
+export const EXTERNAL_MCP_GUIDANCE_SEGMENT = 'mind-framework-external-mcp-guidance'
+
+/** 保留的 MCP 服务器名前缀：留给产品工具端点，外部 MCP 配置不能占用。 */
+const RESERVED_MCP_SERVER = 'dsh'
+
+/**
+ * 解析并过滤框架统一配置的外部 MCP（`config.sessionMcpServers`）。
+ * 按角色、会话编号和团队成员筛选并覆盖服务器配置，使各执行方使用一致的工具限制与说明。
+ */
+export function createSessionMcpResolver(rawConfig, { roleOf = () => null, teamOf = () => null } = {}) {
+    const specFields = new Set([
+        'command', 'args', 'env', 'cwd', 'serverUrl', 'url', 'headers', 'timeoutSeconds', 'enabledTools', 'disabledTools',
+    ])
+    const toSet = values => Array.isArray(values) && values.length > 0 ? new Set(values.map(String)) : null
+    function copySpec(spec) {
+        const copy = { ...spec }
+        for (const key of ['args', 'enabledTools', 'disabledTools']) {
+            if (Array.isArray(spec[key])) copy[key] = structuredClone(spec[key])
+        }
+        if (spec.env && typeof spec.env === 'object') copy.env = { ...spec.env }
+        if (spec.headers && typeof spec.headers === 'object') copy.headers = { ...spec.headers }
+        return copy
+    }
+
+    function parseEntry({ roles, sessions, teamMembers, guidance, ...spec }) {
+        return {
+            spec: copySpec(spec),
+            roleSet: toSet(roles),
+            sessionSet: toSet(sessions),
+            teamMemberSet: toSet(teamMembers),
+            guidance: typeof guidance === 'string' ? guidance.trim() : '',
+        }
+    }
+
+    const entries = []
+    if (rawConfig !== undefined && rawConfig !== null && typeof rawConfig === 'object' && !Array.isArray(rawConfig)) {
+        for (const [serverName, rawSpec] of Object.entries(rawConfig)) {
+            if (serverName === RESERVED_MCP_SERVER || serverName.startsWith(`${RESERVED_MCP_SERVER}__`)) {
+                throw new Error(`mind-framework-core: sessionMcpServers 里不能有名为 ${serverName} 的服务器，这个名字留给产品工具端点`)
+            }
+            if (rawSpec === null || typeof rawSpec !== 'object' || Array.isArray(rawSpec)) continue
+            const { overrides = [], ...base } = rawSpec
+            entries.push({
+                name: serverName,
+                ...parseEntry(base),
+                overrides: overrides.map(rawOverride => {
+                    const override = parseEntry(rawOverride)
+                    override.spec = Object.fromEntries(Object.entries(override.spec).filter(([key]) => specFields.has(key)))
+                    return override
+                }),
+            })
+        }
+    }
+
+    function matches(entry, sessionId) {
+        if (entry.sessionSet !== null && !entry.sessionSet.has(String(sessionId))) return false
+        if (entry.roleSet !== null) {
+            const role = roleOf(String(sessionId))
+            if (role === null || role === undefined || !entry.roleSet.has(String(role))) return false
+        }
+        if (entry.teamMemberSet !== null) {
+            const tm = teamOf(String(sessionId))
+            if (!tm || !entry.teamMemberSet.has(`${tm.team}:${tm.member}`)) return false
+        }
+        return true
+    }
+
+    function resolveEntry(entry, sessionId) {
+        if (!matches(entry, sessionId)) return null
+        const override = entry.overrides.find(item => matches(item, sessionId))
+        if (!override) return entry
+        return {
+            spec: { ...entry.spec, ...override.spec },
+            guidance: override.guidance || entry.guidance,
+        }
+    }
+
+    return Object.freeze({
+        names: () => entries.map(entry => entry.name),
+        forSession(sessionId) {
+            const out = {}
+            for (const entry of entries) {
+                const resolved = resolveEntry(entry, sessionId)
+                if (resolved) out[entry.name] = copySpec(resolved.spec)
+            }
+            return out
+        },
+        guidanceFor(sessionId) {
+            const parts = []
+            for (const entry of entries) {
+                const resolved = resolveEntry(entry, sessionId)
+                if (resolved?.guidance) parts.push(resolved.guidance)
+            }
+            return parts.join('\n\n')
+        },
+        /** 统一按 `enabledTools` / `disabledTools` 在 `toolBefore` 拦下越界外部 MCP 调用（全执行方一致）。 */
+        checkTool(sessionId, tool) {
+            if (tool?.kind !== 'mcp') return undefined
+            const server = tool.mcp?.server
+            const toolName = tool.mcp?.tool
+            if (typeof server !== 'string' || typeof toolName !== 'string') return undefined
+            const entry = entries.find(item => item.name === server)
+            if (entry === undefined) return undefined
+            const resolved = resolveEntry(entry, sessionId)
+            if (!resolved) return undefined
+            const enabled = resolved.spec.enabledTools
+            if (Array.isArray(enabled) && !enabled.includes(toolName)) {
+                return { deny: `外部 MCP 服务器 ${server} 未开放工具 ${toolName}（仅允许：${enabled.join('、') || '无'}）。` }
+            }
+            const disabled = resolved.spec.disabledTools
+            if (Array.isArray(disabled) && disabled.includes(toolName)) {
+                return { deny: `外部 MCP 服务器 ${server} 已禁用工具 ${toolName}。` }
+            }
+            return undefined
+        },
+    })
+}
 
 /** 本插件提供的服务名（暂定）。 */
 export const SERVICE = 'core'
@@ -118,6 +252,18 @@ class Core extends Service {
 
     get sessions() {
         return this._parts.sessions
+    }
+
+    get sizeLimits() {
+        return this._parts.sizeLimits
+    }
+
+    get dutyEnabled() {
+        return this._parts.dutyEnabled
+    }
+
+    ensureDuty() {
+        return this._parts.ensureDuty()
     }
 
     get provenance() {
@@ -245,6 +391,10 @@ class Core extends Service {
         }
     }
 
+    get memoryGuard() {
+        return { held: this._parts.memoryGuard.held }
+    }
+
     /**
      * 准入闸门，见 `turn-gate.js`：`register`（跟着登记它的插件撤）、`active`、`waiting`、`blockedTurn`、`pendingInput`、`wake`。
      * 判定、记空轮、轮末、对账、启动只在核心里用，不交出去。
@@ -256,8 +406,12 @@ class Core extends Service {
             register: (role, handlers) => this.ctx.effect(() => {
                 const unregister = register(role, handlers)
                 // team 在开域完成后才登记准入，开域可以晚于 Loader 等待。
-                if (role === 'team') resumeStartupReplay()
-                return unregister
+                if (role !== 'team') return unregister
+                resumeStartupReplay(true)
+                return () => {
+                    unregister()
+                    resumeStartupReplay(false)
+                }
             }, `mind-framework-core: turn gate ${role}`),
             active,
             waiting,
@@ -272,14 +426,15 @@ class Core extends Service {
      * `begin` 新打上标记时，顺带把空闲会话收件箱里还没开轮的投递挪进核心存着，返回值多一个 `moved`（挪了几条）。
      */
     get drain() {
-        const { drain, stashIdleInboxes } = this._parts
+        const { classifier, drain, stashIdleInboxes } = this._parts
         const listen = (on, label) => fn => this.ctx.effect(() => drain[on](fn), `mind-framework-core: drain ${label}`)
         return {
             get active() { return drain.active },
             status: () => drain.status(),
             unkeyedLeft: () => drain.unkeyedLeft(),
-            discardable: message => isDiscardableNotice(message),
+            discardable: message => drainDisposition(message, classifier.declarationOf) === 'discard',
             hasPendingHeld: sessionId => drain.hasPendingHeld(sessionId),
+            blocks: drain.blocks,
             begin: async (options) => {
                 const mark = await drain.begin(options)
                 return mark.fresh ? { ...mark, moved: await stashIdleInboxes(mark.drainId) } : mark
@@ -287,6 +442,7 @@ class Core extends Service {
             end: options => drain.end(options),
             onBegin: listen('onBegin', 'begin listener'),
             onEnded: listen('onEnded', 'ended listener'),
+            onStartupProgress: listen('onStartupProgress', 'startup progress listener'),
         }
     }
 
@@ -404,9 +560,14 @@ class Core extends Service {
         return this._parts.tools.mcpIdentityOf(name)
     }
 
-    /** 带 `mcpServer` 声明的服务器名，守卫用它查自己引用的服务器有没有声明。 */
+    /** 带 `mcpServer` 声明的服务器名（含框架统一配置的外部 MCP），守卫用它查自己引用的服务器有没有声明。 */
     mcpServers() {
-        return this._parts.tools.mcpServers()
+        return [...new Set([...this._parts.tools.mcpServers(), ...(this._parts.sessionMcp?.names?.() ?? [])])].sort()
+    }
+
+    /** 按会话、角色和团队成员解析框架统一配置的外部 MCP 服务器映射（`config.sessionMcpServers`）。 */
+    sessionMcpServers(sessionId) {
+        return this._parts.sessionMcp?.forSession(String(sessionId)) ?? {}
     }
 
     /**
@@ -433,19 +594,19 @@ class Core extends Service {
      * `provider(sessionId)` 交回 `{ skills, deny: [{ kinds, under }], env, memoryLimitMB }` 或 `undefined`。
      */
     get sessionPolicy() {
-        const { of } = this._parts.sessionPolicy
+        const { of, check } = this._parts.sessionPolicy
         const add = provider => this.ctx.effect(() => this._parts.sessionPolicy.add(provider), 'mind-framework-core: session policy')
-        return { add, of }
+        return { add, of, check }
     }
 
-    /** 执行方：`register`（跟着登记它的插件撤）、`executorOf`、`executorFor`、`has`、`list`，见 `executors.js`。 */
+    /** 执行方登记、归属和能力查询，见 `executors.js`。 */
     get executors() {
         // gatedFailure：这一轮以这个错误码结束，是不是执行方额度闸门管的那种（持续工作据此等额度恢复再推，不算出错）。
         // activity：会话里还在跑的后台任务数、进程最后一次输出的时间（执行方的可选能力，Watchdog 看任务有没有活动用）。
-        const { executorOf, executorFor, has, hasFor, resourceGuardOf, list, provideNative, gatedFailure, activity } = this._parts.executors
+        const { executorOf, executorFor, has, hasCapability, hasFor, steerState, resourceGuardOf, list, provideNative, gatedFailure, activity, queueState } = this._parts.executors
         // executorOf、has 是异步的：归属读的是会话持久的模型选择。executorFor 按给的模型选择现答（切模型时新旧各问一次）。
         const register = definition => this.ctx.effect(() => this._parts.executors.register(definition), `mind-framework-core: executor ${definition?.id}`)
-        return { register, executorOf, executorFor, has, hasFor, resourceGuardOf, list, provideNative, gatedFailure, activity }
+        return { register, executorOf, executorFor, has, hasCapability, hasFor, steerState, resourceGuardOf, list, provideNative, gatedFailure, activity, queueState }
     }
 
     /**
@@ -529,7 +690,11 @@ class Core extends Service {
 
     /** 某个会话某一轮的回复去向 `{ turn, trigger, route }`，没有记录时为 `null`，见 `routes.js`。 */
     async turnRoute(sessionId, turn) {
-        return routeFromEvents(await this._parts.readEvents(String(sessionId)), turn)
+        return this._parts.routes.get(String(sessionId), turn)
+    }
+
+    get handoffs() {
+        return this._parts.handoffs
     }
 
 }
@@ -601,10 +766,11 @@ export function createNativeMemoryGuard({ sessionPolicy, principalOf, tokenOf, h
  *   `default` 是没有任何声明时的档位，默认 high；`roles` 是核心角色给的档位，默认 `{ hub: 'xhigh' }`。别的场景由各包声明。
  * @param config.nativeSystemAppend - 追加在原生执行方说明后的机器专属补充文字；非空字符串才会附加。
  * @param config.nativeQuota - 原生执行方的额度闸门 `{ probeMinutes, providers }`；`providers` 是 `提供方编号 → { product, probeModel }`，
- *   默认接 `openai-codex`（ChatGPT，`gpt-6-luna`）和 `deepseek-account`（DeepSeek，`deepseek-flash`），`probeMinutes` 默认 30；
+ *   默认接 `openai-codex`（ChatGPT，`gpt-6.3-astra`）和 `deepseek-account`（DeepSeek，`deepseek-flash`），`probeMinutes` 默认 30；
  *   `providers` 写成空对象就是不接闸门。见 `native-quota.js`。
  * @param config.nativeMemoryGuard - 原生会话跑命令的内存上限 `{ enabled, dir, limitHint }`，默认 `{ enabled: false, dir: '', limitHint: '' }`。
  *   `enabled` 为真时给 `ctx.shellEnv` 登记内存上限、事件口令和可选建议；`dir` 空时用 DSH 数据根下的 `galatea/bin`（包装程序 `galatea-job-run.exe` 由部署脚本编译）。
+ * @param config.memoryGuard - 会话提交量守护 `{ reclaimPercent, stopPercent, recoverPercent, reportOnly }`。
  * @param deps.logger - 测试用：换掉 Host 日志。
  * @param deps.git - 测试用：换掉 Git 命令。
  * @param deps.now - 测试用：轮次闸门的当前毫秒时间函数。
@@ -615,11 +781,22 @@ export function createNativeMemoryGuard({ sessionPolicy, principalOf, tokenOf, h
  * @param deps.nativeWrapperStatus - 测试用：artifact 只读检查，不代表工具接线身份。
  */
 export async function apply(ctx, config = {}, deps = {}) {
+    const sizeLimits = createSizeLimits(config.sizeLimits, {
+        producerSessionOf: team => ctx.get('team')?.producerSessionOf(team) ?? null,
+    })
     // 内容目录：没配就用 DSH home 下的 galatea/content；明写成空串是"不要内容库"。
     // 经历库、发现文件这些运行时的数据放在上一层 galatea/，不进用户的内容库（内容库是 git 仓库，数据库进去就跟着提交）。
     const contentRoot = config?.contentDirectory === undefined
         ? (deps.dshHome === undefined ? dshHomePath('galatea', 'content') : `${deps.dshHome}/galatea/content`)
         : (config.contentDirectory || null)
+    const dutyConfig = {
+        enabled: false,
+        sessionId: 'session-assistant-duty',
+        sessionTitle: '值班',
+        provider: '',
+        model: '',
+        ...config?.duty,
+    }
     const configuredHooks = {
         unresolvedReply: config?.hooks?.unresolvedReply ?? 'mark',
         unresolvedPrefix: config?.hooks?.unresolvedPrefix ?? '（以下回复没有通过自动检查）',
@@ -630,94 +807,182 @@ export async function apply(ctx, config = {}, deps = {}) {
     if (typeof configuredHooks.withheldNotice !== 'string' || configuredHooks.withheldNotice.trim() === '') throw new TypeError('config.hooks.withheldNotice 必须是非空字符串')
     const hookPolicy = Object.freeze(configuredHooks)
     // 存储域在插件卸下时关掉，并等它关完：同一进程里重新装上核心时才能再打开。
-    const domain = await ctx.storageDomain.open(sessionsDomainSpec)
+    const domain = await openStorageDomain(ctx, sessionsDomainSpec, sqliteDomainPath(ctx, sessionsDomainSpec))
     ctx.effect(() => () => domain.close?.(), 'mind-framework-core: sessions domain')
-    const repliesDomain = await ctx.storageDomain.open(repliesDomainSpec)
+    const repliesDomain = await openStorageDomain(ctx, repliesDomainSpec, sqliteDomainPath(ctx, repliesDomainSpec))
     ctx.effect(() => () => repliesDomain.close?.(), 'mind-framework-core: replies domain')
-    const turnsDomain = await ctx.storageDomain.open(turnsDomainSpec)
+    const turnsDomain = await openStorageDomain(ctx, turnsDomainSpec, sqliteDomainPath(ctx, turnsDomainSpec))
     ctx.effect(() => () => turnsDomain.close?.(), 'mind-framework-core: turns domain')
-    const externalDomain = await ctx.storageDomain.open(externalDomainSpec)
+    const routes = createRoutes(turnsDomain.table('routes'))
+    const handoffs = createHandoffs(turnsDomain.table('handoffs'))
+    const externalDomain = await openStorageDomain(ctx, externalDomainSpec, sqliteDomainPath(ctx, externalDomainSpec))
     ctx.effect(() => () => externalDomain.close?.(), 'mind-framework-core: external domain')
-    const segmentsDomain = await ctx.storageDomain.open(segmentsDomainSpec)
+    const segmentsDomain = await openStorageDomain(ctx, segmentsDomainSpec, sqliteDomainPath(ctx, segmentsDomainSpec))
     ctx.effect(() => () => segmentsDomain.close?.(), 'mind-framework-core: segments domain')
-    const executorsDomain = await ctx.storageDomain.open(executorsDomainSpec)
+    const executorsDomain = await openStorageDomain(ctx, executorsDomainSpec, sqliteDomainPath(ctx, executorsDomainSpec))
     ctx.effect(() => () => executorsDomain.close?.(), 'mind-framework-core: executors domain')
-    const drainDomain = await ctx.storageDomain.open(drainDomainSpec)
+    const drainDomain = await openStorageDomain(ctx, drainDomainSpec, sqliteDomainPath(ctx, drainDomainSpec))
     ctx.effect(() => () => drainDomain.close?.(), 'mind-framework-core: drain domain')
-    const turnGateDomain = await ctx.storageDomain.open(turnGateDomainSpec)
+    const turnGateDomain = await openStorageDomain(ctx, turnGateDomainSpec, sqliteDomainPath(ctx, turnGateDomainSpec))
     ctx.effect(() => () => turnGateDomain.close?.(), 'mind-framework-core: turn gate domain')
-    const nativeQuotaDomain = await ctx.storageDomain.open(nativeQuotaDomainSpec)
+    const nativeQuotaDomain = await openStorageDomain(ctx, nativeQuotaDomainSpec, sqliteDomainPath(ctx, nativeQuotaDomainSpec))
     ctx.effect(() => () => nativeQuotaDomain.close?.(), 'mind-framework-core: native quota domain')
-    const waitsDomain = await ctx.storageDomain.open(waitsDomainSpec)
+    const waitsDomain = await openStorageDomain(ctx, waitsDomainSpec, sqliteDomainPath(ctx, waitsDomainSpec))
     ctx.effect(() => () => waitsDomain.close?.(), 'mind-framework-core: waits domain')
     const provenanceDomain = await ctx.storageDomain.open(provenanceDomainSpec)
     ctx.effect(() => () => provenanceDomain.close?.(), 'mind-framework-core: provenance domain')
-    const jobRunDomain = await ctx.storageDomain.open(jobRunDomainSpec)
+    const jobRunDomain = await openStorageDomain(ctx, jobRunDomainSpec, sqliteDomainPath(ctx, jobRunDomainSpec))
     ctx.effect(() => () => jobRunDomain.close?.(), 'mind-framework-core: job run domain')
+    const memoryGuardDomain = await ctx.storageDomain.open(memoryGuardDomainSpec)
+    ctx.effect(() => () => memoryGuardDomain.close?.(), 'mind-framework-core: memory guard domain')
 
     // 报告按应用共用一份留存：热重载时消费方先退订、旧核心才卸载，这中间报的异常交给新核心的消费方（report.js）。
-    const reports = createReports(deps.logger ?? ctx.logger, Date.now, { shared: reportsShared(ctx.root) })
+    const logger = deps.logger ?? ctx.logger
+    const reports = createReports(logger, Date.now, { shared: reportsShared(ctx.root) })
     ctx.effect(() => () => reports.dispose(), 'mind-framework-core: reports')
     const selfReport = (kind, detail) => reports.report(kind, detail, { kind: 'program', plugin: name })
     const classifier = createClassifier({ report: selfReport, hub: () => sessions.hub(), roleOf: id => sessions.roleOf(id) })
-    // 部署前排空：启动时清掉部署重启留下的标记；有存着的投递就一直算在排空，等启动完成（各插件都装好）以后补交完再放开，
-    // 免得渠道、team 先交自己存着的，排在核心存着的前面。核心卸下时停掉定时器和补交（存储域也要关了）。
+    // 启动时清掉部署留下的标记，按目标补交并放行。核心卸下时停掉定时器和补交。
     let stopped = false
     let startupFinished = false
+    let startupAssembled = false
+    let drainProgressSeq = 0
+    const deferredAdapters = new Map()
+    const wakingAdapters = new Set()
+    const bootId = randomUUID()
+    let startupWakeSeq = 0
+    let teamAdmissionReady = false
     const reportStartupReplayError = error => selfReport('core/drain-replay-failed', { text: `重启后补交出错（${describeError(error)}）` })
+    const startupStatus = () => startupReplayStatus(ctx, drainDomain, startupFinished, teamAdmissionReady)
+    const channelReply = { to: 'exit' }
+    async function reportStartupStall(stalled) {
+        const kind = 'core/drain-replay-stalled'
+        const hub = sessions.hub()
+        const hubBlocked = hub === null || drain.blocks(hub)
+        const privateBlocked = hub === null || drain.blocks(hub, channelReply)
+        const status = startupStatus()
+        const channels = status.issues.has('channels') ? undefined : ctx.get('assistantChannels')
+        const rows = stalled.map(({ dependency, error, targets }) => {
+            const counts = Object.entries(targets)
+            const count = counts.reduce((total, [, value]) => total + value, 0)
+            const recipients = counts.map(([id, value]) => `${id}（${value} 条）`).join('、')
+            return `${STARTUP_DEPENDENCY_NAMES[dependency]}：${error}。受影响的核心暂存 ${count} 条${recipients ? `，发给 ${recipients}` : ''}`
+        })
+        if (channels) {
+            const blocked = [...channels.queuedBySession()].filter(([id]) => drain.blocks(id, channelReply))
+            rows.push(`渠道排队 ${blocked.reduce((total, [, count]) => total + count, 0)} 条${blocked.length ? `，发给 ${blocked.map(([id, count]) => `${id}（${count} 条）`).join('、')}` : ''}`)
+        }
+        const text = `启动补交满 10 分钟仍在等待依赖。\n${rows.join('\n')}\n${hub === null ? '当前没有中枢' : `中枢${hubBlocked ? '受' : '未受'}影响，私聊${privateBlocked ? '受' : '未受'}影响`}。`
+        const data = { subject: stalled.map(({ dependency }) => dependency).sort().join(','), stalled, hubBlocked, privateBlocked }
+        if (!hubBlocked) {
+            if (stalled.some(({ dependency }) => dependency === 'channels')) logger.warn(`${kind}：${text}`)
+            selfReport(kind, { text, data: { ...data, impact: 'sessions-blocked' } })
+            return
+        }
+        let statusText
+        if (!channels || hub === null) {
+            statusText = hub === null ? '没有中枢可选私聊' : '渠道未就绪'
+        } else {
+            try {
+                const result = await channels.push({ sessionId: hub, text, privateOnly: true })
+                if ((result.status === 'sent' && result.sent > 0) || result.status === 'queued' || result.status === 'sending') {
+                    logger.info(`${kind}：私聊直发 ${result.status}`)
+                    return
+                }
+                statusText = result.reason ?? `${result.status}（已发 ${result.sent ?? 0} 条）`
+            } catch (error) {
+                statusText = describeError(error)
+            }
+        }
+        const detail = `${text}\n私聊直发未确认送达：${statusText}。`
+        logger.warn(`${kind}：${detail}`)
+        selfReport(kind, { text: detail, data })
+    }
     const drain = createDrain({
         table: table => drainDomain.table(table),
-        deliver: (to, message) => deliver(to, message, undefined, true),
-        resolveTarget: to => to === 'hub' ? sessions.hub() : to,
+        deliver: (to, message, stashReplay) => deliver(to, message, undefined, stashReplay ?? {}),
+        resolveTarget: to => to === 'hub' ? sessions.hub() : to === 'duty' ? (sessions.duty() ?? sessions.hub()) : to,
         declarationOf: classifier.declarationOf,
         report: selfReport,
         now: deps.now,
         timers: deps.timers,
         retryStash: (sessionId, id) => stashSession(sessionId, id),
-        canReplayOnStartup: () => {
-            if (stopped || !startupFinished) return false
-            try {
-                assertStartupReplayReady(ctx, drainDomain)
-                return true
-            } catch (error) {
-                reportStartupReplayError(error)
-                return false
-            }
+        startupStatus,
+        dependenciesOf: (sessionId, reply) => {
+            const dependencies = []
+            if (!ctx.agents.get(SessionId(sessionId))) dependencies.push('sessionController')
+            if (sessions.roleOf(sessionId) === 'team') dependencies.push('team')
+            if (reply?.to === 'exit') dependencies.push('channels')
+            return dependencies
         },
+        reportStartupStall,
     })
     ctx.effect(() => () => {
         stopped = true
+        deferredAdapters.clear()
         drain.dispose()
     }, 'mind-framework-core: drain timers')
     const restored = await drain.start()
-    function resumeStartupReplay() {
+    function resumeStartupReplay(teamReady = teamAdmissionReady) {
+        teamAdmissionReady = teamReady
         if (stopped || !startupFinished) return
-        void drain.replayHeld('restart').catch(reportStartupReplayError)
+        void drain.replayHeld('restart').finally(() => { drainProgressSeq += 1; flushDeferredAdapters() }).catch(reportStartupReplayError)
     }
     // 补交要等 apply 走完：没有 Loader 的组合里 startupSettled 马上就好，那时 deliver 还没建出来。
     let markApplied
     const applied = new Promise((resolve) => { markApplied = resolve })
+    function isStashCandidate(message) {
+        if (hasDeliveryKey(message)) return true
+        return drainDisposition(message, classifier.declarationOf) === 'stash'
+            && String(message.id ?? '') !== ''
+            && (message.content ?? []).some(block => block.type === 'image' || (block.type === 'text' && block.text.trim() !== ''))
+    }
+
+    async function inboxWakeups(sessionId) {
+        const wakeups = new Map()
+        for (const event of await readEvents(sessionId)) {
+            if (event.type !== 'agent/inbox/spliced') continue
+            const { inserted, placement } = event.data
+            for (const [index, message] of inserted.entries()) {
+                const wakeup = placement?.[index]?.wakeup
+                if (typeof wakeup === 'boolean') wakeups.set(String(message.id), wakeup)
+            }
+        }
+        return wakeups
+    }
+
     /** 单会话挪存：在登记 ticket 前同步拍快照，确保同会话的在途操作能与 end 汇合。 */
     async function stashSession(sessionId, drainId) {
         const id = String(sessionId)
+        const target = sessions.isStoredDuty(id) ? 'duty' : id
         const agent = ctx.agents?.get?.(SessionId(id)) ?? ctx.agents?.list?.().find(item => String(item?.session?.id) === id)
-        if (!agent?.inbox) return 0
+        if (!agent?.inbox || agent.status !== 'idle') return 0
         const nextTurn = [...(agent.inbox.nextTurn ?? [])]
         const nextStep = [...(agent.inbox.nextStep ?? [])]
         const candidates = [
-            ...nextTurn.filter(hasDeliveryKey).map(message => ({ message, wake: 'next-turn' })),
-            ...nextStep.filter(hasDeliveryKey).map(message => ({ message, wake: 'none' })),
+            ...nextStep.filter(isStashCandidate).map(message => ({ message, wake: 'none' })),
+            ...nextTurn.filter(isStashCandidate).map(message => ({ message, wake: 'next-turn' })),
         ]
         const ticket = drain.registerStash(drainId, id, candidates.length)
         if (ticket === null) return 0
 
         let moved = 0
         let reason = null
+        let wakeups
         try {
             for (let index = 0; index < candidates.length; index += 1) {
                 const { message, wake } = candidates[index]
                 try {
-                    await drain.hold(id, undeliver(message, wake), ticket.positions[index])
+                    let unkeyed
+                    if (!hasDeliveryKey(message)) {
+                        wakeups ??= await inboxWakeups(id)
+                        unkeyed = {
+                            wakeup: wakeups.get(String(message.id)) ?? wake === 'next-turn',
+                            declaration: classifier.declarationOf(message.source?.kind, message.source?.form),
+                        }
+                    }
+                    const { stashReplay, ...delivery } = undeliver(message, wake, unkeyed)
+                    await drain.hold(stashReplay?.exactTarget ? id : target, delivery, ticket.positions[index], stashReplay)
                     agent.inbox.remove(message.id)
                     moved += 1
                 } catch (error) {
@@ -725,17 +990,17 @@ export async function apply(ctx, config = {}, deps = {}) {
                     break
                 }
             }
-            // 可舍弃的定时变更通知随卸载清掉是生产方允许的，不记成可能丢失，也不告警。
             const remainingUnkeyed = [
                 ...(agent.inbox.nextTurn ?? []),
                 ...(agent.inbox.nextStep ?? []),
-            ].filter(message => !hasDeliveryKey(message) && !isDiscardableNotice(message))
+            ].filter(message => !isStashCandidate(message) && drainDisposition(message, classifier.declarationOf) !== 'discard')
             const seen = new Set()
             const items = remainingUnkeyed.flatMap(message => {
                 const messageId = message?.id === undefined || message?.id === null ? '' : String(message.id)
-                if (messageId === '' || seen.has(messageId)) return []
-                seen.add(messageId)
-                return [{ messageId, sourceKind: typeof message?.source?.kind === 'string' ? message.source.kind : 'unknown' }]
+                if (seen.has(messageId)) return []
+                if (messageId !== '') seen.add(messageId)
+                const kind = message?.source?.kind
+                return [{ messageId, sourceKind: typeof kind === 'string' && kind !== '' ? kind : 'unknown' }]
             })
             try {
                 await drain.recordUnkeyed(ticket, items)
@@ -758,7 +1023,7 @@ export async function apply(ctx, config = {}, deps = {}) {
             }
         } finally {
             const remaining = [...(agent.inbox.nextTurn ?? []), ...(agent.inbox.nextStep ?? [])]
-                .filter(hasDeliveryKey).length
+                .filter(isStashCandidate).length
             drain.finishStash(ticket, { remaining, reason })
         }
         return moved
@@ -778,6 +1043,10 @@ export async function apply(ctx, config = {}, deps = {}) {
     // agent/status 在状态切换后同步派发；立刻登记挪存，不把异步回调等待交回上游。
     ctx.on('agent/status', ({ agent, status }) => {
         if (status !== 'idle') return
+        stashDuringDrain(agent)
+    })
+
+    function stashDuringDrain(agent) {
         const state = drain.status()
         if (state.phase !== 'draining' || !state.drainId) return
         const sessionId = String(agent?.session?.id ?? '')
@@ -789,7 +1058,7 @@ export async function apply(ctx, config = {}, deps = {}) {
                 data: { sessionId, drainId: state.drainId },
             })
         })
-    })
+    }
 
     /** 一个会话的全部日志事件；只要事件，不算投影。 */
     async function readEvents(sessionId) {
@@ -826,7 +1095,46 @@ export async function apply(ctx, config = {}, deps = {}) {
         headerOf: id => ctx.agents.get(SessionId(id))?.session?.header,
         workspaces: () => ctx.get('workspaceRegistry')?.list() ?? [],
         excludedRoot: contentRoot,
+        dutyEnabled: () => dutyConfig.enabled,
     })
+    let dutyPending
+    function ensureDuty() {
+        if (!dutyConfig.enabled) return Promise.resolve(null)
+        dutyPending ??= prepareDuty().finally(() => { dutyPending = undefined })
+        return dutyPending
+    }
+
+    async function prepareDuty() {
+        const existing = sessions.duty()
+        if (existing !== null) {
+            await resolveAgent(existing)
+            return existing
+        }
+        const controller = ctx.get('sessionController')
+        const hub = sessions.hub()
+        if (controller === undefined || hub === null) return null
+        const cwd = (await resolveAgent(hub)).session.header.cwd
+        const { sessionId: id, sessionTitle: title, provider, model } = dutyConfig
+        let agent
+        try {
+            agent = await resolveAgent(id)
+        } catch (error) {
+            if (error?.code !== 'session/not-found') throw error
+            await controller.create({ cwd, sessionId: SessionId(id) })
+            agent = await resolveAgent(id)
+        }
+        if (provider && model) {
+            const selected = agent.model.current()
+            if (selected?.provider !== provider || selected.model !== model) await agent.model.select({ provider, model })
+        }
+        try {
+            await controller.rename?.({ sessionId: id, title })
+        } catch (error) {
+            selfReport('core/duty-rename-failed', { sessionId: id, text: `值班会话改名失败（${describeError(error)}）` })
+        }
+        await sessions.setDuty(id, { by: { kind: 'program', plugin: name } })
+        return id
+    }
     const settings = createSettings(domain, {
         sessions,
         sessionExists: async id => {
@@ -861,6 +1169,9 @@ export async function apply(ctx, config = {}, deps = {}) {
     const attachments = createAttachments(turnsDomain, {
         readEvents,
         resolve: provenance.resolve,
+        hub: sessions.hub,
+        duty: sessions.duty,
+        dutyEnabled: () => dutyConfig.enabled,
         timezone,
         report: selfReport,
         gatedFailure: (sessionId, code) => executors.gatedFailure(sessionId, code),
@@ -886,6 +1197,18 @@ export async function apply(ctx, config = {}, deps = {}) {
                 : guidance
         },
     }), 'mind-framework-core: executor guidance segment')
+    const sessionMcp = createSessionMcpResolver(config?.sessionMcpServers, {
+        roleOf: id => sessions.roleOf(id),
+        teamOf: id => sessions.teamOf(id),
+    })
+    ctx.effect(() => segments.segment({
+        name: EXTERNAL_MCP_GUIDANCE_SEGMENT,
+        order: 260,
+        audience: 'opening',
+        nativeTarget: 'section',
+        onChange: 'full',
+        text: ({ sessionId }) => sessionMcp.guidanceFor(sessionId),
+    }), 'mind-framework-core: external mcp guidance segment')
     ctx.on('system-prompt/assemble', (_assembly, context, next) => segments.assemble(context, next))
     let external
     const tools = createTools({
@@ -1029,6 +1352,15 @@ export async function apply(ctx, config = {}, deps = {}) {
     const replies = createReplies(repliesDomain, { readEvents, report: selfReport, now: Date.now })
     // 几道程序核对的钩子：消费方登记，执行方在自己的时机调 `run`（见 `hooks.js`）。
     const hooks = createHooks({ logger: ctx.logger, report: selfReport, replies, policy: () => hookPolicy })
+    // 中枢轮末串行收尾，答复映射和沉默计时共用该轮读到的回复与路由。
+    const settledHubTurns = new Map()
+    const answerMapping = createAnswerMapping({
+        roleOf: sessions.roleOf,
+        replies: { replyOf: sessionId => settledHubTurns.get(sessionId).reply },
+        routes: { get: sessionId => settledHubTurns.get(sessionId).routed },
+        resolveProvenance: provenance.resolve,
+    })
+    ctx.effect(() => hooks.on('turnStart', answerMapping.onTurnStart), 'mind-framework-core: answer mapping')
     const hookSweep = setInterval(() => hooks.sweep(), 60 * 60_000)
     hookSweep.unref?.()
     ctx.effect(() => () => clearInterval(hookSweep), 'mind-framework-core: hook sweep')
@@ -1046,6 +1378,7 @@ export async function apply(ctx, config = {}, deps = {}) {
     }
     const sessionPolicy = createSessionPolicy({ report: selfReport, principalOf, hasFor: executors.hasFor })
     hooks.on('toolBefore', input => sessionPolicy.check(input), { id: 'session-policy', blocking: true })
+    hooks.on('toolBefore', input => sessionMcp.checkTool(principalOf(String(input.sessionId)), input.tool), { id: 'session-mcp-tools', blocking: true })
     // 原生执行方的额度闸门：在下面 `deliver` 建好以后才装配；`onTurnEnd` 和 `quotaGate` 里的闭包到调用时才读它。
     let nativeQuota
     const nativeMemoryGuardParts = createNativeMemoryGuard({
@@ -1213,10 +1546,18 @@ export async function apply(ctx, config = {}, deps = {}) {
             text: `还没有中枢会话：消息渠道的私聊、给中枢的转交、主动联系都没有去处。在 DSH 里打开要作中枢的会话（没有就新建一个，建议置顶），输入 /${HUB_COMMAND}`,
         })
     }
+    // 每次恢复都把会话全读一遍，叠着排会让一次重启连扫好几遍。
+    // 所以重试等启动那次发出以后才起作用，上一次还在跑或排着就不再排。
+    let recoveryStarted = false
     const settled = Promise.resolve().then(() => startupSettled())
-    settled.then(() => provenance.initialize()).catch(error => selfReport('core/user-spoke-recover-failed', { text: describeError(error) }))
+    void Promise.all([settled.catch(() => {}), applied]).then(() => {
+        startupAssembled = true
+        flushDeferredAdapters()
+    })
+    settled.finally(() => { recoveryStarted = true }).then(() => provenance.initialize())
+        .catch(error => selfReport('core/user-spoke-recover-failed', { text: describeError(error) }))
     const provenanceRetry = setInterval(() => {
-        if (!stopped && provenance.lastUserSpoke().status === 'not_ready') void provenance.initialize().catch(() => {})
+        if (!stopped && recoveryStarted && provenance.lastUserSpoke().status === 'not_ready' && !provenance.initializing()) void provenance.initialize().catch(() => {})
     }, 60_000)
     provenanceRetry.unref?.()
     ctx.effect(() => () => clearInterval(provenanceRetry), 'mind-framework-core: provenance recovery')
@@ -1225,7 +1566,6 @@ export async function apply(ctx, config = {}, deps = {}) {
             if (stopped) return
             executors.checkNative()
             checkHub()
-            await nativeQuota.load().catch(error => selfReport('core/native-quota-load-failed', { text: `原生额度闸门读不出（${describeError(error)}）` }))
             if (nativeMemoryGuardConfig.enabled) {
                 const jobs = ctx.get('jobs')
                 if (!jobs) noteJobRunUnavailable('service-missing', '启动完成时没有作业服务，原生命令超限事件可能收不到')
@@ -1234,18 +1574,29 @@ export async function apply(ctx, config = {}, deps = {}) {
             nativeResources()
         })
         .catch(error => selfReport('core/startup-check-failed', { text: `启动完成后的检查没做成（${describeError(error)}）` }))
-    // 核心装配和 Loader 等待结束后，核对实际参与投递的条目与服务。
-    if (restored.hadMark || restored.held > 0) {
-        ctx.on('internal/service', service => {
-            if (service === 'loader' || service === 'assistantChannels' || service === 'sessionController') resumeStartupReplay()
+    // 核心自身装配完成后先恢复原生额度闸门记录，再按目标检查依赖并放行健康目标，不等整个 Loader 全部结算；Loader 结算或服务就绪再补触发一次。
+    ctx.on('internal/service', service => {
+        if (service === 'loader' || service === 'assistantChannels' || service === 'sessionController') resumeStartupReplay()
+        if (service === 'llm') flushDeferredAdapters()
+    })
+    ctx.on('llm/adapters-updated', () => flushDeferredAdapters())
+    applied
+        .then(async () => {
+            if (stopped) return
+            await nativeQuota.load().catch(error => selfReport('core/native-quota-load-failed', { text: `原生额度闸门读不出（${describeError(error)}）` }))
+            if (stopped) return
+            startupFinished = true
+            if (!restored.hadMark && restored.held === 0) drain.ensureStartupReplay()
+            resumeStartupReplay()
         })
-        Promise.all([settled, applied])
-            .then(() => {
-                startupFinished = true
-                resumeStartupReplay()
-            })
-            .catch(error => { if (!stopped) reportStartupReplayError(error) })
-    }
+        .catch(error => { if (!stopped) reportStartupReplayError(error) })
+    settled
+        .then(() => {
+            if (stopped) return
+            if (!restored.hadMark && restored.held === 0) drain.ensureStartupReplay()
+            resumeStartupReplay()
+        })
+        .catch(() => {})
     const content = contentRoot === null
         ? undefined
         : createContent({
@@ -1351,6 +1702,7 @@ export async function apply(ctx, config = {}, deps = {}) {
                 const sessionId = String(invocation.agent?.session?.id ?? '')
                 if (sessionId === '') return { kind: 'error', text: '这里没有会话，定不了中枢' }
                 const role = sessions.roleOf(sessionId)
+                if (sessions.isStoredDuty(sessionId)) return { kind: 'error', text: '值班会话不能作中枢' }
                 if (role === 'external' || invocation.agent?.session?.header?.parentSession !== undefined) {
                     return { kind: 'error', text: '外部调用方的会话、子代理不能作中枢' }
                 }
@@ -1403,10 +1755,12 @@ export async function apply(ctx, config = {}, deps = {}) {
         reapplyRestrictions()
     })
     ctx.on('agent/disposed', ({ agent }) => {
+        const sessionId = String(agent.session.id)
+        if (deferredAdapters.get(sessionId)?.agent === agent) deferredAdapters.delete(sessionId)
         restrictions.delete(agent)
         attachments.forgetRequeued(agent.session.id)
-        openTurns.delete(String(agent.session.id))
-        arrivals.delete(String(agent.session.id))
+        openTurns.delete(sessionId)
+        arrivals.delete(sessionId)
     })
     const quietly = (label, job) => job.catch(error => selfReport('core/internal', { text: `${label}出错（${describeError(error)}）` }))
     /** 会话 → 消息身份 → 核心首次观察到 inserted 的时刻；不改写入箱消息。 */
@@ -1456,6 +1810,10 @@ export async function apply(ctx, config = {}, deps = {}) {
     const exits = createExits({ report: selfReport })
     const deliver = createDeliver({
         hub: () => sessions.hub(),
+        duty: sessions.duty,
+        isStoredDuty: sessions.isStoredDuty,
+        dutyEnabled: () => dutyConfig.enabled,
+        ensureDuty,
         servedBy: id => exits.servedBy(id),
         readEvents,
         resolveAgent,
@@ -1463,14 +1821,20 @@ export async function apply(ctx, config = {}, deps = {}) {
         flush: session => ctx.sessions.flush(session),
         report: selfReport,
         roleOf: id => sessions.roleOf(id),
-        draining: () => drain.active,
+        admitImages: content => ctx.get('attachments')?.admitPromptContent?.(content),
+        draining: drain.blocks,
         hold: (to, message) => drain.hold(to, message),
     })
+    const silenceNudge = createSilenceNudge(config.silenceNudge, {
+        hub: sessions.hub, quietHours, provenance, replies, routes, exits, readEvents, deliver, now: deps.now,
+        isHubRunning: hubId => openTurns.has(hubId) || ctx.agents.get(SessionId(hubId))?.status === 'running',
+    })
+    ctx.effect(() => classifier.declareSource('silence-nudge', { intent: 'prompt', annotate: true }), 'mind-framework-core: silence nudge source')
     const waits = createWaits(waitsDomain, { deliver, report: selfReport, now: deps.now, timers: deps.timers, checkTimeoutMs: config?.waits?.checkTimeoutMs })
     ctx.effect(() => classifier.declareSource(WAIT_SOURCE, { intent: 'prompt', annotate: true }), 'mind-framework-core: wait source')
     ctx.effect(() => () => waits.dispose(), 'mind-framework-core: waits service')
     const prompt = createPrompt({
-        controller: () => ctx.get('sessionController'), draining: () => drain.active, resolveAgent,
+        controller: () => ctx.get('sessionController'), draining: drain.blocks, resolveAgent,
         currentAgent: id => ctx.agents.get(SessionId(id)),
         admitContent: content => ctx.get('attachments').admitPromptContent(content),
         modelInfo: (provider, model) => ctx.get('llm').resolveModelInfo(provider, model),
@@ -1507,8 +1871,46 @@ export async function apply(ctx, config = {}, deps = {}) {
             })
         }
     }
+    const memoryJobs = createMemoryJobs({ category: 'memory-guard', label: '内存守护', report: selfReport, platform: deps.platform })
+    const memoryGuard = createMemoryGuard({
+        memory: deps.memoryGuardMemory ?? memoryJobs.memory, agents: ctx.agents, sessions, turnOpen: id => openTurns.has(id),
+        lastTurn: async id => (await readEvents(id)).findLast(event => event.type === 'turn/start')?.data.turn ?? 0,
+        hasResumedTurn: async ({ kind, sessionId, turn, taskRequest, key }) => {
+            if (kind === 'task') {
+                const events = await readEvents(sessionId)
+                const input = events.find(event => event.type === 'user/message' && event.data.id === taskRequest)
+                if (input === undefined) return false
+                const resumed = events.findLast(event => event.type === 'turn/start' && event.seq < input.seq)?.data.turn
+                return events.some(event => event.type === 'step/start' && event.data.turn === resumed)
+            }
+            if (turnGate.waiting(sessions.roleOf(sessionId)).some(row => row.sessionId === sessionId && row.blockedTurn > turn)) return true
+            const events = await readEvents(sessionId)
+            if (kind === 'project' || kind === 'team') {
+                const input = events.findLast(event => event.type === 'user/message' && event.data.source?.memoryResume === key)
+                if (input === undefined) return false
+                const resumed = events.findLast(event => event.type === 'turn/start' && event.seq < input.seq)?.data.turn
+                return resumed > turn && events.some(event => event.type === 'step/start' && event.data.turn === resumed)
+            }
+            return events.some(event => event.type === 'step/start' && event.data.turn > turn)
+        },
+        sdk: () => ctx.get('agentSdkProcess'),
+        team: () => ctx.get('team'),
+        projectTasks: () => ctx.get('assistantProjectTasks'),
+        work: () => ctx.get('work'),
+        delegate: () => ctx.get('delegate'),
+        titleOf: id => {
+            const session = ctx.agents.get(SessionId(id))?.session
+            return session === undefined ? undefined : ctx.get('sessionTitle')?.get(session)?.title
+        },
+        servesGroup: id => exits.servedBy(id).some(exit => exit.as === 'group'),
+        resumeDeferred: async id => drain.active || (id !== undefined && await executors.quotaState(id) === 'limited'),
+        deliver, wake, report: selfReport, log: text => (deps.logger ?? ctx.logger)?.info?.(`内存守护：${text}`),
+        recovery: memoryGuardDomain.table('recovery'), now: deps.now, timezone,
+        timers: deps.memoryGuardTimers,
+    }, config.memoryGuard)
     function wake(sessionId, { key, by } = {}, deliveryOptions) {
         if (typeof by !== 'string' || by.trim() === '') throw new TypeError('wake 需要调用插件名 by')
+        if (memoryGuard.held(sessionId)) return { status: 'held' }
         return deliver(sessionId, {
             key,
             text: '（核心控制信号：重新检查待处理输入。）',
@@ -1517,6 +1919,59 @@ export async function apply(ctx, config = {}, deps = {}) {
             wake: 'steer',
             reply: { to: 'none' },
         }, deliveryOptions)
+    }
+    function isProviderRegistered(provider) {
+        const llm = ctx.get('llm')
+        return llm !== undefined && (typeof llm.listProviders !== 'function'
+            || llm.listProviders().some(item => item?.id === provider))
+    }
+
+    function flushDeferredAdapter(sessionId) {
+        const pending = deferredAdapters.get(sessionId)
+        if (stopped || pending === undefined || wakingAdapters.has(sessionId)) return
+        if (!startupAssembled && !isProviderRegistered(pending.provider)) return
+        if (drain.blocks(sessionId)) return
+        void wakeDeferredAdapter(pending)
+    }
+
+    function flushDeferredAdapters() {
+        for (const sessionId of deferredAdapters.keys()) flushDeferredAdapter(sessionId)
+    }
+
+    async function wakeDeferredAdapter(pending) {
+        const { sessionId, provider, agent, turn } = pending
+        const seqBefore = drainProgressSeq
+        wakingAdapters.add(sessionId)
+        let draining = false
+        const reportWakeFailure = reason => selfReport('core/startup-adapter-wake-failed', {
+            sessionId, text: `会话 ${sessionId} 的提供方 ${provider} 装配后唤醒失败（${reason}）`,
+            data: { sessionId, provider, turn, reason },
+        })
+        try {
+            do {
+                await agent.whenIdle()
+                if (stopped || deferredAdapters.get(sessionId) !== pending || ctx.agents.get(SessionId(sessionId)) !== agent) return
+            } while (agent.status === 'running')
+            draining = drain.blocks(sessionId)
+            if (draining) return
+            const inbox = agent.inbox
+            if (![...inbox.nextTurn, ...inbox.nextStep].some(message => opensTurn(message, classifier.declarationOf))) return
+            const result = await wake(sessionId, {
+                key: `startup-adapter-ready:${bootId}:${sessionId}:${turn}:${++startupWakeSeq}`,
+                by: 'mind-framework-startup-adapter',
+            }, { expectedAgent: agent })
+            draining = result.cause === 'draining'
+            if (!draining && (result.status === 'unavailable' || result.status === 'unknown')) {
+                reportWakeFailure(result.reason ?? result.status)
+            }
+        } catch (error) {
+            reportWakeFailure(describeError(error))
+        } finally {
+            if (!draining && deferredAdapters.get(sessionId) === pending) deferredAdapters.delete(sessionId)
+            wakingAdapters.delete(sessionId)
+            // 排空在投递期间推进或非排空原因退回且又登记了新一轮时立即复查；仍在排空时不空转。
+            if (!draining || drainProgressSeq !== seqBefore) flushDeferredAdapter(sessionId)
+        }
     }
     const turnGate = createTurnGate({
         domain: turnGateDomain,
@@ -1556,7 +2011,12 @@ export async function apply(ctx, config = {}, deps = {}) {
         },
     })
     ctx.effect(() => () => turnGate.dispose(), 'mind-framework-core: turn gate')
-    ctx.effect(() => drain.onEnded(() => quietly('排空结束后对账准入等待项', turnGate.start())), 'mind-framework-core: reconcile turn gate after drain')
+    ctx.effect(() => drain.onStartupProgress(() => { drainProgressSeq += 1; flushDeferredAdapters() }), 'mind-framework-core: startup adapter wakes during drain replay')
+    ctx.effect(() => drain.onEnded(() => {
+        drainProgressSeq += 1
+        flushDeferredAdapters()
+        return quietly('排空结束后对账准入等待项', turnGate.start())
+    }), 'mind-framework-core: reconcile turn gate after drain')
     // 推理强度按场景：核心按自己的角色给一档（默认主会话 xhigh），各包按会话声明，取最高；没有声明用默认档（high）。
     // 声明方可能要先扫一遍存储（项目会话按标题认），时限放宽到 5 秒。原生会话只有这里配了档位的角色由核心自动套，
     // 其余原生会话照旧不动（见下面的 `agent/pre-step`）。
@@ -1633,9 +2093,12 @@ export async function apply(ctx, config = {}, deps = {}) {
         if (provider && model) return
         const slash = value.indexOf('/')
         if (slash <= 0 || slash === value.length - 1) throw new TypeError('core.defaultModel 要是 <provider>/<model>')
-        agent.model.select({ provider: value.slice(0, slash), model: value.slice(slash + 1) })
-        // applyNative 会在异步等待后重读当前模型，创建方选过别的模型就不再写回。
-        void effort.applyNative(agent, effortsOf, { preserveEffortChoice: true })
+        const selectedProvider = value.slice(0, slash)
+        agent.model.select({ provider: selectedProvider, model: value.slice(slash + 1) })
+        // applyNative 会在异步等待后重读当前模型，创建方选过别的模型就不再写回；冷启动缺适配器时不提前探测，免误报 effort-apply-failed。
+        if (startupAssembled || (deps.startupSettled === undefined && ctx.get('loader') === undefined) || isProviderRegistered(selectedProvider)) {
+            void effort.applyNative(agent, effortsOf, { preserveEffortChoice: true })
+        }
     })
     const modelSettings = registerSessionModels(ctx, {
         settings, domain, resolveAgent, selectionOf, executors,
@@ -1685,7 +2148,7 @@ export async function apply(ctx, config = {}, deps = {}) {
             try {
                 const route = trigger === undefined && typeof payload.restoreClaim !== 'function'
                     ? { to: 'none' } : routeOf(trigger, classifier.declarationOf)
-                recordRoute(payload.agent.session, { turn: payload.turn, trigger: triggerId, route })
+                await routes.record(sessionId, { turn: payload.turn, trigger: triggerId, route })
             } catch (error) {
                 selfReport('core/turn-route-failed', { sessionId, text: `第 ${payload.turn} 轮的回复去向没记下（${describeError(error)}）` })
             }
@@ -1704,9 +2167,9 @@ export async function apply(ctx, config = {}, deps = {}) {
         if (native && (payload.step > 1 || admitted.length > 0)) {
             await attachments.refresh(sessionId)
             payload.signal.throwIfAborted()
-            attachments.deliverNative(sessionId, payload.turn, texts => {
-                const text = ['还没交到的提醒（这一轮正常结束才算交到）：', ...texts].join('\n\n')
-                const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: ATTACHMENT_MESSAGE_SOURCE } })
+            attachments.deliverNative(sessionId, payload.turn, (texts, source) => {
+                const text = source === undefined ? ['还没交到的提醒（这一轮正常结束才算交到）：', ...texts].join('\n\n') : texts[0]
+                const message = createUserMessage({ content: [{ type: 'text', text }], source: source ?? { kind: ATTACHMENT_MESSAGE_SOURCE } })
                 admitted = [...admitted, ...classifier.stamp(provenance.stamp([message]), { sessionId })]
             })
         }
@@ -1724,8 +2187,29 @@ export async function apply(ctx, config = {}, deps = {}) {
     const openTurns = new Map()
     ctx.on('session/event', (session, event) => {
         const sessionId = String(session.id)
-        if (event?.type === 'model/selection') nativeCache.delete(sessionId)
+        if (event?.type === 'model/selection') {
+            nativeCache.delete(sessionId)
+            const selection = event.data
+            if (typeof selection?.provider === 'string' && typeof selection?.model === 'string') {
+                // 事件是已经提交的选择，含 core.model.next 兑现。只读本事件之前的选择，
+                // 防止连续换模型时，异步读取会话现值把中间一跳漏掉。
+                const previous = session.snapshotEvents?.()
+                    .findLast(row => row.seq < event.seq && row.type === 'model/selection')?.data
+                    ?? session.requestHeader?.()?.config
+                    ?? ctx.agents.get(session.id)?.options
+                executors.selectionApplied(sessionId, executors.executorFor(selection, sessionId),
+                    previous?.provider && previous?.model ? executors.executorFor(previous, sessionId) : undefined)
+            }
+        }
         if (event?.type === 'turn/start') openTurns.set(sessionId, { turn: event.data?.turn, step: 0 })
+        if (event?.type === 'request/header' && openTurns.get(sessionId)?.step === 1) {
+            const used = event.data?.header?.config
+            const chosen = ctx.agents.get(session.id)?.model.current()
+            // 首次请求可建立没有选择事件的基线。旧轮的请求不能覆盖已经选给下一轮的模型。
+            if (used && (chosen === undefined || (chosen.provider === used.provider && chosen.model === used.model))) {
+                executors.selectionApplied(sessionId, executors.executorFor(used, sessionId))
+            }
+        }
         if (event?.type === 'turn/end') openTurns.delete(sessionId)
         const hookEndNoted = event?.type === 'turn/end' ? hooks.noteTurnEnd(sessionId, event.data?.turn) : null
         nativeHooks.onSessionEvent(session, event)
@@ -1741,10 +2225,23 @@ export async function apply(ctx, config = {}, deps = {}) {
         if (event?.type === 'turn/end') {
             turnGate.turnEnded(sessionId, event.data?.turn)
             const turn = event.data?.turn
-            quietly('收尾回复记录', (async () => {
+            quietly('收尾回复记录', answerMapping.queueTurnEnd(sessionId, async () => {
                 await hookEndNoted
                 await replies.finishTurn(sessionId, turn)
-            })())
+                if (sessions.roleOf(sessionId) !== 'hub') return
+                const reply = await replies.replyOf(sessionId, turn)
+                const routed = routes.get(sessionId, turn)
+                if (reply.kind === 'reply' && typeof reply.text === 'string' && reply.text.trim() !== ''
+                    && routed !== null && routed.route?.to !== 'none') {
+                    silenceNudge.noteHubReply(sessionId, event.time ?? Date.now())
+                }
+                settledHubTurns.set(sessionId, { reply, routed })
+                try {
+                    await answerMapping.onTurnSettled(sessionId, turn)
+                } finally {
+                    settledHubTurns.delete(sessionId)
+                }
+            }))
             quietly('处理一轮的结束', attachments.noteTurnEnd(session.id, event))
         }
     }, { global: true })
@@ -1763,6 +2260,13 @@ export async function apply(ctx, config = {}, deps = {}) {
         if (agent.inbox?.nextStep?.some(item => item.id === message.id)) ids.add(String(message.id))
         else ids.delete(String(message.id))
         fromNextStep.set(agent, ids)
+        if (agent.status === 'idle' && drainDisposition(message, classifier.declarationOf) === 'stash') {
+            // 上游 send() 先同步发出 agent/inbox/inserted，下一行才同步调 wakeDriver() 切 running；
+            // 延后到微任务再核对状态，避免把 drain:'pass' 等带唤醒的入箱误挪存成双份。
+            queueMicrotask(() => {
+                if (agent.status === 'idle') stashDuringDrain(agent)
+            })
+        }
     })
     ctx.on('agent/inbox/discarded', ({ agent, message }) => {
         forgetArrival(agent.session.id, message)
@@ -1843,6 +2347,31 @@ export async function apply(ctx, config = {}, deps = {}) {
         }
         // 准入前统一解释已领取和排队输入的出处；快照编号供判定期间到件排除。
         const stampedClaimed = provenance.stamp(claimed)
+        const restorableMessages = () => stampedClaimed.map(message => {
+            const source = message?.source ?? {}
+            const arrivedAt = arrivalTime(sessionId, message)
+            return arrivedAt === undefined || Number.isFinite(source.arrivedAt)
+                ? message : freezeMessage({ ...message, source: { ...source, arrivedAt } })
+        })
+        if (payload.step === 1 && claimed.length > 0 && !startupAssembled
+            && (deps.startupSettled !== undefined || ctx.get('loader') !== undefined)) {
+            const { agent, turn, step } = payload
+            const provider = agent.model?.current?.()?.provider ?? agent.options?.provider ?? ctx.get('agentDefaultModel')?.currentSelection?.()?.provider
+            if (typeof provider === 'string' && provider.trim() !== '' && !isProviderRegistered(provider)) {
+                const restorable = restorableMessages()
+                restore(restorable)
+                if (await ctx.sessions.flush(agent.session) !== true) throw new Error('收件箱持久化未确认成功')
+                attachments.forgetClaimed(sessionId, turn)
+                attachments.noteRequeued(sessionId, { turn, step, kind: 'durably-requeued', messageIds: restorable.map(message => String(message.id)) })
+                logger.warn(`会话 ${sessionId} 等待提供方 ${provider} 启动装配，已退回 ${restorable.length} 条输入`)
+                if (!stopped && ctx.agents.get(SessionId(sessionId)) === agent) {
+                    deferredAdapters.set(sessionId, { sessionId, provider, agent, turn })
+                    // 落盘期间可能已收到装配信号，登记后立刻复核。
+                    flushDeferredAdapter(sessionId)
+                }
+                return { kind: 'reject' }
+            }
+        }
         const inbox = payload.agent.inbox
         const pendingRaw = [...(inbox?.nextTurn ?? []), ...(inbox?.nextStep ?? [])].filter(message => message?.source?.kind !== 'turn-gate')
         const stampedPending = provenance.stamp(pendingRaw)
@@ -1853,8 +2382,47 @@ export async function apply(ctx, config = {}, deps = {}) {
             speaker: message?.source?.speaker ?? { kind: 'unknown' },
         }))
 
-        if (payload.step === 1 && requiresAdmission(sessions.roleOf(sessionId))) {
-            const executor = await executors.executorOf(sessionId)
+        const role = sessions.roleOf(sessionId)
+        const admit = payload.step === 1 && requiresAdmission(role)
+        const executor = payload.step === 1 && (admit || claimed.length > 0) ? await executors.executorOf(sessionId, { quiet: !admit }) : undefined
+        function handOverQuota(to) {
+            const quotaGate = executor?.optional?.quotaGate
+            if (typeof quotaGate?.handedOver !== 'function') return
+            const failed = error => selfReport('core/admission-handover-failed', {
+                sessionId, text: `会话 ${sessionId} 的额度恢复责任交给${to}失败（${describeError(error)}）`,
+            })
+            try {
+                Promise.resolve(quotaGate.handedOver(sessionId)).catch(failed)
+            } catch (error) {
+                failed(error)
+            }
+        }
+        async function runSlotGate(executor, nextFn) {
+            const gate = executor?.optional?.slotGate
+            if (payload.step !== 1 || claimed.length === 0 || typeof gate?.acquire !== 'function') return nextFn()
+            const { agent, turn, step, signal } = payload
+            const slot = await gate.acquire(sessionId, { turn, bypassSlots: sessions.roleOf(sessionId) === 'hub', signal })
+            if (slot?.ok === true) {
+                let decision
+                try {
+                    decision = await nextFn()
+                    return decision
+                } finally {
+                    if (decision?.kind !== 'enter') await gate.releaseTurn?.(sessionId, turn)
+                }
+            }
+            const restorable = restorableMessages()
+            restore(restorable)
+            if (await ctx.sessions.flush(agent.session) !== true) throw new Error('收件箱持久化未确认成功')
+            attachments.forgetClaimed(sessionId, turn)
+            attachments.noteRequeued(sessionId, { turn, step, kind: 'durably-requeued', messageIds: restorable.map(message => String(message.id)) })
+            await gate.enqueue(sessionId, { reason: slot?.reason ?? 'slot', agent })
+            handOverQuota('CLI 队列')
+            return { kind: 'reject' }
+        }
+
+        let decision
+        if (admit) {
             const claimedSources = stampedClaimed.map(message => message?.source?.kind)
             const surfaceSource = executor === undefined ? null : executors.surfaceSourceOf(executor.id)
             const bypass = stampedClaimed.some(message => message?.source?.kind === 'goal')
@@ -1864,31 +2432,12 @@ export async function apply(ctx, config = {}, deps = {}) {
                     : null
             const info = { turn: payload.turn, executor: executor?.id ?? null, inputs: admissionInputs }
             const seenIds = new Set(admissionIds)
-            const judged = await turnGate.judge(sessionId, info, { signal: payload.signal, bypass }, next)
+            const judged = await turnGate.judge(sessionId, info, { signal: payload.signal, bypass }, () => runSlotGate(executor, next))
             if (judged.kind === 'canceled') return { kind: 'reject' }
             if (judged.kind === 'blocked') {
-                const restorable = stampedClaimed.map(message => {
-                    const source = message?.source ?? {}
-                    const arrivedAt = arrivalTime(sessionId, message)
-                    if (arrivedAt !== undefined && !Number.isFinite(source.arrivedAt)) {
-                        message = freezeMessage({ ...message, source: { ...source, arrivedAt } })
-                    }
-                    return message
-                })
-                restore(restorable)
+                restore(restorableMessages())
                 attachments.forgetClaimed(sessionId, payload.turn)
-                const quotaGate = executor?.optional?.quotaGate
-                if (typeof quotaGate?.handedOver === 'function') {
-                    try {
-                        Promise.resolve(quotaGate.handedOver(sessionId)).catch(error => selfReport('core/admission-handover-failed', {
-                            sessionId, text: `会话 ${sessionId} 的额度恢复责任交给准入方失败（${describeError(error)}）`,
-                        }))
-                    } catch (error) {
-                        selfReport('core/admission-handover-failed', {
-                            sessionId, text: `会话 ${sessionId} 的额度恢复责任交给准入方失败（${describeError(error)}）`,
-                        })
-                    }
-                }
+                handOverQuota('准入方')
                 // 拒绝后异步检查判定期间的新输入；不让补叫阻塞上游的 reject。
                 Promise.resolve().then(() => turnGate.wakeArrived(sessionId, payload.turn, seenIds)).catch(error => selfReport('core/turn-gate-arrived-wake-failed', {
                     sessionId, text: `会话 ${sessionId} 判定期间到件后的补叫失败（${describeError(error)}）`,
@@ -1897,16 +2446,11 @@ export async function apply(ctx, config = {}, deps = {}) {
                 return { kind: 'reject' }
             }
             if (judged.kind !== 'allowed') return { kind: 'reject' }
-            const decision = judged.decision
-            if (decision?.kind !== 'enter') return decision
-            const arrivedAt = payload.step > 1 ? new Map(decision.messages.map(message => [String(message.id), arrivalTime(sessionId, message)])) : null
-            const claimedById = new Map(stampedClaimed.map(message => [String(message.id), message]))
-            const replaced = decision.messages.map(message => claimedById.get(String(message.id)) ?? message)
-            const stamped = stampArrivals(provenance.stamp(replaced), { triggerId, sessionId })
-            return await continuePreStep(payload, decision, stamped, triggerId, sessionId, arrivedAt)
+            decision = judged.decision
+        } else {
+            decision = await runSlotGate(executor, next)
         }
 
-        const decision = await next()
         if (decision?.kind !== 'enter') return decision
         const arrivedAt = payload.step > 1 ? new Map(decision.messages.map(message => [String(message.id), arrivalTime(sessionId, message)])) : null
         const claimedById = new Map(stampedClaimed.map(message => [String(message.id), message]))
@@ -1926,9 +2470,23 @@ export async function apply(ctx, config = {}, deps = {}) {
         text: `核心轮次闸门启动对账失败（${describeError(error)}）；核心继续启动`,
         data: { error: describeError(error) },
     }))
-    const core = new Core(ctx, { waits, nativeQuota, reports, sessions, settings, modelSettings, provenance, deliver, wake, drain, turnGate, resumeStartupReplay, stashIdleInboxes, prompt, preview, arrivalTime, effort, effortsOf, fitEffort, classifier, attachments, refs, segments, tools, endpoint, external, content, executors, hooks, replies, openTurns, sessionPolicy, reapplyRestrictions, readEvents, quietHours, exits, timezone, windowsAclGuard: config?.windowsAclGuard === true })
+    const core = new Core(ctx, { waits, nativeQuota, reports, sessions, sizeLimits, dutyEnabled: dutyConfig.enabled, ensureDuty, settings, modelSettings, provenance, deliver, wake, drain, turnGate, memoryGuard, resumeStartupReplay, stashIdleInboxes, prompt, preview, arrivalTime, effort, effortsOf, fitEffort, classifier, attachments, routes, handoffs, refs, segments, tools, sessionMcp, endpoint, external, content, executors, hooks, replies, openTurns, sessionPolicy, reapplyRestrictions, readEvents, quietHours, exits, timezone, windowsAclGuard: config?.windowsAclGuard === true })
     registerWaitTool(core)
     registerSettingsTool(core, settings)
     await waits.start()
+    if (silenceNudge.enabled === true) {
+        ctx.effect(() => {
+            const timer = setInterval(() => quietly('检查中枢沉默时长', silenceNudge.check()), silenceNudge.checkIntervalSeconds * 1000)
+            timer.unref?.()
+            return () => clearInterval(timer)
+        }, 'mind-framework-core: silence nudge timer')
+    }
+    ctx.effect(() => {
+        memoryGuard.start()
+        return async () => {
+            await memoryGuard.close()
+            memoryJobs.close()
+        }
+    }, 'mind-framework-core: memory guard')
     markApplied()
 }

@@ -5,8 +5,11 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import * as ReflectionModule from '../reflection/index.js'
+import { ownTimeFactsText } from '../reflection/rhythm.js'
 import { hostHas, createUserMessage, makeHarness, waitFor, withTimeout } from './harness.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
@@ -38,16 +41,16 @@ function multiTextReply(texts, reason = { kind: 'stop' }) {
     }
 }
 
-async function setup(t, config = CONFIG, previous = null) {
-    const clock = { now: 30_000_000 }
+async function setup(t, config = CONFIG, previous = null, { at = 30_000_000, timezone, stateKey = 'state' } = {}) {
+    const clock = { now: at }
     let root, cleanSeed
     if (previous !== null) {
         const seed = await makeHarness({ after: fn => { cleanSeed = fn } }, { core: false })
         root = seed.root
         const domain = await seed.ctx.storageDomain.open(ReflectionModule.reflectionDomainSpec)
-        await domain.table('state').put('state', previous)
+        await domain.table('state').put(stateKey, previous)
     }
-    const h = await makeHarness(t, { root, controller: true, coreDeps: { now: () => clock.now } })
+    const h = await makeHarness(t, { root, controller: true, coreConfig: { timezone }, coreDeps: { now: () => clock.now } })
     if (cleanSeed !== undefined) t.after(cleanSeed)
     const reports = []
     // 只看不接：没有消费方接手的异常照样交给后台思考。
@@ -77,6 +80,159 @@ async function setup(t, config = CONFIG, previous = null) {
     }
     return { h, hub, reports, clock, background, inputs, call }
 }
+
+test('自己的时间事实段含本地时刻、最近五次结果、中枢状态和发信，省略插件贡献', () => {
+    const now = Date.parse('2026-12-03T16:04:00Z')
+    const history = Array.from({ length: 6 }, (_, i) => ({ at: now - (i + 1) * 60_000, outcome: 'completed', summary: `小结-${i}` }))
+    const options = {
+        now, last: history[0], history, hubUser: now - 2 * 60_000, hubRunning: true,
+        todaySends: [now - 2 * 60_000, now - 60_000], range: { min: 180, max: 480 }, timezone: 'Asia/Shanghai',
+        contributions: [{ name: 'Watchdog', lines: ['便签、项目、team'] }],
+    }
+    const text = ownTimeFactsText(options)
+    assert.match(text, /^【自己的时间】（系统安排，不是用户发言）\n现在是 .*00:04:00。/)
+    assert.match(text, /上次自己的时间结束于 .*00:03:00（completed）：小结-0/)
+    for (const i of [1, 2, 3, 4]) assert.match(text, new RegExp(`小结-${i}`))
+    assert.doesNotMatch(text, /小结-5|Watchdog|便签|项目|team/)
+    assert.match(text, /说话是 .*00:02:00（约 2 分钟前）；主会话现在正在运行（可能在陪他聊）/)
+    assert.match(text, /已给他发过 2 条私聊消息，上一条在 .*00:03:00。/)
+    assert.match(text, /assistant_own_time_done.*180–480 分钟之间/)
+    const first = ownTimeFactsText({ ...options, last: null, history: [], hubUser: null, hubRunning: false, todaySends: [] })
+    assert.match(first, /这是第一次自己的时间。/)
+    assert.match(first, /暂时没看到他最近的发言；主会话现在空闲。/)
+    assert.match(first, /今天在这个会话里还没给他发过私聊消息。/)
+    assert.match(ownTimeFactsText({ ...options, last: { ...history[0], outcome: 'interrupted' }, continued: true }), /上次被打断/)
+    assert.match(ownTimeFactsText({ ...options, last: { ...history[0], outcome: 'lost' }, continued: true }), /上次异常结束/)
+    assert.match(ownTimeFactsText({ ...options, lastSendAt: now - 60_000, repliesAfterLastSend: { items: [], more: 0 } }), /上回在 .*00:03:00 主动发给他之后，他还没在主会话里说过话。/)
+    assert.match(
+        ownTimeFactsText({ ...options, lastSendAt: now - 60_000, repliesAfterLastSend: { items: ['好可爱', '晚上看'], more: 2 } }),
+        /上回在 .*00:03:00 主动发给他之后，他在主会话里说过的话（前 2 条，是不是接那条你自己看）：「好可爱」；「晚上看」（之后还有 2 条）。/,
+    )
+})
+
+test('自己的时间默认关闭，手动触发返回 DISABLED', async t => {
+    const { h } = await setup(t, { ...CONFIG, firstDelayMinutes: 1 })
+    assert.equal(ReflectionModule.Config({}).ownTime.enabled, false)
+    assert.equal(h.ctx.reflection.ownTimeStatus().enabled, false)
+    assert.deepEqual(await h.ctx.reflection.triggerOwnTime(), { started: false, reason: 'DISABLED' })
+    await h.ctx.reflection.tick()
+    assert.equal(h.ctx.reflection.ownTimeStatus().sessionId, null)
+})
+
+test('自己的时间在凌晨和主会话运行时照常醒来，用户发言也不取消；结算声明、手动触发和回复小结', async t => {
+    const minute = 60_000
+    const midnight = Date.parse('2026-12-03T16:00:00Z')
+    const { h, hub, clock, call, reports, background } = await setup(t, {
+        ...CONFIG, quietMinutes: 180, ownTime: { enabled: true, firstDelayMinutes: 1 },
+    }, null, { at: midnight, timezone: 'Asia/Shanghai' })
+    const reflection = h.ctx.reflection
+    const handoffs = await fakeContext(h, t)
+    const contribution = t.mock.fn(() => ['不应出现的便签和项目'])
+    reflection.contribute('Watchdog', contribution)
+    h.ctx.core.report('fake/own-time-unhandled', { text: '未处理异常样本' })
+    await mkdir(h.coreConfig.contentDirectory, { recursive: true })
+    await writeFile(join(h.coreConfig.contentDirectory, '自己的时间.md'), '打开书桌看看手记。')
+    await reflection.tick()
+    assert.equal(reflection.ownTimeStatus().sessionId, null, '还没到首次唤醒')
+    assert.equal(reflection.ownTimeStatus().nextAt, midnight + minute)
+    await h.ctx.core.drain.begin({ by: '测试', maxMs: 60_000 })
+    assert.deepEqual(await reflection.triggerOwnTime(), { started: false, reason: 'DRAINING' })
+    await h.ctx.core.drain.end()
+    clock.now += minute
+    const hubGate = Promise.withResolvers()
+    const ownGate = Promise.withResolvers()
+    t.after(() => { hubGate.resolve(); ownGate.resolve() })
+    h.adapter.scripts.push(async function* () { await hubGate.promise; yield* textReply('主会话回复')() })
+    hub.followup(createUserMessage({ content: [{ type: 'text', text: '用户的主会话消息' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+    await waitFor(async () => (await h.ctx.core.provenance.latestFromUser('main')).own !== null, '主会话发言已写入日志')
+    h.adapter.scripts.push(async function* () { await ownGate.promise; yield* textReply('自己的时间回复')() })
+    await reflection.recordOwnTimeSend(clock.now - 1)
+    await reflection.tick()
+    const { sessionId, running } = reflection.ownTimeStatus()
+    assert.ok(sessionId && running)
+    assert.equal(background(), undefined)
+    assert.equal(contribution.mock.callCount(), 0)
+    assert.deepEqual(await reflection.triggerOwnTime(), { started: false, reason: 'ALREADY_RUNNING', running })
+    const own = h.ctx.agents.get(sessionId)
+    assert.equal(own.session.header.cwd, hub.session.header.cwd)
+    assert.deepEqual(own.model.current(), hub.model.current())
+    assert.equal(await h.ctx.core.effort.of(sessionId), await h.ctx.core.effort.of('main'))
+    assert.equal(await h.ctx.core.effort.of(sessionId), 'xhigh')
+    const prompt = async () => (await h.events(sessionId)).filter(event => event.type === 'user/message' && event.data.source?.kind === ReflectionModule.OWN_TIME_SOURCE).at(-1)
+    await waitFor(async () => (await prompt()) !== undefined, '自己的时间已收到提示')
+    const text = (await prompt()).data.content.map(block => block.text).join('\n')
+    assert.match(text, /【自己的时间】/)
+    assert.match(text, /他最近一次在主会话说话是 .*主会话现在正在运行/)
+    assert.match(text, /今天在这个会话里已给他发过 1 条私聊消息/)
+    assert.match(text, /打开书桌看看手记/)
+    assert.doesNotMatch(text, /Watchdog|便签|项目|team|未处理异常样本/)
+    assert.equal(handoffs.length, 0, '第一次没有上一次，不换新对话')
+
+    const cancel = t.mock.method(own, 'cancel')
+    await h.ctx.core.provenance.userSpoke({ at: clock.now, entry: '测试', original: { sessionId: 'main', messageId: 'development-fake-owner' } })
+    await reflection.tick()
+    assert.equal(cancel.mock.callCount(), 0)
+    assert.equal(reflection.ownTimeStatus().running.yielding, false)
+    assert.match((await call('main', 'assistant_own_time_done', { summary: '越权', nextMinutes: 180 })).error, /./)
+    assert.match((await call(sessionId, 'assistant_reflection_done', { summary: '越权', nextMinutes: 180 })).error, /./)
+    assert.match((await call(sessionId, 'assistant_contact_user', { text: '越权' })).error, /./)
+    assert.equal((await call(sessionId, 'assistant_own_time_done', { summary: ' 写了手记。 ', nextMinutes: 999 })).nextMinutes, 480)
+    clock.now += minute
+    ownGate.resolve()
+    hubGate.resolve()
+    await waitFor(() => reflection.ownTimeStatus().running === null, 'turn/end 自动结算')
+    assert.deepEqual(reflection.ownTimeStatus().last, { at: clock.now, outcome: 'completed', summary: '写了手记。' })
+    assert.equal(reflection.ownTimeStatus().nextAt, clock.now + 480 * minute)
+    assert.equal((await call(sessionId, 'assistant_own_time_done', { summary: '空闲', nextMinutes: 180 })).recorded, false)
+
+    clock.now += 24 * 60 * minute
+    assert.deepEqual(reflection.ownTimeStatus().todaySends, [], '按上海自然日归零')
+    h.adapter.scripts.push(textReply('记'.repeat(320)))
+    const triggered = await reflection.triggerOwnTime()
+    assert.deepEqual(triggered, { started: true, sessionId, messageId: reflection.ownTimeStatus().running.messageId })
+    await waitFor(async () => (await h.turnEnds(sessionId)).length === 2, '手动触发后第二轮结束')
+    await reflection.tick()
+    assert.equal(reflection.ownTimeStatus().last.summary, '记'.repeat(300))
+    assert.equal(reflection.ownTimeStatus().nextAt, clock.now + 300 * minute)
+    assert.match((await prompt()).data.content[0].text, /今天在这个会话里还没给他发过私聊消息/)
+    assert.equal(handoffs.length, 1)
+    assert.match(handoffs[0].document, /own-time-session\.md$/)
+    assert.ok(reports.some(item => item.kind === 'reflection/own-time-no-done'))
+})
+
+test('自己的时间醒来时带出上回主动发给他之后他在主会话的回复摘录（没回写没回，多条只摘前两条并注明剩余）', async t => {
+    const startAt = Date.now()
+    const { h, hub } = await setup(t, {
+        ...CONFIG, quietMinutes: 0, ownTime: { enabled: true, firstDelayMinutes: 60 },
+    }, null, { at: startAt, timezone: 'Asia/Shanghai' })
+    const reflection = h.ctx.reflection
+    const promptOf = async (id) => (await h.events(id))
+        .filter(event => event.type === 'user/message' && event.data.source?.kind === ReflectionModule.OWN_TIME_SOURCE)
+        .at(-1)?.data.content.map(block => block.text).join('\n') ?? ''
+
+    // 记录一次主动发送后、他还没回：醒来应写“还没回”。
+    await reflection.recordOwnTimeSend(Date.now())
+    h.adapter.scripts.push(textReply('先看看'))
+    const first = await reflection.triggerOwnTime()
+    assert.equal(first.started, true)
+    await waitFor(async () => (await h.turnEnds(first.sessionId)).length === 1, '第一轮结束')
+    await reflection.tick()
+    assert.match(await promptOf(first.sessionId), /上回在 .*主动发给他之后，他还没在主会话里说过话。/)
+
+    // 主会话收到他 3 条回复，下一次醒来应摘前 2 条并注明之后还有 1 条。
+    for (const msg of ['画得真可爱！', '晚上我也看看', '明天再聊']) {
+        h.adapter.scripts.push(textReply('主会话回复'))
+        hub.followup(createUserMessage({ content: [{ type: 'text', text: msg }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+        await waitFor(async () => (await h.turnEnds('main')).length >= 1 && hub.status !== 'running', `主会话处理：${msg}`)
+    }
+    await waitFor(async () => (await h.turnEnds('main')).length === 3, '主会话 3 轮都结束')
+    h.adapter.scripts.push(textReply('看到了'))
+    const second = await reflection.triggerOwnTime()
+    assert.equal(second.started, true)
+    await waitFor(async () => (await h.turnEnds(first.sessionId)).length === 2, '第二轮结束')
+    const secondText = await promptOf(first.sessionId)
+    assert.match(secondText, /上回在 .*主动发给他之后，他在主会话里说过的话（前 2 条，是不是接那条你自己看）：「画得真可爱！」；「晚上我也看看」（之后还有 1 条）。/)
+})
 
 test('第一次醒：建后台会话（角色 background），交给它事实、起步模板和插件交来的几行；没调 done 按默认间隔并报一次', async (t) => {
     const { h, reports, clock, background, inputs } = await setup(t)
@@ -316,10 +472,12 @@ test('主动联系：留言交给中枢；待告知留言段只对中枢有内�
     assert.deepEqual(more, [`（DSH 提示，不是用户发言）新的待告知留言：\n- ${third.id}：第三件`], '段还在时只报新增')
 
     assert.match((await call('main', 'assistant_contact_settings', { enabled: true })).error, /需要用户本人在这个会话里说"开启主动联系"/)
-    // 前面交给中枢的留言可能已经让它跑过一轮：等口令这一轮自己的结束，不能拿之前的轮充数。
+    // 前面交给中枢的留言可能还在跑轮：先等中枢空闲，再等包含本人口令的消息真正入账并跑完这一轮。
+    await hub.whenIdle()
     const before = (await h.turnEnds('main')).length
     hub.followup(createUserMessage({ content: [{ type: 'text', text: '开启 主动联系 吧' }], source: { kind: 'user', principal: { kind: 'owner' } } }))
-    await waitFor(async () => (await h.turnEnds('main')).length > before, '中枢这一轮')
+    await waitFor(async () => (await h.turnEnds('main')).length > before
+        && (await h.userMessages('main')).some(message => message.content?.[0]?.text?.includes('开启 主动联系')), '中枢这一轮')
     assert.deepEqual(await call('main', 'assistant_contact_settings', { enabled: true }), { enabled: true })
 })
 

@@ -30,6 +30,8 @@ import { withoutAnnotation } from './classify.js'
 export const UNKNOWN_SPEAKER = Object.freeze({ kind: 'unknown' })
 const USER_SPEAKER = Object.freeze({ kind: 'user' })
 const SUBAGENTS_SPEAKER = Object.freeze({ kind: 'program', plugin: 'subagents' })
+/** 串行任务运行这么久时报告当前步骤和积压。 */
+const PROVENANCE_SLOW_MS = 60_000
 
 /** 合法的"谁说的"：用户本人、某个会话、外部调用方、某个插件（程序）、渠道上的别人（接群会话里群里其他人，由渠道准入声明）。 */
 export function validSpeaker(speaker) {
@@ -67,6 +69,7 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
     const recoverers = new Map()
     const failures = new Map()
     let initialized = false
+    let sessionsScanned = false
     let recoverySince = null
     let best = table?.get('owner') ?? null
     let historyBest = best
@@ -95,8 +98,40 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
         } catch (error) { failures.set('write', errorText(error)); throw error }
     }
     let chain = Promise.resolve()
-    const serial = work => {
-        const next = chain.catch(() => {}).then(work)
+    let queued = 0
+    let running = null
+    const serial = (kind, work) => {
+        queued += 1
+        const next = chain.catch(() => {}).then(async () => {
+            queued -= 1
+            running = kind
+            const startedAt = Date.now()
+            let current = { step: 'persist' }
+            let slow = false
+            const timer = setTimeout(() => {
+                slow = true
+                const { step, sessionId, entry } = current
+                const target = sessionId ?? entry
+                report('core/provenance-slow', {
+                    text: `provenance ${kind} 在 ${step}${target === undefined ? '' : `（${target}）`} 已运行 60 秒，后续排队 ${queued} 项`,
+                    data: { kind, ...current, queued },
+                })
+            }, PROVENANCE_SLOW_MS)
+            timer.unref?.()
+            try {
+                return await work((step, detail) => { current = { step, ...detail } })
+            } finally {
+                running = null
+                clearTimeout(timer)
+                if (slow) {
+                    const elapsedMs = Date.now() - startedAt
+                    report('core/provenance-slow', {
+                        text: `provenance ${kind} 已结束，用时 ${elapsedMs} 毫秒`,
+                        data: { kind, elapsedMs },
+                    })
+                }
+            }
+        })
         chain = next.catch(() => {})
         return next
     }
@@ -108,7 +143,7 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
         if (!validAt(at) || typeof entry !== 'string' || entry === '') throw new TypeError('userSpoke 需要合法的 at 和 entry')
         // 恢复扫描可能先读到这条刚落表的原件；此处保留声明到达时看到的边界。
         const observedAt = best?.at ?? -1
-        return serial(async () => {
+        return serial('userSpoke', async () => {
             const historicalAt = historyBest?.at ?? -1
             const recoveredOriginal = at === historicalAt && original !== undefined
                 && historyOriginals.some(candidate => isDeepStrictEqual(candidate, original))
@@ -139,7 +174,7 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
 
     /** 入口登记自己的原件恢复函数；核心不认识入口名单。历史恢复只推最大值，不发通知。 */
     function recoverSource(entry, recover) {
-        recoverers.set(entry, recover)
+        recoverers.set(entry, { recover, recovered: false })
         if (initialized) {
             failures.set(entry, '来源恢复未完成')
             void initialize().catch(() => {})
@@ -147,8 +182,14 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
         return () => { recoverers.delete(entry); failures.delete(entry) }
     }
 
+    // 还没开跑的那次开跑时才读来源名单，后来的调用合用它；
+    // 正在跑的那次可能已经错过刚登记的来源，所以照样另排一次。
+    let initializeQueued = null
+    const initializing = () => running === 'initialize' || initializeQueued !== null
+
     function initialize() {
-        return serial(async () => {
+        initializeQueued ??= serial('initialize', async setStep => {
+            initializeQueued = null
             const since = recoverySince ??= Math.max(0, now() - 6 * 3600_000)
             let recovered = historyBest
             const take = value => {
@@ -160,10 +201,13 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
                 if (value.at === recovered.at && value.original !== undefined
                     && !historyOriginals.some(candidate => isDeepStrictEqual(candidate, value.original))) historyOriginals.push(value.original)
             }
-            if (listSessions !== undefined) {
+            // 会话扫描成功后，后续的真人发言由入口经 userSpoke 实时声明。
+            if (listSessions !== undefined && !sessionsScanned) {
                 try {
+                    setStep('listSessions')
                     for (const record of await listSessions()) {
                         const sessionId = String(record.header.id)
+                        setStep('readEvents', { sessionId })
                         for (const event of await readEvents(sessionId)) {
                             if (event?.type !== 'user/message') continue
                             const source = event.data?.source ?? {}
@@ -178,22 +222,34 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
                             take({ at, entry: source.via?.label ?? '桌面' })
                         }
                     }
+                    sessionsScanned = true
                     failures.delete('desktop')
                 } catch (error) { failures.set('desktop', errorText(error)) }
             }
-            for (const [entry, recover] of recoverers) {
-                try { for (const value of await recover()) take(value); failures.delete(entry) }
-                catch (error) { failures.set(entry, errorText(error)) }
+            for (const [entry, source] of recoverers) {
+                if (source.recovered) continue
+                const { recover } = source
+                setStep('recover', { entry })
+                // 恢复期间可能重新登记同一入口，失败状态以当前登记为准。
+                try {
+                    for (const value of await recover()) take(value)
+                    source.recovered = true
+                    if (recoverers.get(entry) === source) failures.delete(entry)
+                } catch (error) {
+                    if (recoverers.get(entry) === source) failures.set(entry, errorText(error))
+                }
             }
             historyBest = recovered
             const newest = pendingEvents.at(-1)
             const value = newest !== undefined && (recovered === null || newest.at > recovered.at)
                 ? { at: newest.at, entry: newest.entry } : recovered
+            setStep('persist')
             try { await persist(value) } catch { /* persist 已记录失败，保留真人事件待重试。 */ }
             initialized = true
             notifyPersisted()
             return lastUserSpoke()
         })
+        return initializeQueued
     }
 
     /** 根据消息来源解释作者。 */
@@ -274,5 +330,5 @@ export function createProvenance({ readEvents, declarationOf = () => undefined, 
         return withoutAnnotation(message)
     }
 
-    return Object.freeze({ resolve, stamp, latestFromUser, original, userSpoke, lastUserSpoke, userAwake, onUserSpoke, recoverSource, initialize, pendingUserInputs })
+    return Object.freeze({ resolve, stamp, latestFromUser, original, userSpoke, lastUserSpoke, userAwake, onUserSpoke, recoverSource, initialize, initializing, pendingUserInputs })
 }

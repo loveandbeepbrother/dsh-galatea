@@ -5,7 +5,8 @@ import { fixture, bounded, teamAndWork, scenario } from './quota-handover-harnes
 test('原生：额度恢复被 team 拦下，交接/续唤醒/无失败副作用/恰好处理一次/新 outage 隔离', { timeout: 90_000 }, async t => {
     const { h, reports } = await fixture(t)
     h.ctx.llm.registerAdapter(['openai-codex'], h.adapter)
-    const members = await teamAndWork(h, 'native', 'openai-codex', 'framework-model-1')
+    // 模型名以 claude- 开头，team 才把它算作占名额的 Claude 成员。
+    const members = await teamAndWork(h, 'native', 'openai-codex', 'claude-framework-model-1')
     const quota = h.ctx.core._parts.nativeQuota.gate('openai-codex')
     await bounded(quota.load(), '原生额度闸门加载')
     h.defer('原生额度计时器', () => quota.stop())

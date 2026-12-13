@@ -58,6 +58,16 @@ function fakeRuntime(answers = {}) {
 
 const execOf = (sessionId, extra = {}) => ({ agent: { session: { id: sessionId, header: {} }, ...extra } })
 
+test('群绑定工具拒绝值班会话，值班开头段说明桌面回复与转告中枢', async () => {
+    const ctx = fakeCtx()
+    ctx.core = { sessions: { isStoredDuty: id => id === 's-voyage' } }
+    const runtime = fakeRuntime()
+    assert.match(await runGroupTool(ctx, runtime, { action: 'bind', group: '777', session: 's-voyage' }, execOf('s-main')), /值班会话不能接群/)
+    assert.deepEqual(runtime.calls, [])
+    assert.match(channelGuidance(runtime, 's-voyage', undefined, 'duty'), /桌面.*assistant_session_send/)
+    assert.equal(channelGuidance(runtime, 's-voyage', undefined, null), '')
+})
+
 test('绑定工具：不写 session 就是接到自己；写项目标题时接它的项目会话；replace 原样转交；子代理不能调用', async () => {
     const ctx = fakeCtx()
     const runtime = fakeRuntime()
@@ -125,4 +135,18 @@ test('渠道约定按会话拼：接着群的会话写明群名与群号和改�
     assert.ok(!main.includes('项目任务'))
     assert.equal(channelGuidance(runtime, 's-other'), '')
     assert.equal(channelGuidance(null, 's-project'), '')
+})
+
+test('启用团队群入站时渠道约定交代制作人收件、成员回复和群同步', () => {
+    const runtime = {
+        boundSessionIds: () => new Set(['s-project']),
+        groupOfSession: () => ({ groupId: '777', name: '项目-远航', label: 'QQ' }),
+        teamGroupReplies: () => true,
+        teamGroupInbound: sessionId => sessionId === 's-project',
+    }
+    const guidance = channelGuidance(runtime, 's-project')
+    assert.match(guidance, /原话和图片进入团队，制作人可在团队里查看/)
+    assert.match(guidance, /`team_post` 并传入 `to: \["user"\]`/)
+    assert.match(guidance, /直接回复[\s\S]*成员署名并同步到群/)
+    assert.doesNotMatch(guidance, /assistant_channel_send/)
 })

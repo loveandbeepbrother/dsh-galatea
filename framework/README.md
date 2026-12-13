@@ -67,7 +67,7 @@ core.turns.noteRequeued(sessionId, {
 |---|---|---|
 | `mind-framework-core` | `core` | 会话角色（中枢、工作会话、后台、外部调用方）、消息入口 `deliver` 与出处、分类与来源标注、每一轮的回复去向、附在下一轮的提醒、会话开头的上下文段、执行方登记、钩子 `hooks`（几道程序核对登记在这里，执行方在自己的时机调）、工具端点（MCP）、内容库、休息时段、异常出口 `report` |
 | `mind-framework-context` | `context` | 用量提醒、交接与换新对话（会话一级：DSH 记录跟着落边界）、兜底压缩线、`land`（执行方压缩过以后请它落边界，要用 `by` 写明是哪个执行方；它已经切走就不落）、`recentTurns`（交接以后带的最近几轮原文，配置 `recentTurns`、`recentChars`） |
-| `mind-framework-compaction` | `compaction` | 原生会话的压缩引擎（接管上游的 `compaction-basic`，包括 web 预设里各带的那几份）；替所有执行方在 DSH 记录里落边界（插件记录 `plugin:mind-framework/boundary` 写明种类）；外部执行方的会话不做 DSH 侧压缩，从它们切到原生时先写交接 |
+| `mind-framework-compaction` | `compaction` | 原生会话的压缩引擎（接管上游的 `compaction-basic`，包括 web 预设里各带的那几份）；替所有执行方在 DSH 记录里落边界，交接截止点写进核心存储域；外部执行方的会话不做 DSH 侧压缩，从它们切到原生时先写交接 |
 | `mind-framework-mind` | `mind` | 人格、长期认知、常驻记忆、人格候选与确认（每一轮固定一个版本）；“我们之间”（单独一段，接在心智段后面） |
 | `mind-framework-embedder` | `embedder` | 向量服务（OpenAI 兼容的 embeddings 接口）；不配就只用关键词检索 |
 | `mind-framework-memory` | `memory`、`notes` | 具体记忆（一条一个文件、注明来源）、便签、检索 |
@@ -199,6 +199,7 @@ fallbackCompactAtRoles:
 | `hooks` | `{ unresolvedReply: 'mark', unresolvedPrefix: '（以下回复没有通过自动检查）', withheldNotice: '（这一轮的回复没有通过自动检查，没有发出）' }` | 回复核对无法解决时的处置，见“核心定稿” |
 | `contentDirectory` | DSH home 下的 `galatea/content` | 内容库目录；写成空字符串就不要内容库。经历库、发现文件放在上一层，不进内容库 |
 | `nativeSystemAppend` | 无 | 追加在原生执行方统一说明后的机器专属文字；仅非空字符串会追加 |
+| `memoryGuard` | `{ reclaimPercent: 95, stopPercent: 98, recoverPercent: 90, reportOnly: true }` | 会话内存守护。三个值按 Windows 当前提交上限的百分比计。每 15 秒读一次，停一个后等 20 秒再读 |
 | `nativeMemoryGuard` | `{ enabled: false, dir: '', limitHint: '' }` | 原生会话跑命令的内存上限：`enabled` 为真时按会话收窄策略的 `memoryLimitMB` 给 pwsh 命令套上限（经 `ctx.shellEnv` 给 `DSH_MEMORY_LIMIT_MB`，包装程序 `galatea-job-run.exe` 由部署脚本编译到 `dir`；`dir` 空用 DSH home 下的 `galatea/bin`），超了整条命令连同它起的进程被停掉；包装程序事件分开报告超限、上限未套上、pwsh 启动失败、监测不完整，源码文字不再触发误报。`limitHint` 是超限建议，默认空；事件口令存于 `mind_framework_job_run` 域 |
 | `windowsAclGuard` | `false` | 只有宿主在授权前检查 Windows ACL 传播时才设 `true`。官方 DSH 0.2.2-rc.5 没有这项检查；不声明时，Windows 原生可写派活和 Team 原生成员开轮均关闭。 |
 | `quietHours` | 00:00–08:00，本机时区 | `{ start, end, timezone }`：不是用户发起的回复攒到时段结束再发 |
@@ -206,6 +207,12 @@ fallbackCompactAtRoles:
 | `turnGate` | `{ admitTimeoutMs: 10000, missingGraceMs: 120000 }` | 准入判定超时、启动后缺少准入方的报告宽限，均为正整数毫秒；不合规时报告并用默认值，宽限内仍拒绝开轮 |
 | `waits` | `{ checkTimeoutMs: 30000 }` | 生产方每次 `check`、`validate`、`fullText` 调用的超时上限，正整数毫秒；回调不占状态迁移队列，检查超时按尚未结束处理，下次轮询再查，同一种类连续超时只报一次 `core/wait-check-timeout` |
 | `externalCwd` | 用户主目录 | 外部调用方会话的工作目录 |
+
+会话内存守护沿用重活准入的 Windows 提交量读数。默认只报，列出会收的空闲 Claude Code 子进程、会停的目标和顺序，记录过线时间、峰值和回落时间。超线期间每次采样更新候选名单，变更汇入回落报告。只报时读不到提交量也向中枢报告。中枢核对第一份真实过线报告后，可将 `memoryGuard.reportOnly` 改为 `false`。
+
+启用真停后，达到回收线时由 Agent SDK 收空闲子进程。达到停轮线时依次选 team 成员、项目任务、持续工作或中枢派活、项目会话，每次处理一个。已停轮会话的 SDK 子进程由 SDK 定向关闭。守护保护中枢、开发会话及其派活、Host、渠道的桥接进程和用户的程序。
+
+提交量连续五分钟低于恢复线后，守护按停下的反序逐个接续。已用 `revise` 人工接续并开轮的项目任务会被确认接上。项目会话在原会话开轮，沿用原有回复去向。守护在日志里记录停止与接续，接续结束后只向中枢汇报需要人工接续的事项。
 
 **向量** `mind-framework-embedder`：`endpoint`、`model`、`dimensions`、`apiKeyEnv`（密钥所在的环境变量名）。不配就只用关键词检索。
 

@@ -18,15 +18,15 @@ function fakeJobs(listOf) {
 
 test('在跑的会话 busy 是 true，空闲的和不存在的是 false', () => {
     const activity = createNativeActivity({ agents: fakeAgents({ 'S-1': 'running', 'S-2': 'idle' }), jobs: () => undefined })
-    assert.deepEqual(activity.activity('S-1'), { background: 0, lastOutputAt: null, busy: true })
-    assert.deepEqual(activity.activity('S-2'), { background: 0, lastOutputAt: null, busy: false })
-    assert.deepEqual(activity.activity('S-3'), { background: 0, lastOutputAt: null, busy: false })
+    assert.deepEqual(activity.activity('S-1'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: true })
+    assert.deepEqual(activity.activity('S-2'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: false })
+    assert.deepEqual(activity.activity('S-3'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: false })
 })
 
 test('后台任务只数主人是这个会话、还在跑的：running、stopping 算，别的会话、没有主人、已经结束的都不算', () => {
     const jobs = () => fakeJobs(id => id !== 'S-1' ? [] : [
-        { id: 'job-1', owner: 'S-1', status: 'running' },
-        { id: 'job-2', owner: 'S-1', status: 'stopping' },
+        { id: 'job-1', owner: 'S-1', status: 'running', kind: 'shell', label: ` 命令\r\n${'x'.repeat(205)}`, startedAt: 1000 },
+        { id: 2, owner: 'S-1', status: 'stopping', startedAt: Infinity },
         { id: 'job-3', owner: 'S-1', status: 'completed' },
         { id: 'job-4', owner: 'S-1', status: 'killed' },
         { id: 'job-5', owner: 'S-1', status: 'failed' },
@@ -34,8 +34,16 @@ test('后台任务只数主人是这个会话、还在跑的：running、stoppin
         { id: 'job-7', status: 'running' },
     ])
     const activity = createNativeActivity({ agents: fakeAgents({ 'S-1': 'idle' }), jobs })
-    assert.deepEqual(activity.activity('S-1'), { background: 2, lastOutputAt: null, busy: false })
-    assert.deepEqual(activity.activity('S-2'), { background: 0, lastOutputAt: null, busy: false })
+    assert.deepEqual(activity.activity('S-1'), {
+        background: 2,
+        backgroundJobs: [
+            { id: 'job-1', source: 'jobs-local', kind: 'shell', summary: `命令 ${'x'.repeat(196)}…`, startedAt: 1000 },
+            { id: '2', source: 'jobs-local', kind: 'job', summary: '', startedAt: null },
+        ],
+        lastOutputAt: null,
+        busy: false,
+    })
+    assert.deepEqual(activity.activity('S-2'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: false })
 })
 
 test('noteOutput 取较大的时刻；没记过和忘掉以后是 null', () => {

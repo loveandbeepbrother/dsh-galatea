@@ -267,7 +267,8 @@ async function liveTurnGateScenario(options) {
             snapshot('after')
         } else if (scene === 'capacity') {
             if (adminSession !== core.sessions.hub()) throw new Error('LIVE_SAFETY：ADMIN_SESSION 必须是当前中枢，只授权调用名册工具，绝不投递')
-            const fibers = [...ctx.registry.values()].flatMap(runtime => [...runtime.fibers]).filter(fiber => fiber.name === 'team-framework' && fiber.state === 2)
+            // team 插件里 ctx.inject 生成的子实例也叫 team-framework，只数装配的顶层实例。
+            const fibers = [...ctx.registry.values()].flatMap(runtime => [...runtime.fibers]).filter(fiber => fiber.name === 'team-framework' && fiber.state === 2 && fiber.parent?.fiber?.name !== 'team-framework')
             if (fibers.length !== 1) throw new Error('LIVE_PREREQUISITE：需唯一已激活 team 插件；不猜测装配实例')
             const config = fibers[0].effectiveConfig
             team = `live-turn-gate-${token}`

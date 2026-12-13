@@ -38,7 +38,7 @@ export const nativeQuotaDomainSpec = defineDomain({
 
 /** 不配 `nativeQuota.providers` 时接闸门的提供方。`providers` 写成空对象就是不接闸门。 */
 export const NATIVE_QUOTA_PROVIDERS = Object.freeze({
-    'openai-codex': { product: 'ChatGPT', probeModel: 'gpt-6-luna' },
+    'openai-codex': { product: 'ChatGPT', probeModel: 'gpt-6.3-astra' },
     'deepseek-account': { product: 'DeepSeek', probeModel: 'deepseek-flash' },
 })
 
@@ -102,16 +102,20 @@ function quotaDetailOf(snapshot) {
     }
 }
 
-/** `options.messages` 末尾、最后一条 assistant 消息之后的 user 消息条数（至少 1）和它们的 `source.kind`（去重）。 */
-function tailPrompts(messages) {
+/** 统计最后一条 assistant 消息之后的 user 消息条数（至少 1）、来源和本人输入。 */
+function tailPrompts(messages, resolve) {
     let lastAssistant = -1
     for (const [index, message] of (messages ?? []).entries()) {
         if (message?.role === 'assistant') lastAssistant = index
     }
     const tail = (messages ?? []).slice(lastAssistant + 1).filter(message => message?.role === 'user')
+    const userInputs = typeof resolve === 'function' ? tail.filter(message => resolve(message).speaker.kind === 'user') : []
+    const userInputIds = userInputs.filter(message => message.id !== undefined && message.id !== null).map(message => String(message.id))
     return {
         count: Math.max(1, tail.length),
         sources: [...new Set(tail.map(message => message?.source?.kind).filter(kind => typeof kind === 'string' && kind !== ''))],
+        userInput: userInputs.length > 0,
+        ...userInputs.length > 0 && userInputIds.length === 0 ? {} : { userInputIds },
     }
 }
 
@@ -306,9 +310,9 @@ export function createNativeQuota(deps) {
         const startedAt = now()
         if (gate.limited()) {
             if (sessionId !== null) {
-                const tail = tailPrompts(options.messages)
+                const { count, ...tail } = tailPrompts(options.messages, resolve)
                 try {
-                    gate.reject(sessionId, { pending: tail.count, sources: tail.sources })
+                    gate.reject(sessionId, { pending: count, ...tail })
                 } catch (error) {
                     warn(`记下 ${sessionId} 被拦的输入没成`, error)
                 }
@@ -328,9 +332,9 @@ export function createNativeQuota(deps) {
                         continue
                     }
                     if (sessionId !== null) {
-                        const tail = tailPrompts(options.messages)
+                        const { count, ...tail } = tailPrompts(options.messages, resolve)
                         try {
-                            gate.reject(sessionId, { delivered: tail.count, sources: tail.sources })
+                            gate.reject(sessionId, { delivered: count, ...tail })
                         } catch (error) {
                             warn(`记下 ${sessionId} 已交出的输入没成`, error)
                         }

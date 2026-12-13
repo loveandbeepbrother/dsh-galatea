@@ -1,6 +1,6 @@
 {
   "name": "@loveandbeepbrother/dsh-galatea",
-  "version": "0.1.0-preview.5",
+  "version": "0.1.0-preview.6",
   "description": "Galatea: a memory-and-persona framework for DeepSeek Harness — session roles, message provenance and reply routing, a persona and long-term memory kept as a git-versioned folder, an experience archive across sessions, background reflection, continuous work, and an MCP endpoint for outside agents. 记忆与人格框架。",
   "keywords": [
     "dsh-plugin",
@@ -32,6 +32,7 @@
     "./context/engine": "./context/engine.js",
     "./executor": "./executor/index.js",
     "./mind": "./mind/index.js",
+    "./rule-review": "./rule-review/index.js",
     "./memory": "./memory/index.js",
     "./embedder": "./embedder/index.js",
     "./experience": "./experience/index.js",
@@ -39,7 +40,8 @@
     "./work": "./work/index.js",
     "./external": "./external/index.js",
     "./external/bridge": "./external/bridge.mjs",
-    "./search": "./search/index.js"
+    "./search": "./search/index.js",
+    "./storage": "./core/open-storage-domain.js"
   },
   "files": [
     "README.md",
@@ -56,6 +58,7 @@
     "memory/*.js",
     "mind/*.js",
     "reflection/*.js",
+    "rule-review/*.js",
     "search/*.js",
     "work/*.js",
     "starter.js",
@@ -106,10 +109,14 @@
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-session": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3.0-0",
+    "@deepseek-ai/dsh-storage-sqlite": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-tool-executor-native": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-util-values": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/schemastery": ">=3.18.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-storage-sqlite": { "optional": true }
   },
   "publishConfig": {
     "access": "public"

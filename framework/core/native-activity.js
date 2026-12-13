@@ -1,9 +1,9 @@
 /**
- * 原生执行方的会话活动：核心的可选能力 `activity(sessionId)` → `{ background, lastOutputAt, busy }`。
+ * 原生执行方的会话活动：核心的可选能力 `activity(sessionId)` → `{ background, backgroundJobs, lastOutputAt, busy }`。
  *
  * - `busy`：上游 Agent 的 `status` 是 `running`（正在跑一轮，包括执行方自己开的）。
- * - `background`：上游 `jobs.list(会话)` 里主人是这个会话、状态是 `running` 或 `stopping` 的个数；
- *   拿不到 `ctx.jobs` 时是 0。
+ * - `backgroundJobs`：上游 `jobs.list(会话)` 里主人是这个会话、状态是 `running` 或 `stopping` 的任务明细；
+ *   `background` 是任务数。拿不到 `ctx.jobs` 时明细为空。
  * - `lastOutputAt`：这个会话最后一次有输出的时刻。模型流（`agent/assistant-stream` 的 `chunk` 帧，带毫秒级
  *   `time`）和后台任务的输出（`jobs.events` 的 `output` 事件，带主人）都由核心调 `noteOutput` 记下；
  *   没有记过是 `null`。
@@ -39,20 +39,29 @@ export function createNativeActivity({ agents, jobs, now = Date.now } = {}) {
         while (lastOutput.size > MAX_SESSIONS) lastOutput.delete(lastOutput.keys().next().value)
     }
 
-    /** 还在跑的后台任务数（主人是这个会话，`running` 或 `stopping` 算）；拿不到 jobs 服务时是 0。 */
-    function backgroundOf(id) {
+    /** 还在跑的后台任务明细（主人是这个会话，`running` 或 `stopping` 算）。 */
+    function backgroundJobsOf(id) {
         let list
         try {
             list = jobs?.()?.list?.(SessionId(id))
         } catch {
-            return 0
+            return []
         }
-        if (!Array.isArray(list)) return 0
-        return list.filter(job => job?.owner !== undefined && job.owner !== null
-            && String(job.owner) === id && (job.status === 'running' || job.status === 'stopping')).length
+        if (!Array.isArray(list)) return []
+        return list.filter(job => job?.owner != null && String(job.owner) === id
+            && (job.status === 'running' || job.status === 'stopping')).map(job => {
+            const summary = String(job.label ?? '').replace(/\s+/g, ' ').trim()
+            return {
+                id: String(job.id),
+                source: 'jobs-local',
+                kind: job.kind || 'job',
+                summary: summary.length > 200 ? `${summary.slice(0, 199)}…` : summary,
+                startedAt: Number.isFinite(job.startedAt) ? job.startedAt : null,
+            }
+        })
     }
 
-    /** @returns `{ background, lastOutputAt, busy }`。 */
+    /** @returns `{ background, backgroundJobs, lastOutputAt, busy }`。 */
     function activity(sessionId) {
         const id = String(sessionId)
         let busy = false
@@ -61,7 +70,8 @@ export function createNativeActivity({ agents, jobs, now = Date.now } = {}) {
         } catch {
             busy = false
         }
-        return { background: backgroundOf(id), lastOutputAt: lastOutput.get(id) ?? null, busy }
+        const backgroundJobs = backgroundJobsOf(id)
+        return { background: backgroundJobs.length, backgroundJobs, lastOutputAt: lastOutput.get(id) ?? null, busy }
     }
 
     /** 清掉一个会话的记录（会话删掉时用）。 */

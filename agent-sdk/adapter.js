@@ -55,14 +55,6 @@ export const SYSTEM_APPEND = executorGuidance({
     background: '放到后台的子代理或命令有了结果时，你会自己接着处理一轮；这一轮最后的那段文字同样是回复，像平常一样说就好。',
 })
 
-/** 把 DSH 工具结果转成 MCP 的工具结果。 */
-export function mcpResult(result) {
-    const text = (result?.content ?? [])
-        .map(block => (block.type === 'text' ? block.text : `[${block.type}]`))
-        .join('\n')
-    return { content: [{ type: 'text', text: text || '(无输出)' }], isError: result?.isError === true }
-}
-
 /**
  * 自动权限模式的服务端判定在常驻进程里失效的标志。进程一旦记下“不再请求判定”，此后每个
  * 需要判定的工具（Bash、PowerShell、Codex 等）都被拒绝，直到换进程；续接到新进程即可恢复。
@@ -131,7 +123,7 @@ export function imagesIn(content) {
 /** 图片多了时附在这一轮的提醒。 */
 export function imageReminder({ count, bytes }) {
     return `（DSH 提示，不是用户发言）自上次压缩以来，上下文里已有 ${count} 张图片、约 ${(bytes / 1e6).toFixed(1)}MB，`
-        + '每次内部请求都要整份重新上传，工具调用越多越慢。手头的图片工作告一段落时，调用 `assistant_context_compact` 压缩一次；'
+        + '每次内部请求都要整份重新上传，工具调用越多越慢。手头的图片工作告一段落时，调用 `assistant_context_compact` 压缩一次（团队/项目会话默认压完自动续跑，也可显式传 `resume: true/false`）；'
         + '正在做的事不必为此中断。'
 }
 
@@ -217,34 +209,6 @@ function hiddenTurn(entry) {
     return entry.waiter?.hidden === true || entry.waiter?.compact === true
 }
 
-/** 可推送、可关闭的异步输入流。 */
-function inputStream() {
-    const items = []
-    let wake = null
-    let closed = false
-    return {
-        push(item) {
-            items.push(item)
-            wake?.()
-        },
-        close() {
-            closed = true
-            wake?.()
-        },
-        async *[Symbol.asyncIterator]() {
-            while (true) {
-                if (items.length > 0) {
-                    yield items.shift()
-                    continue
-                }
-                if (closed) return
-                await new Promise(resolve => { wake = resolve })
-                wake = null
-            }
-        },
-    }
-}
-
 /**
  * 一轮的用量交给 DSH：`result` 的用量是这一轮几十次内部请求的累计，DSH 却拿上一次请求的输入、缓存读写之和
  * 判断上下文有多满，累计值会让它每轮都去压缩。输入与缓存取这一轮最后一次内部请求的（就是当前上下文的大小），
@@ -292,12 +256,7 @@ const SURFACED_LIMIT = 50
 
 /** 取回时找不到保存的回复（Host 重启过）时交给 Claude Code 的提示。 */
 export const RECALL_SURFACED = '（系统转交，不是用户发言）你刚才自己处理了一轮（后台任务有了结果等），那一轮的回复没能送到用户。'
-
-/** "未得到回应"里每条输入留多少字。 */
-const UNANSWERED_CHARS = 100
-
     + '请把那一轮要告诉用户的话完整地再说一遍。'
-
 
 /** 本轮输入若只是一条压缩命令，返回它的说明（可能为空串）；否则 null。 */
 export function compactCommand(plan) {
@@ -393,9 +352,6 @@ export class AgentSdkAdapter extends LlmAdapter {
          * Claude Code 对话时也要记得；这一步失败时清掉（见 `stream`）。
          */
         this.steerShown = new Map()
-        /** 已经记过日志的未归类快照节。 */
-        /** 已经报过的未归类消息来源（只当附加上下文）。 */
-        this.unknownSources = new Set()
         /** 实际子代理与工具的首次写入拒绝；跨进程续接仍去重。 */
         this.subagentWriteDenied = new Set()
         this.closed = false
@@ -586,8 +542,6 @@ export class AgentSdkAdapter extends LlmAdapter {
                 tags: [...tagInfo].map(([tag, info]) => [tag, { ...info }]), usage: outcome.usage }
             this.answered.set(sessionId, { messageId: plan.lastMessageId, requestTail, outcome: full })
             this.forgetShown(sessionId, plan.promptIds)
-            const live = this.live.get(sessionId)
-            if (live !== undefined) live.steerPending = []
             return full
         }
         const replay = async (outcome) => {
@@ -621,7 +575,9 @@ export class AgentSdkAdapter extends LlmAdapter {
 
         // 闸门关着（额度用完或账号用不了）：不交给 Claude Code，也不记下“已交到哪一条”，积压的输入原样留在 DSH，恢复后的下一轮按顺序一起带上。
         if (this.quota.limited()) {
-            this.quota.reject(sessionId, { pending: plan.promptIds.length, sources: plan.sources })
+            this.quota.reject(sessionId, {
+                pending: plan.promptIds.length, sources: plan.sources, userInput: plan.userInput, userInputIds: plan.userInputIds,
+            })
             throw this.gateError()
         }
         // 这个会话开始一轮（压缩命令、只取回自己开的轮这类不经模型作答的也算在进行）；带着唤醒标记的就是额度恢复后被唤醒的那一轮。
@@ -720,7 +676,11 @@ export class AgentSdkAdapter extends LlmAdapter {
                 return finish(outcome)
             } catch (error) {
                 // 补问被闸门拦下（额度用完、账号用不了）：上一条已经在 Claude Code 的记录里、还没答，记进积压，恢复后唤醒它答。
-                if (GATE_CODES.includes(error?.code)) this.quota.reject(sessionId, { delivered: 1, sources: plan.sources })
+                if (GATE_CODES.includes(error?.code)) {
+                    this.quota.reject(sessionId, {
+                        delivered: 1, sources: plan.sources, userInput: plan.userInput, userInputIds: plan.userInputIds,
+                    })
+                }
                 throw error
             } finally {
                 await save(binding.lastMessageId)
@@ -761,7 +721,9 @@ export class AgentSdkAdapter extends LlmAdapter {
             await save(plan.lastMessageId, true)
             // 交到 Claude Code 以后才被拒：这几条已经在它的记录里（后面跟着额度报错），恢复后不再重发，唤醒时说明。
             if (GATE_CODES.includes(error?.code)) {
-                this.quota.reject(sessionId, { delivered: plan.promptIds.length - plan.surfaced.length, sources: plan.sources })
+                this.quota.reject(sessionId, {
+                    delivered: plan.promptIds.length - plan.surfaced.length, sources: plan.sources, userInput: plan.userInput, userInputIds: plan.userInputIds,
+                })
             }
             // 交接后的新对话没开起来：这一批没记成已发出，下次连同交接文档原样重发。
             throw error
@@ -795,7 +757,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         entry.compaction = null
         const value = await new Promise((resolve, reject) => {
             // 压缩的结果不一定回显输入编号：这个等待者认领进程接下来的结果。
-            entry.waiter = { uuid: randomUUID(), compact: true, onText: () => {}, settle: resolve, fail: reject }
+            entry.waiter = { uuid: randomUUID(), compact: true, deferredIds: new Set(), onText: () => {}, settle: resolve, fail: reject }
             entry.input.push({ ...userMessage(instructions ? `/compact ${instructions}` : '/compact'), uuid: entry.waiter.uuid })
         })
         await this.writeBinding(sessionId, {
@@ -871,7 +833,7 @@ export class AgentSdkAdapter extends LlmAdapter {
      * @param prepared - `prepare` 给的工具端点、对话键和放进系统提示的开头上下文。
      */
     open(sessionId, model, resume, prepared = { tools: undefined, conversation: null, launch: [] }) {
-        const input = inputStream()
+        const input = textFeed()
         const { tools, conversation, launch, spawn } = prepared
         const entry = {
             input,
@@ -888,6 +850,8 @@ export class AgentSdkAdapter extends LlmAdapter {
             turn: null,
             /** 进行中的非环境类后台任务数。 */
             background: 0,
+            /** 进行中的非环境类后台任务明细，随 SDK 的快照替换。 */
+            backgroundJobs: [],
             /** 上一轮之后结束的后台任务的说明，用作 Claude Code 自己开一轮的起因。 */
             summaries: [],
             retire: false,
@@ -907,16 +871,49 @@ export class AgentSdkAdapter extends LlmAdapter {
             stop: null,
             /** 压缩开始了（PreCompact）：接下来那次停下是压缩，不做核对。 */
             compacting: false,
-            /** 轮中插话：这一轮跑着时收件箱 next-step 里新来、还没交给 Claude Code 的输入（见 `noteSteer`）。 */
-            steerPending: [],
         }
         // 产品工具经核心的工具端点交（HTTP MCP）：按调用方筛、只读端点、发起者、取消都在端点那一侧。服务名照旧叫 dsh。
         // 要写 `timeout`：Claude Code 对没配它的 HTTP MCP 服务器每个请求最多等 60 秒，到点报 “The operation timed out.”，
         // 工具其实还在跑（往手机发一个文件就可能超过）。配了就按它，同时也是一次调用的硬上限。
         const dsh = tools === undefined ? undefined : { type: 'http', url: tools.url, headers: { Authorization: `Bearer ${tools.token}` }, timeout: TOOL_TIMEOUT_MS }
-        // 配置里另加的 MCP 服务器（`mcpServers`）原样挂上；名字 dsh 留给产品工具，启动时已检查过不重名。
-        const servers = { ...dsh === undefined ? {} : { dsh }, ...this.config.mcpServers ?? {} }
-        const allowed = [...dsh === undefined ? [] : ['mcp__dsh'], ...this.config.allowedTools ?? []]
+        // 框架统一配置的外部 MCP（core.sessionMcpServers）按会话/角色下发，与执行方本地 mcpServers 合并；名字 dsh 留给产品工具。
+        const sharedRaw = this.deps.sessionMcpServers?.(sessionId) ?? {}
+        const sharedServers = {}
+        const sharedAllowed = []
+        const sharedDisallowed = []
+        for (const [serverName, spec] of Object.entries(sharedRaw)) {
+            if (serverName === 'dsh' || serverName.startsWith('dsh__') || spec === null || typeof spec !== 'object') continue
+            const url = typeof spec.serverUrl === 'string' && spec.serverUrl !== '' ? spec.serverUrl : (typeof spec.url === 'string' && spec.url !== '' ? spec.url : null)
+            if (url !== null) {
+                sharedServers[serverName] = {
+                    type: 'http',
+                    url,
+                    ...spec.headers && typeof spec.headers === 'object' ? { headers: { ...spec.headers } } : {},
+                    ...typeof spec.timeoutSeconds === 'number' && spec.timeoutSeconds > 0 ? { timeout: spec.timeoutSeconds * 1000 } : {},
+                }
+            } else if (typeof spec.command === 'string' && spec.command !== '') {
+                sharedServers[serverName] = {
+                    type: 'stdio',
+                    command: spec.command,
+                    ...Array.isArray(spec.args) ? { args: spec.args.map(String) } : {},
+                    ...spec.env && typeof spec.env === 'object' ? { env: { ...spec.env } } : {},
+                    ...typeof spec.timeoutSeconds === 'number' && spec.timeoutSeconds > 0 ? { timeout: spec.timeoutSeconds * 1000 } : {},
+                }
+            }
+            if (Array.isArray(spec.enabledTools)) {
+                for (const toolName of spec.enabledTools) {
+                    if (typeof toolName === 'string' && toolName !== '') sharedAllowed.push(`mcp__${serverName}__${toolName}`)
+                }
+            }
+            if (Array.isArray(spec.disabledTools)) {
+                for (const toolName of spec.disabledTools) {
+                    if (typeof toolName === 'string' && toolName !== '') sharedDisallowed.push(`mcp__${serverName}__${toolName}`)
+                }
+            }
+        }
+        const servers = { ...dsh === undefined ? {} : { dsh }, ...sharedServers, ...this.config.mcpServers ?? {} }
+        const allowed = [...new Set([...dsh === undefined ? [] : ['mcp__dsh'], ...sharedAllowed, ...this.config.allowedTools ?? []])]
+        const disallowed = [...new Set(['AskUserQuestion', ...sharedDisallowed, ...this.config.disallowedTools ?? []])]
         const append = this.config.systemAppend ? `${SYSTEM_APPEND}\n${this.config.systemAppend}` : SYSTEM_APPEND
         const skills = this.deps.skills?.(sessionId)
         const deny = this.deps.deny?.(sessionId) ?? []
@@ -930,7 +927,7 @@ export class AgentSdkAdapter extends LlmAdapter {
                 // 带会话取：别的插件按会话声明的环境变量（见核心的 core.sessionPolicy）并在里面，子进程继承。
                 env: this.deps.env(sessionId),
                 permissionMode: this.config.permissionMode,
-                disallowedTools: ['AskUserQuestion', ...this.config.disallowedTools ?? []],
+                disallowedTools: disallowed,
                 // 其他会话发来的消息不进 DSH 里的进程：用户在 DSH 里，跨会话消息由 DSH 外的 Claude Code 接收。
                 // 推理强度按场景定（prepare 时取），不随共用配置目录里的 settings.json 变化。
                 // 自动压缩只作兜底（线由配置定）；Claude Code 自带的自动记忆关掉，记忆只用 DSH 的一套。
@@ -938,6 +935,7 @@ export class AgentSdkAdapter extends LlmAdapter {
                     crossSessionInbound: 'refuse',
                     effortLevel: prepared.effort,
                     autoMemoryEnabled: false,
+                    ...this.config.shortCacheRoles?.includes(this.deps.roleOf?.(sessionId)) ? { promptCacheTtl: '5m' } : {},
                     // 别的插件按会话声明的禁止规则（见核心的 core.sessionPolicy），比如 team 成员读不到 DSH 的数据目录。
                     ...deny.length > 0 ? { permissions: { deny } } : {},
                     ...fallbackWindow ? { autoCompactWindow: fallbackWindow } : {},
@@ -1090,13 +1088,25 @@ export class AgentSdkAdapter extends LlmAdapter {
      * @returns 记下了没有。
      */
     noteSteer(sessionId, message) {
-        const entry = this.live.get(sessionId)
-        if (entry === undefined || !steerable(entry.waiter)) return false
-        // 带图的（钩子只能带文字）、压缩命令（要由下一步认出来执行）不在轮中交，留给下一步。
-        if ((message.content ?? []).some(block => block?.type === 'image')) return false
+        const waiter = this.live.get(sessionId)?.waiter
+        if (!waiter) return false
+        const id = String(message.id)
+        if (!steerable(waiter)) {
+            waiter.deferredIds.add(id)
+            return false
+        }
+        if (waiter.deferredIds.has(id)) return false
+        if (waiter.acceptedIds.has(id)) return true
+        // 带图的、压缩命令和正文已超长的留给下一步。
+        const content = message.content ?? []
         const command = commandTextOf(message, { resolve: this.deps.resolve })
-        if (command !== null && COMPACT_COMMAND.test(command)) return false
-        entry.steerPending.push(message)
+        if (content.some(block => block?.type === 'image') || (command !== null && COMPACT_COMMAND.test(command))
+            || textOf(content).length > HOOK_CONTEXT_CHARS) {
+            waiter.deferredIds.add(id)
+            return false
+        }
+        waiter.steerPending.push(message)
+        waiter.acceptedIds.add(id)
         return true
     }
 
@@ -1107,24 +1117,28 @@ export class AgentSdkAdapter extends LlmAdapter {
      */
     async steerContext(sessionId, entry, input) {
         // 交接前的整理、压缩这类隐藏的轮不交：它们的回复不给用户。记下的留给下一步。
-        if (input?.agent_id !== undefined || entry.steerPending.length === 0 || !steerable(entry.waiter)) return {}
-        const turn = entry.waiter.dshTurn?.turn
-        const pending = entry.steerPending
-        entry.steerPending = []
+        const waiter = entry.waiter
+        if (input?.agent_id !== undefined || !steerable(waiter) || waiter.steerPending.length === 0) return {}
+        const turn = waiter.dshTurn?.turn
+        const pending = waiter.steerPending.splice(0)
         const pieces = []
         const messages = []
         let size = STEER_LEAD.length
         for (const message of pending) {
-            let text
+            let text = null
             try {
                 text = (await this.deps.preview?.(sessionId, message)) ?? textOf(message.content ?? [])
             } catch (error) {
                 // 算不出交给模型的样子：这条不在轮中交，留给下一步。
                 this.deps.logger?.warn?.(`galatea-agent-sdk: ${sessionId} 轮中插话算不出原文：${describeError(error)}`)
-                continue
             }
             // 先确定这次放得下的整批正文（含分隔空行），放不下的留给下一步。
-            if (size + 2 + text.length > HOOK_CONTEXT_CHARS) continue
+            if (text === null || size + 2 + text.length > HOOK_CONTEXT_CHARS) {
+                const id = String(message.id)
+                waiter.acceptedIds.delete(id)
+                waiter.deferredIds.add(id)
+                continue
+            }
             size += 2 + text.length
             pieces.push(text)
             messages.push(message)
@@ -1132,6 +1146,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         if (pieces.length === 0) return {}
         const context = [STEER_LEAD, ...pieces].join('\n\n')
         const withHints = [context, ...await this.promptHookContexts(sessionId, pieces.join('\n\n'), turn, messages)].join('\n\n')
+        if (entry.waiter !== waiter || this.live.get(sessionId) !== entry) return {}
         // 交出去的这一刻才记成交过：中途出错的不算。
         const shown = this.steerShown.get(sessionId) ?? new Set()
         for (const message of messages) shown.add(String(message.id))
@@ -1148,6 +1163,15 @@ export class AgentSdkAdapter extends LlmAdapter {
     /** 回答边界同步读取；返回副本，不交出执行方持有的集合。 */
     steerSeen(sessionId) {
         return new Set(this.steerShown.get(String(sessionId)))
+    }
+
+    steerState(sessionId, messageId) {
+        if (messageId === undefined || messageId === null) return 'deferred'
+        const id = String(messageId)
+        const waiter = this.live.get(sessionId)?.waiter
+        if (waiter?.deferredIds?.has(id)) return 'deferred'
+        if (waiter?.acceptedIds?.has(id) || this.steerShown.get(sessionId)?.has(id)) return 'queued'
+        return 'deferred'
     }
 
     /** 这一步交过的输入不再记着（它们已经记成这一轮的 `user/message`）。 */
@@ -1213,7 +1237,19 @@ export class AgentSdkAdapter extends LlmAdapter {
         }
         if (value.type === 'system') {
             if (value.subtype === 'background_tasks_changed' && Array.isArray(value.tasks)) {
-                entry.background = value.tasks.filter(task => task?.ambient !== true).length
+                entry.backgroundJobs = value.tasks.filter(task => task?.ambient !== true).map(task => {
+                    const taskId = task?.task_id
+                    const taskType = task?.task_type
+                    const summary = String(task?.description || task?.subagent_type || taskType || '')
+                    return {
+                        id: typeof taskId === 'string' && taskId ? taskId : null,
+                        source: EXECUTOR,
+                        kind: typeof taskType === 'string' && taskType ? taskType : 'task',
+                        summary: summary.replace(/\s+/g, ' ').trim().slice(0, 200),
+                        startedAt: null,
+                    }
+                })
+                entry.background = entry.backgroundJobs.length
                 this.armIdle(sessionId, entry)
             } else if (value.subtype === 'task_notification' && typeof value.summary === 'string' && value.summary !== '') {
                 entry.summaries.push(value.summary)
@@ -1734,18 +1770,31 @@ export class AgentSdkAdapter extends LlmAdapter {
     }
 
     /**
-     * 会话的 Claude Code 进程现状：进程在不在、还在跑的后台任务（子代理、后台命令等）数、是否在一轮之中、最近一次输出的时间。
+     * 会话的 Claude Code 进程现状：进程在不在、还在跑的后台任务数量与明细、是否在一轮之中、最近一次输出的时间。
      * 进程关着时都是空值。
      */
     activity(sessionId) {
         const entry = this.live.get(sessionId)
-        if (entry === undefined) return { live: false, background: 0, busy: false, lastOutputAt: null }
+        if (entry === undefined) return { live: false, background: 0, backgroundJobs: [], busy: false, lastOutputAt: null }
         return {
             live: true,
             background: entry.background,
+            backgroundJobs: [...entry.backgroundJobs],
             busy: entry.turn !== null || entry.waiter !== null,
             lastOutputAt: entry.lastOutputAt ?? null,
         }
+    }
+
+    /** 守护只收没有在跑的轮、待发请求或后台任务的子进程。 */
+    reclaimIdle({ eligible, reportOnly }) {
+        const reclaimed = []
+        for (const [sessionId, entry] of this.live) {
+            if (!eligible(sessionId) || this.serialize.pending(sessionId)
+                || entry.turn !== null || entry.waiter !== null || entry.background > 0) continue
+            if (!reportOnly) this.dispose(sessionId)
+            reclaimed.push(sessionId)
+        }
+        return reclaimed
     }
 
     /**
@@ -1769,8 +1818,6 @@ export class AgentSdkAdapter extends LlmAdapter {
             prompt = [{ type: 'text', text: `${CONTEXT_LEAD}\n${extra}` }, ...typeof prompt === 'string' ? [{ type: 'text', text: prompt }] : prompt]
         }
         entry.pendingContext = viaHook && extra !== '' ? extra : null
-        // 上一轮跑着时记下、没赶上工具调用的插话：上游已经把它们放进这一步的提问，不再轮中交。
-        entry.steerPending = []
         const signal = options.signal
         entry.turnSignal = signal
         const onAbort = () => {
@@ -1786,6 +1833,10 @@ export class AgentSdkAdapter extends LlmAdapter {
                 uuid: randomUUID(),
                 dshTurn: options.dshTurn, signal,
                 promptMessages: options.promptMessages ?? [],
+                // 尚未经工具钩子交付的插话随本次请求结束，之后由收件箱继续交付。
+                steerPending: [],
+                acceptedIds: new Set(),
+                deferredIds: new Set(),
                 onText: (item, info) => { if (!signal?.aborted) onText(item, info) },
                 // 交接这类隐藏的轮：一轮结束前的检查不判。
                 hidden,
@@ -1841,15 +1892,16 @@ export class AgentSdkAdapter extends LlmAdapter {
         entry.idle.unref?.()
     }
 
-    /** 关闭一个会话的进程。 */
+    /** 关闭一个会话的进程，返回本次是否执行了关闭。 */
     dispose(sessionId) {
         const entry = this.live.get(sessionId)
-        if (entry === undefined) return
+        if (entry === undefined) return false
         this.live.delete(sessionId)
         clearTimeout(entry.idle)
         for (const resolve of entry.quietWaiters.splice(0)) resolve()
         entry.input.close()
         entry.query.close?.()
+        return true
     }
 
     /** Agent 卸载才释放会话配置；dispose 只是 query 的寿命，不得删除跨 query 的线。 */
@@ -1935,7 +1987,7 @@ export class AgentSdkAdapter extends LlmAdapter {
         ])
         if (live !== undefined) return usageWindows(await ask(live.query))
         if (!spawn) return null
-        const idle = inputStream()
+        const idle = textFeed()
         const query = this.startQuery({
             prompt: idle,
             options: { cwd: this.config.defaultCwd, model: this.quota.record.model ?? this.config.models[0]?.id ?? 'opus', env: this.deps.env(), tools: [], persistSession: false, permissionMode: 'dontAsk' },

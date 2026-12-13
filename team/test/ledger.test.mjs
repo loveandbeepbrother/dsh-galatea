@@ -33,6 +33,25 @@ async function freshLedger(t) {
     return { domain, ledger }
 }
 
+test('手动暂停及恢复跨账本重开保留，空表默认为未暂停', async t => {
+    const { ctx } = await makeHarness(t, { core: false })
+    const reopen = async (previous) => {
+        await previous?.close()
+        return ctx.storageDomain.open(teamDomainSpec)
+    }
+    let domain = await reopen()
+    assert.equal(ledgerFor(domain).pauseState().paused, false)
+    const paused = { paused: true, reason: '专注', by: 'hub', at: 10 }
+    await ledgerFor(domain).setPauseState(paused)
+    domain = await reopen(domain)
+    assert.deepEqual(ledgerFor(domain).pauseState(), paused)
+
+    const resumed = { paused: false, reason: '', by: 'ui', at: 20 }
+    await ledgerFor(domain).setPauseState(resumed)
+    domain = await reopen(domain)
+    assert.deepEqual(ledgerFor(domain).pauseState(), resumed)
+})
+
 test('旧 v1 账本直接重开，旧行保持原样，新旧决定合并并在 JSONL 和 Markdown 中各出现一次', async t => {
     const h = await makeHarness(t, { core: false })
     const { tables } = teamDomainSpec

@@ -13,7 +13,9 @@
  */
 
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { formatDecisionRelay } from './relay.js'
 
 export const KINDS = Object.freeze(['producer', 'lead', 'reviewer', 'monitor'])
 /** 常见的执行方名字（只用在说明里）：名册里的 runner 是执行方自己的名字，不限于这几个。 */
@@ -46,7 +48,10 @@ function pendingApproval(item) {
 // model、modelReason：名册写这个成员该用的模型，不写就是 team 配置的默认（memberModel）；偏离默认要写理由，由 team_roster_set 查。
 const memberSchema = z.object({ kind: z.enum(KINDS), runner: z.string().regex(/^[a-z0-9-]+$/), skills: z.array(z.string()).optional(), model: z.string().min(1).optional(), modelReason: z.string().min(1).optional() }).strict()
 /** team 的代码仓库：主线分支在 `path` 这个工作树里检出；`test` 是合流前在待合入的代码上跑的命令（可以没有）。 */
-const repoSchema = z.object({ path: z.string(), main: z.string(), test: z.string().nullable(), worktrees: z.string() }).strict()
+const repoSchema = z.object({
+    path: z.string(), main: z.string(), test: z.string().nullable(), worktrees: z.string(),
+    reviewPaths: z.array(z.string()).optional(),
+}).strict()
 const rosterSchema = z.object({
     team: z.string(),
     members: z.record(z.string(), memberSchema),
@@ -66,6 +71,7 @@ const messageSchema = z.object({
     text: z.string(),
     at: z.number(),
     systemKind: z.literal('decision').optional(),
+    sourceKey: z.string().optional(),
 }).strict()
 const relationsSchema = z.object({
     blocks: z.array(z.string()).optional(),
@@ -105,6 +111,17 @@ const decisionSchema = z.object({
     at: z.number(),
     revision: z.number(),
 }).strict()
+const groupProposalSchema = z.object({
+    title: z.string().optional(),
+    question: z.string().optional(),
+    options: z.union([z.string(), proposalSchema.shape.options]).optional(),
+    recommendation: z.union([z.string(), proposalSchema.shape.recommendation]).optional(),
+}).strict()
+const groupDecisionSchema = z.object({
+    id: z.string(), revision: z.number(), afterSeq: z.number(), queuedAt: z.number(), text: z.string(),
+    proposal: groupProposalSchema.optional(),
+    redelivery: z.number().optional(),
+}).strict()
 const itemSchema = z.object({
     team: z.string(),
     id: z.string(),
@@ -130,6 +147,7 @@ const itemSchema = z.object({
     acceptance: acceptanceSchema.optional(),
     decisions: z.array(decisionSchema).optional(),
     history: z.array(historySchema).optional(),
+    groupSync: z.object({ bindingTarget: z.string(), pending: z.array(groupDecisionSchema) }).strict().optional(),
 }).strict()
 const approvalSchema = z.object({
     team: z.string(),
@@ -157,6 +175,26 @@ const stateSchema = z.object({
     turns: z.array(z.number()),
 }).strict()
 const metaSchema = z.object({ team: z.string(), nextSeq: z.number(), nextTask: z.number(), nextApproval: z.number() }).strict()
+const groupSyncSchema = z.object({
+    bindingTarget: z.string(),
+    through: z.number(),
+    initialCards: z.array(groupDecisionSchema),
+    cards: z.record(z.string(), z.object({
+        settled: z.number(), sent: z.number().optional(), redelivery: z.number().optional(),
+        deliveries: z.array(z.object({ revision: z.number(), sentAt: z.number(), proposal: groupProposalSchema.optional() }).strict()).optional(),
+    }).strict()),
+    attempt: z.object({
+        work: z.union([
+            z.object({ seq: z.number() }).strict(),
+            z.object({ id: z.string(), revision: z.number() }).strict(),
+        ]),
+        route: z.enum(['account', 'bot', 'fallback']),
+        text: z.string(),
+        retry: z.literal(true).optional(),
+    }).strict().nullable(),
+    notices: z.array(z.object({ id: z.string(), status: z.enum(['failed', 'unknown']) }).strict()),
+    reporting: z.number().optional(),
+}).strict()
 /** 用户在面板里直接对某个成员说的话：额度闸门到线时先存着，开了再交（不走成员之间的叫醒闸门）。 */
 const directSchema = z.object({ team: z.string(), member: z.string(), id: z.string(), text: z.string(), at: z.number() }).strict()
 const queueSchema = z.object({
@@ -166,6 +204,12 @@ const queueSchema = z.object({
     seqs: z.array(z.number()),
     reason: z.string(),
     since: z.number(),
+}).strict()
+const pauseSchema = z.object({
+    paused: z.boolean(),
+    reason: z.string(),
+    by: z.enum(['hub', 'ui']),
+    at: z.number(),
 }).strict()
 
 export const teamDomainSpec = defineDomain({
@@ -179,8 +223,10 @@ export const teamDomainSpec = defineDomain({
         approvals: { valueSchema: approvalSchema },
         states: { valueSchema: stateSchema },
         meta: { valueSchema: metaSchema },
+        group_sync: { valueSchema: groupSyncSchema },
         queue: { valueSchema: queueSchema },
         directs: { valueSchema: directSchema },
+        control: { valueSchema: pauseSchema },
     },
 })
 
@@ -201,7 +247,7 @@ export class LedgerError extends Error {
  * @param tables - `name => table`，table 有 `entries()`、`get(id)`、`put(id, value)`。
  * @param deps.now - 当前时刻。
  */
-export function createLedger(tables, { now = Date.now } = {}) {
+export function createLedger(tables, { now = Date.now, groupTarget = () => null, groupChanged = () => {} } = {}) {
     // 同一个 team 的写入排成一队：序号、revision 都靠它不乱。
     const chains = new Map()
     const serial = (team, work) => {
@@ -213,7 +259,75 @@ export function createLedger(tables, { now = Date.now } = {}) {
     const all = (table, team) => [...tables(table).entries()].map(([, value]) => value).filter(value => value.team === team)
 
     async function meta(team) {
-        return tables('meta').get(team) ?? { team, nextSeq: 1, nextTask: 1, nextApproval: 1 }
+        const current = tables('meta').get(team) ?? { team, nextSeq: 1, nextTask: 1, nextApproval: 1 }
+        let nextSeq = current.nextSeq
+        // 消息已写入时，下一次读账本也能越过中断前占用的序号。
+        while (message(team, nextSeq) !== null) nextSeq += 1
+        return nextSeq === current.nextSeq ? current : { ...current, nextSeq }
+    }
+
+    // 群消息读原账本。拍板卡会变版，须在同一次写卡里保存发出去的版次和文案。
+    function groupState(team) {
+        const bindingTarget = groupTarget(team)
+        if (!bindingTarget) return null
+        const state = tables('group_sync').get(team)
+        return state?.bindingTarget === bindingTarget ? state : null
+    }
+    function writeGroupState(team, state) {
+        return serial(team, () => tables('group_sync').put(team, state))
+    }
+    function groupDecision(card, afterSeq, boardItems) {
+        const { id, revision, text } = formatDecisionRelay(card, boardItems)
+        return { id, revision, afterSeq, queuedAt: card.updatedAt, text, proposal: groupProposal(card) }
+    }
+    function initializeGroupSync(team) {
+        return serial(team, async () => {
+            const bindingTarget = groupTarget(team)
+            if (!bindingTarget) return null
+            const existing = groupState(team)
+            if (existing !== null) return existing
+            const through = messages(team, { limit: 1 })[0]?.seq ?? 0
+            const board = items(team)
+            const initialCards = board.filter(card => card.block === 'decide' && !isClosed(card))
+                .map(card => groupDecision(card, through, board))
+            const state = { bindingTarget, through, initialCards, cards: {}, attempt: null, notices: [] }
+            await tables('group_sync').put(team, state)
+            return state
+        })
+    }
+    function isPendingGroupDecision(work, cardState) {
+        return work.revision > (cardState?.settled ?? 0)
+            || (work.revision === cardState?.settled && (work.redelivery ?? 0) > (cardState.redelivery ?? 0))
+    }
+    function nextGroupDecision(team, state, resume) {
+        if (state.initialCards.length) return state.initialCards[0]
+        const board = resume === undefined ? all('board', team) : [tables('board').get(`${team}_${resume.id}`)]
+        return board.filter(card => card?.groupSync?.bindingTarget === state.bindingTarget)
+            .flatMap(card => card.groupSync.pending.filter(work => isPendingGroupDecision(work, state.cards[work.id])))
+            .filter(work => resume === undefined || work.revision === resume.revision)
+            .sort((a, b) => a.afterSeq - b.afterSeq || a.queuedAt - b.queuedAt || a.id.localeCompare(b.id, undefined, { numeric: true }) || a.revision - b.revision)[0] ?? null
+    }
+    function publicCard(card) {
+        if (card.groupSync === undefined) return card
+        const { groupSync, ...value } = card
+        return value
+    }
+    async function writeCard(card, { relay = false, afterSeq, redelivery } = {}) {
+        const { team, id } = card
+        const key = `${team}_${id}`
+        const table = tables('board')
+        const existing = table.get(key)?.groupSync
+        const state = groupState(team)
+        if (state === null) {
+            await table.put(key, existing ? { ...card, groupSync: existing } : card)
+            return
+        }
+        const pending = existing?.bindingTarget === state.bindingTarget
+            ? existing.pending.filter(work => isPendingGroupDecision(work, state.cards[id])) : []
+        if (relay) pending.push({ ...groupDecision(card, afterSeq, items(team)), redelivery })
+        const groupSync = pending.length ? { bindingTarget: state.bindingTarget, pending } : undefined
+        await table.put(key, groupSync ? { ...card, groupSync } : card)
+        if (relay) groupChanged(team)
     }
 
     // ---- 名册 ----
@@ -242,10 +356,12 @@ export function createLedger(tables, { now = Date.now } = {}) {
         })
     }
     /** 设 team 的代码仓库（只给中枢用）。 */
-    async function setRepo(team, repo, by) {
+    async function setRepo(team, { reviewPaths, ...repo }, by) {
         return serial(team, async () => {
             const current = roster(team)
             if (current === null) throw new LedgerError(`没有 team ${team}`)
+            const paths = reviewPaths === undefined ? current.repo?.reviewPaths : reviewPaths
+            if (paths != null && (!Array.isArray(paths) || paths.length > 0)) repo.reviewPaths = paths
             const record = { ...current, repo: repoSchema.parse(repo), updatedAt: now(), updatedBy: by }
             await tables('rosters').put(team, record)
             return record
@@ -259,30 +375,39 @@ export function createLedger(tables, { now = Date.now } = {}) {
     }
 
     // ---- 群消息 ----
-    async function post(team, { from, to = 'all', urgent = false, replyTo = null, task = null, text, systemKind }) {
-        const body = String(text ?? '').trim()
-        if (body === '') throw new LedgerError('消息不能为空')
-        const members = roster(team)?.members ?? {}
-        if (roster(team) === null) throw new LedgerError(`没有 team ${team}`)
-        const targets = to === 'all' ? 'all' : [...new Set((Array.isArray(to) ? to : [to]).map(String))]
-        if (targets !== 'all') {
-            const unknown = targets.filter(member => members[member] === undefined)
-            if (unknown.length > 0) throw new LedgerError(`名册里没有 ${unknown.join('、')}；成员有：${Object.keys(members).join('、') || '无'}`)
-            if (targets.length === 0) throw new LedgerError('@ 的对象不能为空；要广播就写 all')
-        }
+    async function post(team, { from, to = 'all', urgent = false, replyTo = null, task = null, text, systemKind, sourceKey, raw = false, allowEmptyText = false }) {
         return serial(team, async () => {
-            const m = await meta(team)
+            const existing = messageBySourceKey(team, sourceKey)
+            if (existing !== null) return existing
+            const body = String(text ?? '')
+            if (!allowEmptyText && body.trim() === '') throw new LedgerError('消息不能为空')
+            const current = roster(team)
+            if (current === null) throw new LedgerError(`没有 team ${team}`)
+            const members = current.members
+            const targets = to === 'all' ? 'all' : [...new Set((Array.isArray(to) ? to : [to]).map(String))]
+            if (targets !== 'all') {
+                const unknown = targets.filter(member => members[member] === undefined && !(member === 'user' && groupTarget(team)))
+                if (unknown.length > 0) throw new LedgerError(`名册里没有 ${unknown.join('、')}；成员有：${Object.keys(members).join('、') || '无'}`)
+                if (targets.length === 0) throw new LedgerError('@ 的对象不能为空；要广播就写 all')
+            }
             if (replyTo !== null && tables('messages').get(messageKey(team, replyTo)) === undefined) throw new LedgerError(`没有第 ${replyTo} 条消息`)
             if (task !== null && tables('board').get(`${team}_${task}`) === undefined) throw new LedgerError(`没有看板项 ${task}`)
-            const message = { team, seq: m.nextSeq, from, to: targets, urgent: urgent === true, replyTo, task, text: body, at: now() }
+            const m = await meta(team)
+            const message = { team, seq: m.nextSeq, from, to: targets, urgent: urgent === true, replyTo, task, text: raw ? body : body.trim(), at: now() }
             if (systemKind !== undefined) message.systemKind = systemKind
+            if (sourceKey !== undefined) message.sourceKey = sourceKey
             await tables('messages').put(messageKey(team, message.seq), message)
             await tables('meta').put(team, { ...m, nextSeq: m.nextSeq + 1 })
+            if (groupTarget(team)) groupChanged(team)
             return message
         })
     }
     function message(team, seq) {
         return tables('messages').get(messageKey(team, seq)) ?? null
+    }
+    function messageBySourceKey(team, sourceKey) {
+        if (sourceKey === undefined) return null
+        return all('messages', team).find(item => item.sourceKey === sourceKey) ?? null
     }
     /** 按条件筛消息，序号从小到大。 */
     function messages(team, { since = 0, until = Infinity, fromTime = 0, toTime = Infinity, task, member, limit = 50 } = {}) {
@@ -292,6 +417,20 @@ export function createLedger(tables, { now = Date.now } = {}) {
             .filter(item => member === undefined || item.from === member || item.to === 'all' || item.to.includes(member))
             .sort((left, right) => left.seq - right.seq)
         return limit === Infinity ? list : list.slice(-limit)
+    }
+    /** 从指定消息之前回溯，本次用户或中枢发言后的成员间叫醒数。 */
+    function memberWakesSinceUser(team, { beforeSeq = Infinity } = {}) {
+        const members = Object.keys(roster(team)?.members ?? {})
+        const list = messages(team, { limit: Infinity }).reverse()
+        let count = 0
+        for (const item of list) {
+            if (item.seq >= beforeSeq) continue
+            if (item.from === 'user' || item.from === 'hub') break
+            if (OUTSIDERS.includes(item.from)) continue
+            const targets = item.to === 'all' ? (item.urgent ? members : []) : item.to
+            count += targets.filter(member => member !== 'user' && member !== item.from).length
+        }
+        return count
     }
     /** 一串回复里，从这一条往上数，成员之间连续 @ 了多少次（遇到用户、中枢、程序发的就停）。 */
     function chainLength(team, seq) {
@@ -352,7 +491,8 @@ export function createLedger(tables, { now = Date.now } = {}) {
 
     // ---- 看板 ----
     function item(team, id) {
-        return tables('board').get(`${team}_${id}`) ?? null
+        const card = tables('board').get(`${team}_${id}`)
+        return card ? publicCard(card) : null
     }
     function items(team, { block, status, owner, direction, needsApproval } = {}) {
         return all('board', team)
@@ -362,6 +502,7 @@ export function createLedger(tables, { now = Date.now } = {}) {
             .filter(value => direction === undefined || value.direction === direction)
             .filter(value => needsApproval === undefined || (value.needsApproval && !value.approved) === needsApproval)
             .sort((left, right) => left.createdAt - right.createdAt)
+            .map(publicCard)
     }
     function applyCardDetails(next, changes, by) {
         if (changes.relations !== undefined) {
@@ -410,7 +551,7 @@ export function createLedger(tables, { now = Date.now } = {}) {
                 history: [{ at, by, kind: 'created', text: '创建看板项' }],
             }
             applyCardDetails(record, changes, by)
-            await tables('board').put(`${team}_${id}`, record)
+            await writeCard(record, { relay: block === 'decide', afterSeq: m.nextSeq - 1 })
             await tables('meta').put(team, { ...m, nextTask: m.nextTask + 1 })
             return record
         })
@@ -460,30 +601,53 @@ export function createLedger(tables, { now = Date.now } = {}) {
             next.updatedAt = now()
             const history = cardChanges(current, next)
             if (history.length > 0) next.history = [...(current.history ?? []), ...history].slice(-50)
-            await tables('board').put(`${team}_${id}`, next)
+            const relay = next.block === 'decide' && !isClosed(next) && decisionProposalChanged(current, next)
+            await writeCard(next, { relay, afterSeq: relay && groupTarget(team) ? (await meta(team)).nextSeq - 1 : undefined })
             return next
         })
     }
 
     // ---- 决定 ----
-    async function rule(team, id, { kind = 'approve', quote, source, choice, note, expectedRevision }, recordedBy) {
+    async function rule(team, id, { kind = 'approve', quote, source, choice, note, expectedRevision, spokeAt }, recordedBy, { producer } = {}) {
         if (!DECISION_KINDS.includes(kind)) throw new LedgerError(`决定只能是${Object.values(DECISION_NAMES).join('、')}`)
-        const userQuote = String(quote ?? '').trim()
+        const userQuote = producer === undefined ? String(quote ?? '').trim() : String(quote ?? '')
         const origin = String(source ?? '').trim()
         const opinion = String(note ?? '').trim()
-        if (userQuote === '') throw new LedgerError(kind === 'reject' ? '不批要写原因' : '要附上用户的原话')
+        if (userQuote.trim() === '') throw new LedgerError(kind === 'reject' ? '不批要写原因' : '要附上用户的原话')
         if (origin === '') throw new LedgerError('要附上原话的出处（消息编号、时间和渠道）')
         return serial(team, async () => {
             const current = item(team, id)
             if (current === null) throw new LedgerError(`没有看板项 ${id}`)
-            if (expectedRevision !== undefined && (!Number.isInteger(expectedRevision) || expectedRevision !== current.revision)) {
+            if (producer !== undefined) {
+                if (current.block !== 'decide' || isClosed(current)) throw new LedgerError('制作人只能代录本 team 仍待拍板的卡片')
+                const state = groupState(team)
+                const cardState = state?.cards[id]
+                const delivery = cardState?.deliveries?.findLast(receipt => receipt.sentAt < spokeAt)
+                const sameProposal = delivery?.proposal !== undefined && isDeepStrictEqual(delivery.proposal, groupProposal(current))
+                if (!sameProposal || delivery.revision !== expectedRevision) {
+                    const needsDelivery = state && !cardState?.deliveries?.some(receipt => receipt.revision === current.revision)
+                    if (needsDelivery) {
+                        const pending = tables('board').get(`${team}_${id}`).groupSync
+                        const sameRevision = work => work.id === id && work.revision === current.revision
+                        if (!state.initialCards.some(sameRevision) && !(pending?.bindingTarget === state.bindingTarget
+                            && pending.pending.some(work => sameRevision(work) && isPendingGroupDecision(work, cardState)))) {
+                            const redelivery = current.revision === cardState?.settled ? (cardState.redelivery ?? 0) + 1 : undefined
+                            await writeCard(current, { relay: true, afterSeq: (await meta(team)).nextSeq - 1, redelivery })
+                        }
+                    }
+                    const requestNewReply = `请等 ${id} 第 ${current.revision} 版同步进群后，用 team_post @user 请他按这一版重新回复`
+                    if (!sameProposal) throw new LedgerError(`用户发话前看到的提案与当前版不符或无法核实。${requestNewReply}`, { latest: current })
+                    if (needsDelivery) throw new LedgerError(`代录版次与用户发话前在群里看到的第 ${delivery.revision} 版不符。${requestNewReply}`, { latest: current })
+                    throw new LedgerError(`请用用户发话前在群里看到的第 ${delivery.revision} 版代录`)
+                }
+            } else if (expectedRevision !== undefined && (!Number.isInteger(expectedRevision) || expectedRevision !== current.revision)) {
                 throw new LedgerError(`看板项 ${id} 已经改过了（你看到的是第 ${expectedRevision} 版，现在是第 ${current.revision} 版），先核对最新内容再决定`, { latest: current })
             }
             validateDecisionTarget(current, kind)
             const proposedChoice = kind === 'choose' ? normalizeChoice(current, choice, userQuote, opinion) : undefined
             const m = await meta(team)
             const record = {
-                n: m.nextApproval, by: 'user', kind, quote: userQuote, source: origin, recordedBy, at: now(), revision: current.revision,
+                n: m.nextApproval, by: 'user', kind, quote: userQuote, source: origin, recordedBy, at: now(), revision: expectedRevision ?? current.revision,
             }
             if (proposedChoice !== undefined) record.choice = proposedChoice
             if (opinion !== '') record.note = opinion
@@ -493,7 +657,7 @@ export function createLedger(tables, { now = Date.now } = {}) {
             }
             applyDecision(next, record)
             await tables('meta').put(team, { ...m, nextApproval: m.nextApproval + 1 })
-            await tables('board').put(`${team}_${id}`, next)
+            await writeCard(next)
             return { approval: { team, task: id, ...record }, item: next }
         })
     }
@@ -554,6 +718,13 @@ export function createLedger(tables, { now = Date.now } = {}) {
         })
     }
 
+    function pauseState() {
+        return tables('control').get('pause') ?? { paused: false, reason: '', by: 'hub', at: 0 }
+    }
+    async function setPauseState(record) {
+        await tables('control').put('pause', record)
+    }
+
     /** 导出整本账：名册、消息、看板、批准，原样的记录。 */
     function exportAll(team) {
         return {
@@ -566,12 +737,28 @@ export function createLedger(tables, { now = Date.now } = {}) {
 
     return {
         roster, teams, setRoster, setRepo, memberOf, membersOfKind,
-        post, message, messages, chainLength,
+        post, message, messageBySourceKey, messages, memberWakesSinceUser, chainLength,
         stateOf, unread, markRead, noteTurn, turnsWithin, updateState,
         item, items, create, update,
+        groupState, writeGroupState, initializeGroupSync, nextGroupDecision,
         approve, rule, approvals, decisionsOf: approvals,
         queued, allQueued, enqueue, removeQueued, directs, addDirect, dropDirect,
+        pauseState, setPauseState,
         exportAll,
+    }
+}
+
+function decisionProposalChanged(current, next) {
+    return !isDeepStrictEqual(groupProposal(current), groupProposal(next))
+}
+
+function groupProposal(card) {
+    const { question, options, recommendation } = card.proposal ?? card.fields
+    return {
+        ...(!card.proposal ? { title: card.title } : {}),
+        ...(question !== undefined ? { question } : {}),
+        ...(options !== undefined ? { options } : {}),
+        ...(recommendation !== undefined ? { recommendation } : {}),
     }
 }
 

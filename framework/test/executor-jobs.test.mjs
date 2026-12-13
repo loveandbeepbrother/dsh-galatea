@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createMemoryJobs, helperScriptFile, policyMemoryLimit } from '../executor/jobs.js'
 import { createHeavyWork } from '../executor/heavy-work.js'
-import { checkConcurrentHeavy, checkHeavyLimit, checkHeavyOwnerLoss, checkHeavyPolicy } from './support/heavy-cases.mjs'
+import { checkConcurrentHeavy, checkHeavyLimit, checkHeavyOwnerLoss, checkHeavyPolicy, checkLowPhysicalAdmission } from './support/heavy-cases.mjs'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -392,3 +392,5 @@ test('真助手（只在 Windows 上）：查询系统内存；并跑、排队�
     }
     await checkConcurrentHeavy()
 })
+
+test('真助手（只在 Windows 上）：可用物理内存很低、提交余量足够时仍准入', { skip: process.platform !== 'win32', timeout: 60_000 }, checkLowPhysicalAdmission)

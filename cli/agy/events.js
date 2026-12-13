@@ -52,7 +52,7 @@ function toolNameOf(update, info) {
  *   `onSubagent({ stepIndex, state, conversationIds })` 一个子智能体步结束；
  *   `onResult(result)` 读到 `result`；`onForeign(stepUpdate)` 别的对话编号的步；
  *   `onNoise(line)` 不是 JSON 的行、重复的 `init`、认识的 `event` 之外的行。
- * @returns `push`、`snapshot`、`contextTokens`、`textsAfter`。
+ * @returns `push`、`snapshot`、`contextTokens`。
  */
 export function createEventReader(handlers = {}) {
     /** 主对话的编号：第一条 `init` 的那个；还没来是 null。 */
@@ -251,11 +251,6 @@ export function createEventReader(handlers = {}) {
         /** 当前上下文的 token 数：最后一次调模型的输入加缓存读（规格 2.4）；还没调过是 null。 */
         contextTokens() {
             return lastUsage === null ? null : lastUsage.input + lastUsage.cacheRead
-        },
-
-        /** `stepIndex` 之后写的那几段文字，按先后（照发标记要用：被拦下以后写的）。 */
-        textsAfter(stepIndex) {
-            return segments.filter(segment => segment.stepIndex > stepIndex).map(segment => segment.text)
         },
     })
 }

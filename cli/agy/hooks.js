@@ -5,18 +5,16 @@
  * agy 一个明确的 allow 或 deny，翻错一处 guards 就漏一处。每一轮建一个（`createTurnHooks`），存这一轮的拦下记录、
  * 用量和还没交出去的上下文，轮末把记录交给 `turnSettled`。
  *
- * **主对话的 `toolAfter` 不从 `PostToolUse` 走**：agy 在工具那一步的 `DONE` 写进事件流之前就调 `PostToolUse`，
- * 钩子输入里也没有工具结果，拿不到输出，附的上下文也对不上是哪一次调用。所以主对话的 `toolAfter` 由事件流里
- * 工具那一步结束时驱动（`toolDone`），`PostToolUse` 只处理子智能体的调用（子智能体自己的步不进主事件流）。
+ * **`toolAfter`**：主对话由事件流的 `toolDone` 驱动，从结束事件取工具结果。子智能体自己的步由
+ * `PostToolUse` 驱动。主对话通过 `PreToolUse` 放行、`PostToolUse` 完成来追踪进行中的工具步。
  *
- * **`PreInvocation`、`Stop` 先等读取者**：agy 先把一步的事件写进事件流、再调下一个钩子，所以这两个钩子到时，
- * 前面的工具步和文字段都已经在管道里，只是执行方可能还没读完。不等就抓到半截：`Stop` 拿到的草稿会是上一段，
- * `toolAfter` 交回的上下文也赶不上这一次调模型。等的是“管道里此刻已有的都读完、没有还在进行的工具步、由它们
- * 触发的 `toolAfter` 都返回了”，最多等 `waitMs`（默认 10 秒，就是核心给每个处理函数的时限），超了照常往下走，
- * 报一条 `cli/hook-wait`。
+ * **`PreInvocation`、`Stop` 先等读取者**：先读完管道里已有的事件，并等正在执行的 `toolAfter` 返回。
+ * agy 按步号输出事件，后台工具步会压住后续事件。主对话还有已放行且未结束的工具步时，`PreInvocation`
+ * 可以继续调模型，避免空等 10 秒。`Stop(fullyIdle: true)` 仍等读取者的活跃工具步归零。
+ * 等待上限为 `waitMs`（默认 10 秒），超时报告 `cli/hook-wait` 后继续。
  *
  * **`fullyIdle`**：只有 `true` 才是这一轮的结尾。还有子智能体、或者转到后台的命令没完时 agy 交 `false`，那不算
- * 结尾：不调 `turnEnd`、交 `{}`，agy 自己会等着，等它们完了再停一次，那次是 `true`。
+ * 结尾：有插话就继续，无插话时 agy 等后台任务回调。主对话先交插话，再在真正收尾时调用 `turnEnd`。
  *
  * **照发标记与定稿**：`mapText` 原样交出模型写的文字，只记下每段（带适配器起的 `tag`）的身份：`stop` 拦下时
  * 把这次判的那段标成草稿，拦下以后只写了照发标记的那段标成 `sentinel`，其余是 `answer`。执行方不换稿、
@@ -28,7 +26,61 @@
  * @module @loveandbeepbrother/dsh-galatea-cli/agy/hooks
  */
 
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { agyTool, executorDenial } from './tools.js'
+
+/** 路径 `candidate` 是否严格位于 `root` 之下（不含 `root` 本身，Windows 忽略盘符和目录大小写）。 */
+function isInsideDir(candidate, root, platform = process.platform) {
+    const a = platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate)
+    const b = platform === 'win32' ? resolve(root).toLowerCase() : resolve(root)
+    const rel = relative(b, a)
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** 用真实路径复核，阻止链接指向授权目录外。 */
+async function isInsideAnyRoot(target, cwd, roots, platform, { canonicalRoots = false } = {}) {
+    if (typeof target !== 'string' || target === '') return false
+    if (!isAbsolute(target) && (typeof cwd !== 'string' || cwd === '')) return false
+    const candidate = isAbsolute(target) ? target : `${cwd}${sep}${target}`
+    const matchedRoots = roots.filter(root => isInsideDir(candidate, root, platform))
+    if (matchedRoots.length === 0) return false
+    const realTarget = await realpath(candidate).catch(() => null)
+    if (realTarget === null) return false
+    for (const root of matchedRoots) {
+        const realRoot = await realpath(root).catch(() => null)
+        if (realRoot === null || (canonicalRoots && realRoot !== root)) continue
+        if (isInsideDir(realTarget, realRoot, platform)) return true
+    }
+    return false
+}
+
+/** 图片授权只匹配真实文件的完整路径。 */
+async function isAllowedExactFile(target, cwd, allowedPaths, platform = process.platform) {
+    if (allowedPaths.size === 0 || typeof target !== 'string' || target === '') return false
+    if (!isAbsolute(target) && (typeof cwd !== 'string' || cwd === '')) return false
+    const candidate = isAbsolute(target) ? target : `${cwd}${sep}${target}`
+    const canonical = await realpath(candidate).catch(() => null)
+    if (canonical === null) return false
+    const matches = platform === 'win32'
+        ? [...allowedPaths].some(path => path.toLowerCase() === canonical.toLowerCase())
+        : allowedPaths.has(canonical)
+    return matches && await stat(canonical).then(info => info.isFile(), () => false)
+}
+
+/**
+ * 放行本会话自己的 agy 运行期只读缓存：
+ * - `<home>/.gemini/antigravity-cli/mcp`（lazy MCP 工具 schema，不含令牌；`mcp_config.json` 在 `.gemini/config/` 不在此列）
+ * - `<home>/.gemini/antigravity-cli/brain`（本会话自己的大输出落盘 `steps/.../output.txt` 与轨迹日志）
+ * 用 realpath 复核，阻止目录穿越和符号链接/联接点逃逸。
+ */
+function isOwnRuntimeRead(target, cwd, home, platform) {
+    if (typeof home !== 'string' || home === '') return false
+    return isInsideAnyRoot(target, cwd, [
+        join(home, '.gemini', 'antigravity-cli', 'mcp'),
+        join(home, '.gemini', 'antigravity-cli', 'brain'),
+    ], platform)
+}
 
 /** 等读取者的默认上限：核心给每个处理函数的时限。 */
 const DEFAULT_WAIT_MS = 10_000
@@ -96,6 +148,8 @@ function deny(reason) {
  * @param deps.report - 经核心报告出口报异常（含子代理写入拒绝）。
  * @param deps.subagentAllowed - 核心的工具查询，按框架登记的工具名判断。
  * @param deps.subagentWriteDenied - 执行方实例持有的首次拒绝去重集合，跨轮共享。
+ * @param deps.allowedSkillRoots - 本轮授权的真实 skill 目录列表，或返回该列表的函数。
+ * @param deps.allowedImagePaths - 返回本会话本轮可读的图片附件真实路径集合。
  * @param deps.failed - 核心的 `core.hooks.failed`，统一报告钩子外围异常。
  * @param deps.sentinel - 照发标记；这里只标记段身份，不改写原文或判断是否允许照发。
  * @param deps.waitMs - 等读取者的上限，默认 10 秒。
@@ -119,6 +173,8 @@ export function createTurnHooks(deps) {
     let ended = false
     /** 拦下以后调的工具，交给 `turnSettled` 的那一份。 */
     const toolCalls = []
+    /** 主对话已放行且尚未结束的工具步号。 */
+    const runningTools = new Set()
     /** 还在返回路上的 `toolAfter`：等读取者时要等它们都回来。 */
     const pendingTools = new Set()
     /** 主对话每一次调模型的用量，按先后：`{ stepIndex, usage }`（`usage` 是 agy 的原字段）。 */
@@ -159,15 +215,16 @@ export function createTurnHooks(deps) {
     }
 
     /**
-     * 等读取者：主对话没有还在进行的工具步，由它们触发的 `toolAfter` 也都返回了。
+     * 读完当前管道里的事件，等正在执行的 `toolAfter` 返回和读取者的活跃工具步归零。
+     * `allowBackground` 允许 `PreInvocation` 在还有已放行且未结束的工具步时继续。
      * 最多等 `waitMs`，超了照常往下走，报一条 `cli/hook-wait`。
      */
-    async function settleReader() {
+    async function settleReader({ allowBackground = false } = {}) {
         const started = Date.now()
         await drain()
         for (;;) {
             const snapshot = deps.reader.snapshot()
-            if (snapshot.activeTools === 0 && pendingTools.size === 0) return
+            if (pendingTools.size === 0 && (snapshot.activeTools === 0 || (allowBackground && runningTools.size > 0))) return
             const waited = Date.now() - started
             if (waited >= waitMs) {
                 report('cli/hook-wait', {
@@ -243,6 +300,16 @@ export function createTurnHooks(deps) {
             }
             return { decision: 'allow' }
         }
+        // 会话自己的 agy 缓存和明确授权的 skill 目录可直接读取。
+        if (tool.kind === 'read') {
+            const cwd = cwdOf(input)
+            if (await isOwnRuntimeRead(tool.target, cwd, deps.home, deps.platform)) return { decision: 'allow' }
+            const images = deps.allowedImagePaths?.()
+            if (images && await isAllowedExactFile(tool.target, cwd, images, deps.platform)) return { decision: 'allow' }
+            const { allowedSkillRoots = [] } = deps
+            const roots = typeof allowedSkillRoots === 'function' ? allowedSkillRoots() : allowedSkillRoots
+            if (await isInsideAnyRoot(tool.target, cwd, roots, deps.platform, { canonicalRoots: true })) return { decision: 'allow' }
+        }
         let value
         try {
             value = await deps.run('toolBefore', { sessionId, executor: 'cli', tool, cwd: cwdOf(input), subagent })
@@ -254,11 +321,15 @@ export function createTurnHooks(deps) {
     }
 
     /**
-     * 工具调用之后（`PostToolUse`）：只处理子智能体的调用。主对话的不从这里走，结果和上下文由 `toolDone` 补上。
+     * 工具调用之后（`PostToolUse`）：主对话移除进行中的步号，结果和上下文由 `toolDone` 补上。
+     * 子智能体在这里调用 `toolAfter`。
      * agy 的 `PostToolUse` 交不回内容，一律交 `{}`。
      */
     async function postToolUse(input, isMain) {
-        if (isMain) return {}
+        if (isMain) {
+            if (Number.isInteger(input.stepIdx)) runningTools.delete(input.stepIdx)
+            return {}
+        }
         const tool = agyTool(input.toolCall?.name, input.toolCall?.args, { id: `${input.conversationId}:${input.stepIdx}` })
         if (tool === null) return {}
         const error = input.error
@@ -281,13 +352,19 @@ export function createTurnHooks(deps) {
 
     /**
      * 每次调模型之前（`PreInvocation`）：把 `toolAfter` 存下的上下文作为 `systemMessage` 交出去。
-     * 主对话的交之前先等读取者；子智能体的不等。
+     * 主对话先等读取者和已开始的 `toolAfter`，允许后台工具步继续运行。
      */
     async function preInvocation(input, isMain) {
-        if (isMain) await settleReader()
+        if (isMain) {
+            deps.waitingBackground?.(false)
+            await settleReader({ allowBackground: true })
+        }
+        const steer = isMain ? await deps.takeSteer?.() : undefined
         const context = takeContext(input.conversationId)
-        if (context === undefined) return {}
-        return { injectSteps: [{ systemMessage: { systemMessage: context } }] }
+        const systemMessage = [context, steer?.text].filter(Boolean).join('\n\n')
+        if (systemMessage === '') return {}
+        const result = { injectSteps: [{ systemMessage: { systemMessage } }] }
+        return steer === undefined ? result : { result, steerAck: steer.ackId }
     }
 
     /**
@@ -297,11 +374,19 @@ export function createTurnHooks(deps) {
         if (!isMain) return {}
         if (input.terminationReason !== 'NO_TOOL_CALL') return {}
         if (input.error) return {}
-        // 还有子智能体或转到后台的命令没完：这不是这一轮的结尾，agy 自己会等，等它们完了再停一次。
-        if (input.fullyIdle !== true) return {}
         if (ended) return {}
-        await settleReader()
+        if (input.fullyIdle === true) await settleReader()
+        else if (input.fullyIdle !== false) return {}
         if (ended) return {}
+        const steer = await deps.takeSteer?.()
+        if (steer !== undefined) {
+            deps.waitingBackground?.(false)
+            return { result: { decision: 'continue', reason: steer.text }, steerAck: steer.ackId }
+        }
+        if (input.fullyIdle === false) {
+            deps.waitingBackground?.(true)
+            return {}
+        }
         const draft = deps.reader.snapshot().segments.at(-1)?.text ?? ''
         let result
         try {
@@ -316,6 +401,7 @@ export function createTurnHooks(deps) {
             if (result.reply !== undefined && result.reply !== null) reply = { ...result.reply }
             // 没拦过时核心交空对象，也已经结束；不能只靠 reply 是否存在来关掉入口。
             ended = true
+            deps.closeSteer?.()
             return {}
         }
         const previousAtStepIndex = blocks.at(-1)?.atStepIndex
@@ -386,7 +472,12 @@ export function createTurnHooks(deps) {
             main = mainId()
         }
         const isMain = main !== null && hook.conversationId === main
-        if (event === 'PreToolUse') return preToolUse(hook, !isMain)
+        if (event === 'PreToolUse') {
+            if (isMain) deps.waitingBackground?.(false)
+            const res = await preToolUse(hook, !isMain)
+            if (isMain && res?.decision === 'allow' && Number.isInteger(hook.stepIdx)) runningTools.add(hook.stepIdx)
+            return res
+        }
         if (event === 'PostToolUse') return postToolUse(hook, isMain)
         if (event === 'PreInvocation') return preInvocation(hook, isMain)
         if (event === 'Stop') return stop(hook, isMain)
@@ -394,15 +485,21 @@ export function createTurnHooks(deps) {
     }
 
     /**
-     * 主对话一个工具步结束（事件流驱动）：交 `toolAfter`。记进进行中的集合，等读取者时要等它返回。
+     * 主对话一个工具步结束（事件流驱动）：移除进行中的步号，交 `toolAfter`，并记录待返回的调用。
      * @param step - 读取者 `onToolDone` 交回的 `{ stepIndex, name, parameters, output, error }`。
      * @returns 这个 `toolAfter` 做完的 Promise（出错也在里面处理，不往外抛）。
      */
     function toolDone(step) {
+        if (Number.isInteger(step?.stepIndex)) runningTools.delete(step.stepIndex)
         const done = afterMainTool(step)
         pendingTools.add(done)
         done.then(() => pendingTools.delete(done), () => pendingTools.delete(done))
         return done
+    }
+
+    /** 主对话的子智能体步结束（事件流驱动）：移除进行中的步号。 */
+    function subagentDone(step) {
+        if (Number.isInteger(step?.stepIndex)) runningTools.delete(step.stepIndex)
     }
 
     /**
@@ -471,6 +568,7 @@ export function createTurnHooks(deps) {
     return Object.freeze({
         handle,
         toolDone,
+        subagentDone,
         noteModelCall,
         mapText,
         record,

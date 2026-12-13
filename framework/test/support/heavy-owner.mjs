@@ -2,11 +2,11 @@
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHeavyWork } from '../../executor/heavy-work.js'
-import { fakeMemoryHelper } from './heavy-fixture.mjs'
+import { auditFriendlyStartProcess, fakeMemoryHelper } from './heavy-fixture.mjs'
 
 const [home, label, mb] = process.argv.slice(2)
 const marker = suffix => join(home, `${label}.${suffix}`)
-const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home) })
+const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), startProcess: auditFriendlyStartProcess })
 const timer = setInterval(() => {
     if (!existsSync(marker('freeze'))) return
     writeFileSync(marker('frozen'), '')

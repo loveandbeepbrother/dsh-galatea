@@ -30,6 +30,7 @@ Galatea 的 Agent SDK 执行方：经官方的 Claude Agent SDK 把本机的 Cla
 - 轮中插话已经经 `PostToolUse` 交过时，后续只消费这批输入的空步骤声明为 `input-consumed`，不再次调用模型。核心按声明保留这一轮已有的回答；缓存重放也交出同一身份。模型真正给的空回答仍按原规则处理，多段回答仍只取最后一段。
 - Claude Code 自己开的一轮（后台任务有了结果等），回复先存下，再在 DSH 会话里开一轮取回。
 - 进程空闲 `idleMinutes` 分钟后关掉，下一轮按绑定续上；还有后台任务在跑时按 `backgroundHours` 计。
+- 框架的 `memoryGuard` 到回收线时也会请执行方收空闲子进程。执行方同时确认没有正在运行的轮、待发请求或后台任务。框架默认只向中枢报告候选；启用真停后，被收的会话在下一轮按原绑定续上。
 - 额度用完：从 Claude Code 的结构化信号认出，不让 DSH 重试；这段时间的输入都留在 DSH，额度恢复后按中枢优先、一次一个地唤醒有积压的会话。
 - 账号用不了：订阅付款逾期、账号被暂停、登录失效这类，同样从结构化信号认出，只认 SDK 报的错误码（`authentication_failed`、`oauth_org_not_allowed`、`account_on_hold`、`verification_required`、`billing_error`、`cloud_credential_error`），不看报错文字。和额度用完一样关上闸门、让 DSH 不重试，这段时间的输入都留着，等号好了按顺序唤醒；不同的是账号的问题不会到点自己好，没有恢复时间，也就没有到点自动打开的计时器，只在 `probeMinutes` 到点时用被拒的模型发一次最小请求探一下（不查用量，用量说明不了号能不能接请求），探到能用就恢复并唤醒。关上和恢复都经框架核心报 `agent-sdk/account-unavailable`。
 - 上下文大了：由会话自己决定换新对话（框架的交接）。Claude Code 换新对话以后，框架在 DSH 记录里也落一个交接边界，DSH 里还是同一个会话。
@@ -50,6 +51,7 @@ Galatea 的 Agent SDK 执行方：经官方的 Claude Agent SDK 把本机的 Cla
 | `defaultCwd` | 用户主目录 | 会话没有工作目录时用的目录 |
 | `env` | 无 | Claude Code 进程的环境，叠在去掉凭据的 Host 环境之上：账号目录、代理等 |
 | `permissionMode` | `auto` | Claude Code 的权限模式 |
+| `shortCacheRoles` | `['background', 'own-time', 'tidy']` | 仅为列表中的会话角色设置 `promptCacheTtl: '5m'`，其余角色沿用 SDK 默认 |
 | `models` | Opus、Sonnet | 模型菜单里的条目 |
 
 推理强度不在这里配：按场景由框架核心定（`core.effort`，见框架的 `effort` 配置和 team、项目任务各自的声明），执行方每一轮前按会话取，变了就现改，不用重开进程。

@@ -8,6 +8,7 @@
  * - `POST rule`：按用户看到的版次追加批准、不批、拍板、要补材料或暂缓。之后发群通知。
  * - `GET  member?team=&member=`：一个成员的对话（它会话里的消息）、在不在跑、存着没交的话、额度。
  * - `POST say`：用户直接对一个成员说话，走上游的用户入口交进它的会话；回复留在会话里，不去群和手机。
+ * - `GET file`、`GET dir`、`POST file-open`：查看团队路径下的本机原件。
  *
  * @module @loveandbeepbrother/dsh-galatea-team/routes
  */
@@ -17,9 +18,16 @@ import { LedgerError } from './ledger.js'
 
 export const ROUTE_PREFIX = '/api/galatea-team'
 
+export class OriginalRouteError extends Error {
+    constructor(status, message) {
+        super(message)
+        this.status = status
+    }
+}
+
 /**
  * @param connection - 上游 Connection（只读 `fetch.register`）。
- * @param api - `{ state(team), post(body), rule(body) }`，出错抛 Error，消息给页面看。
+ * @param api - 面板的各路由处理器，出错消息给页面看。
  * @returns 撤销函数。
  */
 export function registerTeamRoutes(connection, api) {
@@ -33,20 +41,38 @@ export function registerTeamRoutes(connection, api) {
     }
     const guard = run => async (request) => {
         try {
-            return json(200, await run(request))
+            const result = await run(request)
+            return result instanceof Response ? result : json(200, result)
         } catch (error) {
             if (error instanceof LedgerError && error.detail?.latest !== undefined) {
                 return json(409, { error: describeError(error), latest: error.detail.latest })
             }
-            return json(400, { error: describeError(error) })
+            return json(error instanceof OriginalRouteError ? error.status : 400, { error: describeError(error) })
         }
+    }
+    const original = (name, read) => guard(async (request) => {
+        if (typeof api[name] !== 'function') throw new OriginalRouteError(404, '原件接口不可用')
+        return api[name](await read(request), request.signal)
+    })
+    const originalQuery = (request) => {
+        const params = new URL(request.url).searchParams
+        return { team: params.get('team'), path: params.get('path') }
     }
     const routes = [
         { path: `${ROUTE_PREFIX}/state`, method: 'GET', fetch: guard(request => api.state(new URL(request.url).searchParams.get('team'))) },
+        { path: `${ROUTE_PREFIX}/pause`, method: 'POST', fetch: guard(async request => {
+            const { paused, reason } = await readJson(request) ?? {}
+            if (typeof paused !== 'boolean') throw new LedgerError('paused 必须是布尔值')
+            if (reason !== undefined && typeof reason !== 'string') throw new LedgerError('reason 必须是字符串')
+            return api.pause({ paused, reason })
+        }) },
         { path: `${ROUTE_PREFIX}/post`, method: 'POST', fetch: guard(async request => api.post(await readJson(request) ?? {})) },
         { path: `${ROUTE_PREFIX}/rule`, method: 'POST', fetch: guard(async request => api.rule(await readJson(request) ?? {})) },
         { path: `${ROUTE_PREFIX}/member`, method: 'GET', fetch: guard((request) => { const params = new URL(request.url).searchParams; return api.member({ team: params.get('team'), member: params.get('member'), limit: params.get('limit') ?? 80 }) }) },
         { path: `${ROUTE_PREFIX}/say`, method: 'POST', fetch: guard(async request => api.say(await readJson(request) ?? {})) },
+        { path: `${ROUTE_PREFIX}/file`, method: 'GET', fetch: original('file', originalQuery) },
+        { path: `${ROUTE_PREFIX}/dir`, method: 'GET', fetch: original('dir', originalQuery) },
+        { path: `${ROUTE_PREFIX}/file-open`, method: 'POST', fetch: original('fileOpen', async request => await readJson(request) ?? {}) },
     ]
     const disposers = routes.map(route => connection.fetch.register({ path: route.path, methods: [route.method], requestBody: 'buffered', fetch: route.fetch }))
     return () => {

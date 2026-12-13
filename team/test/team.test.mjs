@@ -6,16 +6,54 @@
 import { test } from 'node:test'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { Config, apply, createLedger, isInside, startOfDayBeijing, wakeText } from '../index.js'
 import * as TeamModule from '../index.js'
 import { createPrompt } from '../../framework/core/prompt.js'
-import { makeHarness } from '../../framework/test/harness.mjs'
+import { makeHarness, memoryPressure, textReply, waitFor } from '../../framework/test/harness.mjs'
 import { worktreeWriters } from '@loveandbeepbrother/dsh-galatea/executor'
 
 import { harness, memoryTables, settle, until, DEMO, ROSTER, demoTeam, WORK_ROOT } from './team-harness.mjs'
+
+test('团队文档大小巡检从名册解析制作人和成员，仓库暂不可读时保留文件状态', async t => {
+    const parent = await mkdtemp(join(tmpdir(), 'development_fake_team_size-'))
+    t.after(() => rm(parent, { recursive: true, force: true }))
+    const repo = join(parent, 'repo')
+    await mkdir(repo)
+    const h = await demoTeam({ sizeLimits: { limits: { 'team.agents': 2 } } })
+    const sizes = h.ctx.core.sizeLimits
+    t.after(async () => {
+        await h.dispose()
+        assert.equal((await sizes.scan()).unreadableKeys.size, 0)
+    })
+    const ledger = createLedger(h.tables)
+    await ledger.setRepo('demo', { path: repo, main: 'main', test: null, worktrees: join(parent, 'worktrees') }, 'hub')
+    const agents = join(repo, 'AGENTS.md')
+    const claude = join(repo, 'CLAUDE.md')
+    await writeFile(agents, '三字长')
+    await writeFile(claude, '同样长')
+
+    const team = h.provided.team
+    assert.equal(team.producerSessionOf('demo'), 'ses-prod')
+    assert.equal(team.memberSessionOf('demo', 'code'), 'ses-code')
+    assert.equal(team.memberSessionOf('demo', 'review'), null)
+    assert.equal(team.producerSessionOf('unknown'), null)
+    const initial = await sizes.scan()
+    assert.deepEqual(initial.exceeded.map(({ path, ownerSessionId }) => [path, ownerSessionId]), [[agents, 'ses-prod'], [claude, 'ses-prod']])
+    h.unbind('ses-prod')
+    assert.deepEqual((await sizes.scan()).exceeded.map(item => item.ownerSessionId), [null, null])
+    await rm(claude)
+    assert.equal((await sizes.scan()).okKeys.has(initial.exceeded[1].fileKey), true)
+    await rm(agents)
+    await rmdir(repo)
+    const unavailable = await sizes.scan()
+    assert.equal(unavailable.okKeys.size, 0)
+    assert.equal(unavailable.unreadableKeys.has(initial.exceeded[0].fileKey), true)
+    assert.equal(await sizes.statusOfUnseen(join(repo, 'previous.md'), unavailable), 'unreadable')
+})
 
 test('team 成员轮次与工作树补权双向拦截，结束后解除', async t => {
     const parent = await mkdtemp(join(tmpdir(), 'development_fake_member-'))
@@ -25,6 +63,7 @@ test('team 成员轮次与工作树补权双向拦截，结束后解除', async 
     const ledger = createLedger(h.tables)
     await ledger.setRoster('demo', { code: { kind: 'lead', runner: 'native' } }, 'hub')
     await ledger.setRepo('demo', { path: join(parent, '..', 'development_fake_repo'), main: 'main', test: null, worktrees: parent }, 'hub')
+    await until(() => h.admission() !== null)
     const writers = worktreeWriters(h.ctx.core)
     const finish = writers.begin(parent, 'team 工作树补权', { exclusive: true })
     try { assert.match(h.admission().beforeActive('ses-code'), /team 工作树补权/) }
@@ -45,6 +84,7 @@ test('实际原生成员与同目录普通写入者双向互斥，不按名册�
     const ledger = createLedger(h.tables)
     await ledger.setRoster('demo', { code: { kind: 'lead', runner: 'agent-sdk' } }, 'hub')
     await ledger.setRepo('demo', { path: join(parent, '..', 'development_fake_repo'), main: 'main', test: null, worktrees: parent }, 'hub')
+    await until(() => h.admission() !== null)
     const writers = worktreeWriters(h.ctx.core)
     const finish = writers.begin(cwd, 'development_fake_plain')
     try {
@@ -60,17 +100,221 @@ test('实际原生成员与同目录普通写入者双向互斥，不按名册�
     writers.begin(cwd, 'development_fake_plain')()
 })
 
-test('正式准入：人的输入只看额度，其它输入依次检查小时轮数、active 并发和额度', async () => {
+const CLAUDE = { provider: 'agent-sdk', model: 'opus' }
+const CODEX = { provider: 'openai-codex', model: 'gpt-6-luna' }
+
+function gateModels(h, selections, optional = {}) {
+    const required = {
+        runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true,
+        usage: () => null, newConversation: () => ({ scheduled: false, reason: 'test' }),
+    }
+    h.registry.register({ id: 'agent-sdk', handles: selection => selection.provider === 'agent-sdk', required, optional: optional['agent-sdk'] })
+    h.registry.register({ id: 'native', handles: () => true, required, optional: optional.native }, { native: true })
+    for (const [id, selection] of Object.entries(selections)) h.selections.set(id, selection)
+}
+
+function pauseReports(h) {
+    // 这个替身不提供资源能力或默认模型，相关既有诊断与暂停无关。
+    return h.reports.filter(report => !['core/executor-unknown', 'team/no-resource-guard'].includes(report.kind))
+}
+
+test('正式准入：额度优先，人的输入跳过小时轮数和 Claude 并发', async () => {
     const h = await demoTeam({ config: { maxTurnsPerHour: 0, maxRunning: 1 }, quota: { windows: { five_hour: { utilization: 0.8 } } } })
     const admit = h.admission().admit
     assert.deepEqual(await admit('ses-code', { inputs: [{ sourceKind: 'ui', speaker: { kind: 'user' } }] }), { wait: 'five_hour 额度到了 70%' })
-    assert.deepEqual(await admit('ses-code', { inputs: [{ sourceKind: 'team-message', speaker: { kind: 'session', sessionId: 'ses-prod' } }] }), { wait: '这一小时已经开了 0 轮' })
+    assert.deepEqual(await admit('ses-code', { inputs: [{ sourceKind: 'team-message', speaker: { kind: 'session', sessionId: 'ses-prod' } }] }), { wait: 'five_hour 额度到了 70%' })
     const free = await demoTeam({ config: { maxRunning: 1 }, quota: null })
+    gateModels(free, { 'ses-prod': CLAUDE, 'ses-art': CLAUDE, 'ses-code': CODEX })
+    const inputs = [{ sourceKind: 'team-message', speaker: { kind: 'program', plugin: 'team' } }]
     free.status('ses-prod', 'running')
-    assert.deepEqual(await free.admission().admit('ses-code', { inputs: [{ sourceKind: 'team-message', speaker: { kind: 'program', plugin: 'team' } }] }), { wait: '已经有 1 个成员在跑' })
+    assert.deepEqual(await free.admission().admit('ses-art', { inputs }), { wait: '已经有 1 个 Claude 成员在跑' })
+    assert.deepEqual(await free.admission().admit('ses-art', { inputs: [{ speaker: { kind: 'user' } }] }), { ok: true })
     free.status('ses-prod', 'idle')
     free.status('ses-code', 'running')
-    assert.deepEqual(await free.admission().admit('ses-art', { inputs: [{ sourceKind: 'team-message', speaker: { kind: 'program', plugin: 'team' } }] }), { wait: '已经有 1 个成员在跑' }, 'native 成员同样占并发名额')
+    assert.deepEqual(await free.admission().admit('ses-art', { inputs }), { ok: true }, 'openai-codex 成员在跑时仍有 Claude 名额')
+})
+
+test('Steam 暂停拦住非人类新轮，保留人类准入，退出冷却后按合并时间放行', async t => {
+    let appId = 321
+    const h = await demoTeam({
+        readSteamAppId: async () => ({ ok: true, appId }),
+        config: { gamePause: { pollSeconds: 5, cooldownSeconds: 3 } },
+        quota: sessionId => sessionId === 'ses-watch' ? { windows: { five_hour: { utilization: 0.9 } } } : null,
+    })
+    t.after(() => h.dispose())
+    const game = '用户在玩游戏'
+    const cooldown = '用户在玩游戏（刚退出，冷却缓冲中）'
+    const quota = 'five_hour 额度到了 70%'
+    const automated = [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
+    const { admit } = h.admission()
+    const list = async () => (await h.call('team_list', {}))[0]
+    assert.deepEqual((await list()).pause, { paused: true, source: 'steam', reason: game, appId, cooldownUntil: null })
+    assert.deepEqual(await admit('ses-art', { turn: 4, inputs: automated }), { wait: game })
+    assert.deepEqual(await admit('ses-watch', { turn: 5, inputs: automated }), { wait: quota })
+    for (const kind of ['user', 'party']) {
+        assert.deepEqual(await admit('ses-code', { inputs: [...automated, { speaker: { kind } }] }), { ok: true })
+        assert.deepEqual(await admit('ses-watch', { turn: 5, inputs: [{ speaker: { kind } }] }), { wait: quota })
+    }
+    h.waitingRecords.push(
+        { sessionId: 'ses-art', cause: 'wait', reason: game, firstAt: 999_999, lastAt: 999_999, blockedTurn: 4 },
+        { sessionId: 'ses-watch', cause: 'wait', reason: quota, firstAt: 999_999, lastAt: 999_999, blockedTurn: 5 },
+    )
+    h.as('ses-prod')
+    await h.call('team_post', { to: ['code', 'watch'], text: '第一项开发输入' })
+    h.advance(1)
+    await h.call('team_post', { to: ['art'], text: '第二项开发输入' })
+    assert.deepEqual(Object.fromEntries((await list()).queued.map(row => [row.member, row.reason])), { code: game, watch: quota, art: game })
+    assert.deepEqual(h.deliveries, [])
+    h.as('hub-1')
+    await h.call('team_pause', { action: 'pause' })
+    const resume = await h.call('team_pause', { action: 'resume' })
+    assert.equal(resume.manual.paused, false)
+    assert.equal(resume.source, 'steam')
+
+    appId = 0
+    h.advance(11_000)
+    assert.deepEqual(await admit('ses-code', { inputs: automated }), { wait: cooldown })
+    const cooling = await list()
+    assert.equal(cooling.pause.source, 'steam-cooldown')
+    assert.deepEqual(Object.fromEntries(cooling.queued.map(row => [row.member, row.reason])), { code: cooldown, watch: quota, art: cooldown })
+    assert.deepEqual(Object.fromEntries(cooling.admissionWaiting.map(row => [row.member, row.reason])), { art: cooldown, watch: quota })
+    const panel = (await h.page('GET', 'state?team=demo')).body
+    assert.deepEqual(panel.pause, cooling.pause)
+    assert.equal(panel.members.art.admissionWaiting[0].reason, cooldown)
+    assert.equal(panel.members.art.queued.reason, cooldown)
+    assert.equal(panel.members.watch.admissionWaiting[0].reason, quota)
+    assert.equal(panel.members.watch.queued.reason, quota)
+
+    appId = 456
+    h.advance(3_000)
+    assert.deepEqual(await admit('ses-code', { inputs: automated }), { wait: game })
+    assert.deepEqual((await list()).pause, { paused: true, source: 'steam', reason: game, appId, cooldownUntil: null })
+    assert.deepEqual(h.deliveries, [])
+
+    appId = 0
+    h.advance(11_000)
+    assert.deepEqual(await admit('ses-code', { inputs: automated }), { wait: cooldown })
+    h.advance(3_000)
+    assert.deepEqual(await admit('ses-code', { inputs: automated }), { ok: true })
+    await until(() => h.deliveries.length >= 2)
+    assert.deepEqual(h.deliveries.map(row => row.to), ['ses-art', 'ses-code'])
+    assert.match(h.deliveries[0].text, /第二项开发输入/)
+    assert.match(h.deliveries[1].text, /第一项开发输入/)
+    assert.deepEqual((await list()).queued.map(row => row.member), ['watch'])
+    assert.deepEqual((await h.page('GET', 'state?team=demo')).body.messages.map(row => row.text).sort(), ['第一项开发输入', '第二项开发输入'])
+    assert.deepEqual(h.prompts, [])
+    assert.deepEqual(pauseReports(h), [])
+})
+
+test('重启后暂停中只重判未知的核心等待，保留同成员的账本消息', async t => {
+    const before = await demoTeam()
+    t.after(() => before.dispose())
+    before.as('hub-1')
+    const { allow } = before.tools.get('team_pause').meta
+    assert.equal(allow({ kind: 'session', role: 'hub', sessionId: 'hub-1' }), true)
+    assert.equal(allow({ kind: 'session', role: 'team', sessionId: 'ses-prod' }), false)
+    const pause = await before.call('team_pause', { action: 'pause', reason: '专注' })
+    assert.equal(pause.manual.by, 'hub')
+    before.as('ses-prod')
+    await before.call('team_post', { to: ['code', 'art'], text: '保留的非人类账本输入' })
+
+    const h = harness({ sessions: DEMO, tables: before.tables, install: false })
+    t.after(() => h.dispose())
+    h.waitingRecords.push(
+        { sessionId: 'ses-code', cause: 'wait', reason: pause.reason, firstAt: 5, lastAt: 5, blockedTurn: 8 },
+        { sessionId: 'ses-art', cause: 'wait', reason: pause.reason, firstAt: 7, lastAt: 7, blockedTurn: 9 },
+    )
+    const rematched = []
+    h.setWakeResult(async sessionId => {
+        const index = h.waitingRecords.findIndex(row => row.sessionId === sessionId)
+        const { blockedTurn } = h.waitingRecords[index]
+        const inputs = [{ speaker: { kind: sessionId === 'ses-code' ? 'user' : 'program' } }]
+        const decision = await h.admission().admit(sessionId, { turn: blockedTurn, inputs })
+        if (decision.ok) h.waitingRecords.splice(index, 1)
+        rematched.push(decision)
+        return { status: decision.ok ? 'delivered' : 'held' }
+    })
+    h.mount()
+    assert.deepEqual(await h.call('team_pause', { action: 'status' }), pause)
+    await until(() => rematched.length === 2)
+    assert.deepEqual(h.wakeCalls, ['ses-code', 'ses-art'])
+    assert.deepEqual(rematched, [{ ok: true }, { wait: '手动暂停：专注' }])
+    await h.drain.end()
+    await settle()
+    assert.deepEqual(h.wakeCalls, ['ses-code', 'ses-art'])
+    assert.deepEqual(h.deliveries, [])
+    assert.deepEqual((await h.call('team_list', {}))[0].queued.map(row => row.member).sort(), ['art', 'code'])
+    assert.equal((await h.call('team_pause', { action: 'resume' })).paused, false)
+    await until(() => h.deliveries.length === 2)
+    assert.deepEqual(h.deliveries.map(row => row.to), ['ses-art', 'ses-code'])
+    assert.deepEqual(h.prompts, [])
+    assert.deepEqual(pauseReports(h), [])
+})
+
+test('面板暂停路由校验输入并持久写入 UI 手动状态，恢复后仍保留 Steam 暂停', async t => {
+    const h = await demoTeam({ readSteamAppId: async () => ({ ok: true, appId: 321 }) })
+    t.after(() => h.dispose())
+    const steam = { paused: true, source: 'steam', reason: '用户在玩游戏', appId: 321, cooldownUntil: null }
+    const status = async () => (await h.page('GET', 'state?team=demo')).body.pause
+    assert.deepEqual(await status(), steam)
+    assert.equal((await h.page('POST', 'pause', { paused: 'false' })).status, 400)
+    assert.equal((await h.page('POST', 'pause', { paused: true, reason: 123 })).status, 400)
+    assert.deepEqual(await status(), steam)
+    const paused = await h.page('POST', 'pause', { paused: true, reason: '专注' })
+    assert.equal(paused.status, 200)
+    assert.equal(paused.body.manual.by, 'ui')
+    assert.equal(paused.body.manual.reason, '专注')
+    assert.deepEqual(await status(), { ...steam, source: 'manual', reason: '手动暂停：专注' })
+    assert.deepEqual(h.tables('control').get('pause'), paused.body.manual)
+    const resumed = await h.page('POST', 'pause', { paused: false })
+    assert.equal(resumed.status, 200)
+    assert.equal(resumed.body.manual.paused, false)
+    assert.deepEqual(await status(), steam)
+    assert.deepEqual(h.deliveries, [])
+    assert.deepEqual(h.prompts, [])
+    assert.deepEqual(pauseReports(h), [])
+})
+
+test('队首账本消息已读或重复投递时，仍先叫醒该成员的核心等待', async t => {
+    for (const scenario of ['已读', '重复投递']) {
+        await t.test(scenario, async t => {
+            const calls = []
+            const h = await demoTeam({ deliverResult: sessionId => {
+                calls.push(`投递 ${sessionId}`)
+                return { status: sessionId === 'ses-code' ? 'duplicate' : 'delivered' }
+            } })
+            t.after(() => h.dispose())
+            await h.call('team_pause', { action: 'pause' })
+            const turn = 8
+            const inputs = [{ speaker: { kind: 'program', plugin: 'development_fake' } }]
+            const decision = await h.admission().admit('ses-code', { turn, inputs })
+            h.waitingRecords.push({
+                sessionId: 'ses-code', cause: 'wait', reason: decision.wait, firstAt: 10, lastAt: 10, blockedTurn: turn,
+            })
+            h.setWakeResult(sessionId => {
+                calls.push(`唤醒 ${sessionId}`)
+                h.waitingRecords.shift()
+                return { status: 'delivered' }
+            })
+            h.as('ses-prod')
+            await h.call('team_post', { to: ['art'], text: '较早排入账本' })
+            h.advance(1)
+            await h.call('team_post', { to: ['code'], text: '已有更早的核心等待' })
+            if (scenario === '已读') {
+                h.as('ses-code')
+                await h.call('team_read', {})
+            }
+            h.as('hub-1')
+            const expected = scenario === '已读'
+                ? ['唤醒 ses-code', '投递 ses-art']
+                : ['投递 ses-code', '唤醒 ses-code', '投递 ses-art']
+            await h.call('team_pause', { action: 'resume' })
+            await until(() => h.deliveries.some(row => row.to === 'ses-art'))
+            assert.deepEqual(calls, expected)
+            assert.deepEqual(h.wakeCalls, ['ses-code'])
+            await until(() => h.tables('queue').entries().length === 0)
+        })
+    }
 })
 
 test('D01：正式 admit 只读，放行与拒绝均不写账、不计轮、不投递或占预判名额', async t => {
@@ -86,6 +330,7 @@ test('D01：正式 admit 只读，放行与拒绝均不写账、不计轮、不�
     }
     const h = await demoTeam({ tables, config: { maxTurnsPerHour: 2, maxRunning: 1 } })
     t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE, 'ses-art': CLAUDE })
     h.admission().admitted('ses-code')
     await settle()
     const names = ['rosters', 'messages', 'board', 'approvals', 'states', 'meta', 'queue', 'directs']
@@ -96,7 +341,7 @@ test('D01：正式 admit 只读，放行与拒绝均不写账、不计轮、不�
     const inputs = [{ sourceKind: 'team-message', speaker: { kind: 'program', plugin: 'development_fake' } }]
     for (let index = 0; index < 3; index += 1) assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { ok: true }, '反复放行不会把已有的一轮计数加到上限')
     h.status('ses-prod', 'running')
-    assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '已经有 1 个成员在跑' })
+    assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '已经有 1 个 Claude 成员在跑' })
     h.status('ses-prod', 'idle')
     h.setQuota({ state: 'limited' })
     assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '额度受限' })
@@ -113,23 +358,28 @@ test('D01：正式 admit 只读，放行与拒绝均不写账、不计轮、不�
     assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '这一小时已经开了 2 轮' }, '只有显式 admitted 才把 live 轮数从一加到二')
 })
 
-test('D06：maxRunning 默认二且忽略旧配置，按 team 覆盖新的全局上限', async t => {
+test('D06：maxRunning 的 Claude 并发默认二且忽略旧配置，按 team 覆盖全局上限', async t => {
     const inputs = [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
     const defaults = new Config({ maxRunningAgentSdk: 0, gatedRunners: ['agent-sdk'] })
     assert.equal(defaults.maxRunning, 2)
     const h = await demoTeam({ config: { maxRunningAgentSdk: 0, gatedRunners: ['agent-sdk'] } })
     t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE, 'ses-art': CLAUDE, 'ses-watch': CODEX })
     h.status('ses-prod', 'running')
     assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { ok: true }, '旧 maxRunningAgentSdk=0 不生效，默认二仍有一个位置')
     h.status('ses-art', 'running')
-    assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '已经有 2 个成员在跑' }, '默认二确实限制所有执行方')
+    assert.deepEqual(await h.admission().admit('ses-code', { inputs }), { wait: '已经有 2 个 Claude 成员在跑' })
     h.setQuota({ state: 'limited' })
-    assert.deepEqual(await h.admission().admit('ses-code', { inputs: [{ speaker: { kind: 'user' } }] }), { wait: '额度受限' }, '旧 gatedRunners 不会让 native 成员免查额度')
+    assert.deepEqual(await h.admission().admit('ses-watch', { inputs }), { wait: '额度受限' }, 'native 成员照常查额度')
 
     const overridden = await demoTeam({ config: { maxRunning: 3, maxRunningByTeam: { demo: 1 }, maxRunningAgentSdk: 0 } })
     t.after(() => overridden.dispose())
+    gateModels(overridden, {
+        'ses-prod': CLAUDE, 'ses-code': CLAUDE,
+        'other-prod': CLAUDE, 'other-code': CLAUDE, 'other-art': CLAUDE, 'other-watch': CLAUDE,
+    })
     overridden.status('ses-prod', 'running')
-    assert.deepEqual(await overridden.admission().admit('ses-code', { inputs }), { wait: '已经有 1 个成员在跑' }, 'demo 的覆盖一优先于全局三')
+    assert.deepEqual(await overridden.admission().admit('ses-code', { inputs }), { wait: '已经有 1 个 Claude 成员在跑' }, 'demo 的覆盖一优先于全局三')
     overridden.as('hub-1')
     await overridden.call('team_roster_set', { team: 'other', members: ROSTER })
     for (const member of ['prod', 'code', 'art', 'watch']) overridden.bind(`other-${member}`, 'other', member)
@@ -137,7 +387,51 @@ test('D06：maxRunning 默认二且忽略旧配置，按 team 覆盖新的全局
     overridden.status('other-art', 'running')
     assert.deepEqual(await overridden.admission().admit('other-code', { inputs }), { ok: true }, '未覆盖的 team 用新全局三，不受 demo 或旧名影响')
     overridden.status('other-watch', 'running')
-    assert.deepEqual(await overridden.admission().admit('other-code', { inputs }), { wait: '已经有 3 个成员在跑' })
+    assert.deepEqual(await overridden.admission().admit('other-code', { inputs }), { wait: '已经有 3 个 Claude 成员在跑' })
+})
+
+test('两个 Claude 成员在跑时，native 成员照常开轮', async t => {
+    const h = await demoTeam({ config: { maxRunning: 2 } })
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-art': { provider: 'anthropic', model: 'opus' }, 'ses-code': CODEX })
+    h.status('ses-prod', 'running')
+    h.status('ses-art', 'running')
+    h.as('ses-prod')
+    const posted = await h.call('team_post', { to: ['code'], text: '请看一下程序' })
+    assert.equal(posted.delivered.code, '叫醒了')
+    assert.deepEqual(h.deliveries.map(item => item.to), ['ses-code'])
+    assert.deepEqual(await h.admission().admit('ses-code', { inputs: [{ speaker: { kind: 'session', sessionId: 'ses-prod' } }] }), { ok: true })
+})
+
+test('两个 Claude 成员在跑时，第三个 Claude 排队，释放名额后由周期扫描接上', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const h = await demoTeam({ config: { maxRunning: 2, queueCheckSeconds: 1 } })
+    t.after(() => h.dispose())
+    gateModels(h, {
+        'ses-prod': CLAUDE, 'ses-art': { provider: 'anthropic', model: 'opus' },
+        'ses-code': { provider: 'development_fake_gateway', model: 'claude-sonnet' },
+    })
+    h.status('ses-prod', 'running')
+    h.status('ses-art', 'running')
+    h.as('ses-prod')
+    const posted = await h.call('team_post', { to: ['code'], text: '请看一下程序' })
+    assert.equal(posted.delivered.code, '排队：已经有 2 个 Claude 成员在跑')
+    assert.deepEqual(h.deliveries, [])
+    // 模拟名额释放但没有 idle 通知，只有周期扫描能接上。
+    h.activeMembers.delete('ses-art')
+    t.mock.timers.tick(1000)
+    await until(() => h.deliveries.length === 1)
+    assert.deepEqual(h.deliveries.map(item => item.to), ['ses-code'])
+})
+
+test('执行方读不出的在跑会话也占 Claude 并发名额', async t => {
+    const h = await demoTeam({ config: { maxRunning: 1 } })
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-art': CLAUDE })
+    h.status('ses-code', 'running')
+    assert.equal(await h.registry.executorOf('ses-code'), undefined)
+    const inputs = [{ sourceKind: 'team-message', speaker: { kind: 'session', sessionId: 'ses-prod' } }]
+    assert.deepEqual(await h.admission().admit('ses-art', { inputs }), { wait: '已经有 1 个 Claude 成员在跑' })
 })
 
 test('正式准入按成员会话读额度；limited 无数值拒绝，读取失败或 unknown 放行', async () => {
@@ -261,6 +555,36 @@ test('名册：只有中枢能建和改；成员名、kind、runner 不对就报
     assert.equal(h.tools.get('team_roster_set').meta.team, undefined, '名册工具不给 team 角色')
 })
 
+test('CLI 队列覆盖成员运行态，并与 Team 账本的等待说明合并', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    const queue = { queued: true, reason: 'slot', since: 42, position: 2, waitingCount: 2, occupied: 6, maxProcesses: 6, holders: [] }
+    gateModels(h, { 'ses-code': { provider: 'development-fake-cli', model: 'development-fake' } },
+        { native: { queueState: id => id === 'ses-code' ? queue : null } })
+    h.status('ses-code', 'running', 'cli')
+
+    const [listed] = await h.call('team_list', {})
+    assert.equal(listed.members.code.running, false)
+    assert.deepEqual(listed.members.code.queued, { reason: 'slot', since: 42, position: 2, occupied: 6, maxProcesses: 6 })
+    assert.equal(listed.members.art.queued, undefined)
+
+    const state = async () => (await h.page('GET', 'state?team=demo')).body.members.code
+    const initial = await state()
+    assert.equal(initial.running, false)
+    assert.deepEqual(initial.queued, { reason: '等 CLI 进程位（第 2 位，6/6 占用）', since: 42, messages: 0 })
+    const member = (await h.page('GET', 'member?team=demo&member=code')).body
+    assert.equal(member.running, false)
+    assert.equal(member.queuedReason, initial.queued.reason)
+
+    h.status('ses-code', 'idle')
+    await h.page('POST', 'pause', { paused: true, reason: '等用户核对' })
+    h.as('ses-prod')
+    await h.call('team_post', { to: ['code'], text: '等空位后再看' })
+    const merged = (await state()).queued
+    assert.equal(merged.messages, 1)
+    assert.match(merged.reason, /等用户核对；等 CLI 进程位/)
+})
+
 test('@ 空闲的成员就叫醒；没上线的写明；广播不叫醒；紧急广播只有制作人能发', async () => {
     const h = await demoTeam()
     h.as('ses-prod')
@@ -273,21 +597,37 @@ test('@ 空闲的成员就叫醒；没上线的写明；广播不叫醒；紧急
     assert.match(h.deliveries[0].text, /#1 prod @code @review：\n战斗原型的伤害公式先按草案做/)
     assert.deepEqual(h.deliveries[0].reply, { to: 'none' }, 'team 消息开的轮回复不外发')
     assert.doesNotMatch(h.deliveries[0].text, /不发到你接的群里/, '没接群的成员不写这句')
-    await h.call('team_post', { text: '今天的目标：跑通一场战斗' })
+    await assert.rejects(h.call('team_post', { text: '忘了填接收方' }), /missing required property "to"|必须填 to/)
+    await assert.rejects(h.call('team_post', { text: '空接收方', to: [] }), /必须填 to/)
+    await assert.rejects(h.call('team_post', { text: '混写 all', to: ['all', 'code'] }), /不能同时混写/)
+    const broadcast = await h.call('team_post', { text: '今天的目标：跑通一场战斗', to: 'all' })
+    assert.equal(broadcast.note, '这条广播没有叫醒任何人')
     assert.equal(h.deliveries.length, 1, '广播不叫醒')
+    const broadcastArr = await h.call('team_post', { text: '数组写法广播', to: ['all'] })
+    assert.equal(broadcastArr.note, '这条广播没有叫醒任何人')
+    assert.equal(h.deliveries.length, 1, '数组写法广播同样不叫醒')
     h.as('ses-code')
-    await assert.rejects(h.call('team_post', { text: '大家看一下', urgent: true }), /只有制作人能发/)
+    await assert.rejects(h.call('team_post', { text: '大家看一下', to: 'all', urgent: true }), /只有制作人能发/)
     h.as('ses-prod')
-    const urgent = await h.call('team_post', { text: '全体暂停提交', urgent: true })
+    const urgent = await h.call('team_post', { text: '全体暂停提交', to: 'all', urgent: true })
+    assert.equal(urgent.note, undefined, '紧急广播确实叫醒成员，不附未叫醒提示')
     assert.deepEqual(Object.keys(urgent.delivered).sort(), ['art', 'code', 'review', 'watch'])
+    // 面板发帖同样要求必填 to，显式 all 附提示
+    const missingPanel = await h.page('POST', 'post', { team: 'demo', text: '面板缺 to' })
+    assert.equal(missingPanel.status, 400)
+    const okPanel = await h.page('POST', 'post', { team: 'demo', to: 'all', text: '面板显式广播' })
+    assert.equal(okPanel.status, 200)
+    assert.equal(okPanel.body.note, '这条广播没有叫醒任何人')
 })
 
-test('跑着的成员被 @：即使已到小时上限也整条插话，这一轮结束后不再交', async () => {
+test('跑着的原生成员被 @：即使已到小时上限也整条插话，这一轮结束后不再交', async t => {
     const long = `接口先别动，${'等字段定了再接着写；'.repeat(12)}`
     for (const [session, member] of [['ses-code', 'code'], ['ses-art', 'art']]) {
         const h = await demoTeam({ config: { maxTurnsPerHour: 1 } })
+        t.after(() => h.dispose())
+        gateModels(h, { [session]: CODEX }, { native: { steer: true } })
         h.admission().admitted(session)
-        h.status(session, 'running')
+        h.status(session, 'running', 'native')
         h.as('ses-prod')
         const sent = await h.call('team_post', { text: long, to: [member] })
         assert.equal(sent.delivered[member], '正在跑：整条插进它这一轮')
@@ -301,6 +641,45 @@ test('跑着的成员被 @：即使已到小时上限也整条插话，这一轮
         await settle()
         assert.equal(h.deliveries.length, 1, `${member}：这一轮结束后不再交`)
     }
+})
+
+test('跑中的 @ 回执核对投递消息 ID 与投递前的执行方', async t => {
+    let deliveryResult
+    let h
+    h = await demoTeam({ deliverResult: () => {
+        // 模型选择和活跃轮都在投递期间更新。
+        h.select('ses-code', 1, CODEX)
+        h.activeMembers.set('ses-code', 'native')
+        return deliveryResult
+    } })
+    t.after(() => h.dispose())
+    let queries = []
+    gateModels(h, { 'ses-code': CLAUDE }, { 'agent-sdk': { steer: (sessionId, { messageId }) => {
+        queries.push([sessionId, messageId])
+        return messageId
+    } } })
+    h.as('ses-prod')
+    for (const [status, messageId, expected, lookup] of [
+        ['delivered', 'queued', '正在跑：已交入本轮，下一步给模型', true],
+        ['delivered', 'waiting-background', '正在跑：对方在等后台任务，任务回来时交入', true],
+        ['delivered', 'deferred', '正在跑（本条未能插进本轮）：已入箱，等下一轮交', true],
+        ['duplicate', 'queued', '此前已投递', false],
+        ['held', undefined, '部署前排空中，消息已存着', false],
+        ['unknown', undefined, '投递结果不明：消息可能已交到', false],
+        ['unavailable', undefined, '没交到：消息仍在账本里', false],
+    ]) {
+        deliveryResult = { status, messageId }
+        queries = []
+        h.selections.set('ses-code', CLAUDE)
+        h.status('ses-code', 'running', 'agent-sdk')
+        const result = await h.call('team_post', { text: `合成回执 ${status}/${messageId}`, to: ['code'] })
+        assert.equal(result.delivered.code, expected)
+        assert.deepEqual(queries, lookup ? [['ses-code', messageId]] : [])
+    }
+    deliveryResult = { status: 'delivered', messageId: 'unsupported-input' }
+    h.status('ses-code', 'running', 'native')
+    const result = await h.call('team_post', { text: '执行方缺少 steer', to: ['code'] })
+    assert.equal(result.delivered.code, '正在跑（当前执行方不支持轮中插话）：已入箱，等下一轮交')
 })
 
 test('队列中的旧消息不被新 steer 的提示水位跳过', async () => {
@@ -347,7 +726,34 @@ test('排队批次按连续说话人拆分；部分失败重试只补失败批',
     assert.equal(retried.key, 'team-demo-code-2')
 })
 
-test('每小时轮数、所有执行方并发和成员额度到线就排队；条件满足后交', async () => {
+test('合投来源保留全部账本序号，读原件时逐条还原发言人', async t => {
+    const h = await demoTeam({ quota: { windows: { five_hour: { utilization: 0.9 } } } })
+    t.after(() => h.dispose())
+    h.ctx.core.sessions.hub = () => 'hub-1'
+    const ledger = createLedger(h.tables)
+    const user = await ledger.post('demo', { from: 'user', to: ['code'], text: ' 用户原话\n第二行 ', raw: true, sourceKey: 'group-in:development_fake:original' })
+    const party = await ledger.post('demo', { from: 'party', to: ['code'], text: '群友接话', replyTo: user.seq })
+    const hub = await ledger.post('demo', { from: 'hub', to: ['code'], text: '中枢转来' })
+    for (const { seq } of [user, party, hub]) await ledger.enqueue('demo', 'code', seq, '测试合投')
+
+    h.setQuota(null)
+    h.status('ses-code', 'idle')
+    await until(() => h.deliveries.length === 2)
+    const [group, relay] = h.deliveries
+    assert.equal(group.source.kind, 'team-message')
+    assert.deepEqual(group.source.teamSeqs, [user.seq, party.seq])
+    assert.equal(group.source.key, `demo:${party.seq}`)
+    assert.equal(group.link, `demo:${party.seq}`)
+    assert.deepEqual(relay.source.teamSeqs, [hub.seq])
+
+    const readBefore = ledger.stateOf('demo', 'code').lastRead
+    const originals = await h.provided.team.readMessages('demo', [...group.source.teamSeqs, hub.seq, hub.seq + 1])
+    const speakers = [{ kind: 'user' }, { kind: 'party', exit: 'unknown' }, { kind: 'session', sessionId: 'hub-1' }]
+    assert.deepEqual(originals, [user, party, hub].map(({ seq, from, text, at, sourceKey }, index) => ({ seq, from, at, text, sourceKey, speaker: speakers[index] })))
+    assert.equal(ledger.stateOf('demo', 'code').lastRead, readBefore)
+})
+
+test('每小时轮数、Claude 并发和成员额度到线就排队；条件满足后交', async () => {
     const h = await demoTeam({ config: { maxTurnsPerHour: 2 } })
     h.admission().admitted('ses-code')
     h.admission().admitted('ses-code')
@@ -361,10 +767,11 @@ test('每小时轮数、所有执行方并发和成员额度到线就排队；�
     assert.equal(h.deliveries.at(-1).to, 'ses-code', '过了一小时就放行')
 
     const c = await demoTeam({ config: { maxRunning: 1 } })
+    gateModels(c, { 'ses-prod': CLAUDE, 'ses-art': CLAUDE })
     c.status('ses-prod', 'running')
     c.as('ses-code')
     const busy = await c.call('team_post', { text: '配色定了吗', to: ['art'] })
-    assert.match(busy.delivered.art, /排队：已经有 1 个成员在跑/)
+    assert.match(busy.delivered.art, /排队：已经有 1 个 Claude 成员在跑/)
     c.status('ses-prod', 'idle')
     await settle()
     assert.equal(c.deliveries.at(-1).to, 'ses-art')
@@ -376,13 +783,13 @@ test('每小时轮数、所有执行方并发和成员额度到线就排队；�
     assert.match(quota.delivered.watch, /排队：five_hour 额度到了 70%/, '额度闸门覆盖所有执行方成员')
 })
 
-test('并发上限按 team 设，制作人也算；刚叫醒还没报在跑的也算：制作人一轮里 @ 两个成员，一个跑完另一个才起', async () => {
+test('Claude 并发上限按 team 设；Claude 制作人和刚叫醒的 Claude 成员都占名额', async () => {
     const h = await demoTeam({ config: { maxRunningByTeam: { demo: 1 } } })
-    await h.call('team_roster_set', { team: 'demo', members: { ...ROSTER, code: { kind: 'lead', runner: 'agent-sdk' } } })
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE, 'ses-art': CLAUDE })
     h.status('ses-prod', 'running')
     h.as('ses-prod')
     const posted = await h.call('team_post', { text: '两边各看一下', to: ['code', 'art'] })
-    assert.match(posted.delivered.code, /排队：已经有 1 个成员在跑/, '制作人在跑也算')
+    assert.match(posted.delivered.code, /排队：已经有 1 个 Claude 成员在跑/, 'Claude 制作人在跑也算')
     assert.match(posted.delivered.art, /排队：已经有 1 个/)
     const before = h.deliveries.length
     h.status('ses-prod', 'idle')
@@ -399,7 +806,7 @@ test('并发上限按 team 设，制作人也算；刚叫醒还没报在跑的�
     assert.deepEqual(h.deliveries.slice(before + 1).map(item => item.to), [other], '跑完另一个才起')
 
     const s = await demoTeam({ config: { maxRunningByTeam: { demo: 1 } } })
-    await s.call('team_roster_set', { team: 'demo', members: { ...ROSTER, code: { kind: 'lead', runner: 'agent-sdk' } } })
+    gateModels(s, { 'ses-code': CLAUDE, 'ses-art': CLAUDE })
     s.as('ses-watch')
     const both = await s.call('team_post', { text: '两边各看一下', to: ['code', 'art'] })
     assert.equal(Object.values(both.delivered).filter(value => value === '叫醒了').length, 1, '一条 @ 两个人：叫醒一个，另一个排队')
@@ -407,6 +814,7 @@ test('并发上限按 team 设，制作人也算；刚叫醒还没报在跑的�
     assert.equal(s.deliveries.length, 1, '第二个成员不能因第一个还没报在跑而越过并发上限')
 
     const o = await demoTeam({ config: { maxRunningByTeam: { other: 1 } } })
+    gateModels(o, { 'ses-prod': CLAUDE, 'ses-art': CLAUDE })
     o.status('ses-prod', 'running')
     o.as('ses-prod')
     const open = await o.call('team_post', { text: '配色定了吗', to: ['art'] })
@@ -422,9 +830,12 @@ test('同一串回复里成员之间连续 @ 到上限：不再叫醒，转给�
     h.as('ses-code')
     const third = await h.call('team_post', { text: '也快了', to: ['art'], replyTo: last.seq })
     assert.match(third.delivered.art, /连续 @ 到了上限 3/)
+    assert.match(third.delivered.art, /不带 replyTo 另发一条/)
     const toProducer = h.deliveries.at(-1)
     assert.equal(toProducer.to, 'ses-prod')
     assert.match(toProducer.text, /system @prod[\s\S]*连续 @ 了 3 次/)
+    assert.match(toProducer.text, /不带 replyTo 另发一条/)
+    assert.match(toProducer.text, /只在来回打转时介入/)
 })
 
 test('看板：只有制作人建任务；带 revision 改，旧版本退回最新状态；做的人不能验收；卡住要写在等谁', async () => {
@@ -432,7 +843,8 @@ test('看板：只有制作人建任务；带 revision 改，旧版本退回最�
     h.as('ses-code')
     await assert.rejects(h.call('team_board_create', { block: 'task', title: '伤害公式' }), /只有制作人能建/)
     h.as('ses-prod')
-    const task = await h.call('team_board_create', { block: 'task', title: '伤害公式', direction: '程序', owner: 'code', fields: { spec: '按草案', acceptance: '单测过' } })
+    const acceptance = [{ id: 'unit-tests', text: '单测通过', done: false }]
+    const task = await h.call('team_board_create', { block: 'task', title: '伤害公式', direction: '程序', owner: 'code', fields: { spec: '按草案' }, acceptance })
     assert.equal(task.revision, 1)
     h.as('ses-art')
     await assert.rejects(h.call('team_board_update', { id: task.id, revision: 1, status: 'doing' }), /不归你管/)
@@ -440,15 +852,219 @@ test('看板：只有制作人建任务；带 revision 改，旧版本退回最�
     const doing = await h.call('team_board_update', { id: task.id, revision: 1, status: 'doing' })
     await assert.rejects(h.call('team_board_update', { id: task.id, revision: 1, status: 'review' }), /第 1 版，现在是第 2 版[\s\S]*最新状态/)
     const review = await h.call('team_board_update', { id: task.id, revision: doing.revision, status: 'review' })
-    await assert.rejects(h.call('team_board_update', { id: task.id, revision: review.revision, status: 'done' }), /做的人不能自己验收/)
+    const verify = { id: task.id, revision: review.revision, status: 'done', acceptance: [{ ...acceptance[0], done: true }], fields: { note: '已核对单测' } }
+    await assert.rejects(h.call('team_board_update', verify), /做的人不能自己验收/)
     h.as('ses-art')
-    const done = await h.call('team_board_update', { id: task.id, revision: review.revision, status: 'done' })
+    await assert.rejects(h.call('team_board_update', { ...verify, acceptance: [{ ...verify.acceptance[0], text: '略过单测' }] }), /不归你管/)
+    const done = await h.call('team_board_update', verify)
     assert.equal(done.status, 'done', '别的成员可以验收')
+    assert.deepEqual(done.acceptance, verify.acceptance)
+    assert.equal(done.fields.note, verify.fields.note)
     h.as('ses-prod')
     const other = await h.call('team_board_create', { block: 'task', title: '音效', owner: 'art' })
     await assert.rejects(h.call('team_board_update', { id: other.id, revision: 1, status: 'blocked' }), /blockedOn/)
     const blocked = await h.call('team_board_update', { id: other.id, revision: 1, status: 'blocked', fields: { blockedOn: '等用户定音色' } })
     assert.equal(blocked.status, 'blocked')
+})
+
+test('看板：成员可为他人的任务逐项签验，验收项全勾且批准门通过后才能结卡', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    const acceptance = [
+        { id: 'unit-tests', text: '单测通过', done: false },
+        { id: 'damage', text: '伤害公式核对', done: false },
+    ]
+    h.as('ses-prod')
+    const task = await h.call('team_board_create', { block: 'task', title: '伤害公式', owner: 'code', acceptance })
+    const empty = await h.call('team_board_create', { block: 'task', title: '音效', owner: 'code' })
+    h.as('ses-code')
+    const doing = await h.call('team_board_update', { id: task.id, revision: task.revision, status: 'doing' })
+    h.as('ses-art')
+    const update = (item, changes) => h.call('team_board_update', { id: item.id, revision: item.revision, ...changes })
+    const partialAcceptance = [{ ...acceptance[0], done: true, note: '已跑单测' }, acceptance[1]]
+    for (const changed of [
+        [{ ...partialAcceptance[0], text: '略过单测' }, acceptance[1]],
+        [{ ...partialAcceptance[0], id: 'different' }, acceptance[1]],
+        [acceptance[1], partialAcceptance[0]],
+        [...partialAcceptance, { id: 'extra', text: '新增一项', done: true }],
+        [partialAcceptance[0]],
+    ]) {
+        await assert.rejects(update(doing, { acceptance: changed }), /不归你管/)
+    }
+    for (const changes of [
+        { fields: { note: '改字段' } }, { title: '改标题' }, { owner: 'art' }, { direction: '美术' },
+        { relations: { related: [empty.id] } }, { proposal: null },
+    ]) {
+        await assert.rejects(update(doing, { acceptance: partialAcceptance, ...changes }), /不归你管/)
+    }
+    for (const status of ['todo', 'doing', 'review', 'closed', 'blocked']) {
+        await assert.rejects(update(doing, { acceptance: partialAcceptance, status }), /不归你管/)
+    }
+    await assert.rejects(update(doing, { acceptance: partialAcceptance, status: 'done' }), /验收/)
+    await assert.rejects(update(empty, { acceptance: [], status: 'done' }), /验收/)
+
+    const partial = await update(doing, { acceptance: partialAcceptance })
+    assert.equal(partial.status, 'doing')
+    assert.equal(partial.revision, doing.revision + 1)
+    assert.deepEqual(partial.acceptance, partialAcceptance)
+    assert.deepEqual(partial.history.at(-1), { at: partial.updatedAt, by: 'art', kind: 'acceptance', text: '勾选「单测通过」' })
+
+    const flagged = await update(partial, { needsApproval: true })
+    const checked = [partialAcceptance[0], { ...acceptance[1], done: true }]
+    const signed = await update(flagged, { acceptance: checked })
+    assert.equal(signed.needsApproval, true)
+    assert.equal(signed.status, 'doing')
+    assert.deepEqual(signed.acceptance, checked)
+    await assert.rejects(update(signed, { acceptance: checked, status: 'done' }), /还没批/)
+    h.as('hub-1')
+    const { item: approved } = await h.call('team_approve', { team: 'demo', id: signed.id, quote: '可以', source: '示例消息' })
+    h.as('ses-art')
+    const done = await update(approved, { acceptance: checked, status: 'done' })
+    assert.equal(done.status, 'done')
+    assert.deepEqual(done.acceptance, checked)
+    assert.deepEqual(done.history.at(-1), { at: done.updatedAt, by: 'art', kind: 'status', text: '状态从 doing 改为 done' })
+})
+
+async function mergeBoardTeam(t, options = {}) {
+    const base = await mkdtemp(join(tmpdir(), 'development_fake_merge_task-'))
+    t.after(() => rm(base, { recursive: true, force: true }))
+    const repo = join(base, 'game')
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+    const commit = (cwd, message) => git(cwd, '-c', 'user.name=demo', '-c', `user.email=${['demo', 'example.invalid'].join('@')}`, 'commit', '--allow-empty', '-m', message)
+    git(base, 'init', '-b', 'main', repo)
+    commit(repo, '起点')
+
+    const h = await demoTeam({ sessions: { ...DEMO, 'ses-review': { team: 'demo', member: 'review' } } })
+    t.after(() => h.dispose())
+    const { members } = await h.call('team_repo_set', { team: 'demo', path: repo, ...options })
+    return { h, repo, members, git, commit }
+}
+
+test('合流：程序和美术可自行合入文档并关闭关联任务，game/ 改动由审核员合入', async t => {
+    const { h, repo, members, git, commit } = await mergeBoardTeam(t, { reviewPaths: ['game/'] })
+    t.after(() => Promise.all(h.handoffs.map(({ document }) => rm(document, { force: true }))))
+    const commitFile = async (member, dir, file, content) => {
+        const cwd = members[member].dir
+        git(cwd, 'merge', '--ff-only', 'main')
+        await mkdir(join(cwd, dir), { recursive: true })
+        await writeFile(join(cwd, dir, file), `${content}\n`, 'utf8')
+        git(cwd, 'add', `${dir}/${file}`)
+        commit(cwd, content)
+    }
+    for (const [author, owner] of [['code', 'art'], ['art', 'code']]) {
+        const acceptance = [{ id: 'docs', text: '说明内容已核对', done: false }]
+        const summary = `更新 ${author} 说明`
+        h.as('ses-prod')
+        const task = await h.call('team_board_create', { block: 'task', title: summary, owner, acceptance })
+        const doing = await h.call('team_board_update', { id: task.id, revision: task.revision, status: 'doing' })
+        await commitFile(author, 'docs', `${author}.md`, summary)
+        h.as(`ses-${author}`)
+        const merge = await h.call('team_board_create', { block: 'merge', title: summary, fields: { branch: `role/${author}`, task: task.id } })
+        const prepared = await h.call('team_merge_prepare', { id: merge.id })
+        assert.equal(prepared.ok, true)
+        assert.match(prepared.diff, new RegExp(`docs/${author}\\.md`))
+        const merged = await h.call('team_merge_apply', { id: merge.id, decision: 'merge' })
+        assert.equal(merged.merged, true)
+        assert.equal(merged.item.status, 'done')
+        assert.deepEqual(merged.linkedTask, doing)
+        assert.equal(git(repo, 'show', `main:docs/${author}.md`), summary)
+
+        const closure = {
+            id: merged.linkedTask.id, revision: merged.linkedTask.revision, status: 'done',
+            acceptance: [{ ...acceptance[0], done: true }], fields: { note: '已核对主线文档' },
+        }
+        await assert.rejects(h.call('team_board_update', { ...closure, acceptance: [{ ...closure.acceptance[0], text: '跳过核对' }] }), /不归你管/)
+        const done = await h.call('team_board_update', closure)
+        assert.equal(done.status, 'done')
+        assert.equal(done.owner, owner)
+        assert.equal(done.updatedBy, author)
+        assert.deepEqual(done.acceptance, closure.acceptance)
+        assert.equal(done.fields.note, closure.fields.note)
+    }
+    await settle()
+    assert.deepEqual(h.handoffs, [])
+
+    const mainBefore = git(repo, 'rev-parse', 'main')
+    await commitFile('code', 'game', 'rules.txt', '游戏规则')
+    h.as('ses-code')
+    const { id } = await h.call('team_board_create', { block: 'merge', title: '更新游戏规则', fields: { branch: 'role/code' } })
+    await assert.rejects(h.call('team_merge_prepare', { id }), /审核|review/i)
+    h.as('ses-review')
+    assert.equal((await h.call('team_merge_prepare', { id })).ok, true)
+    h.as('ses-code')
+    await assert.rejects(h.call('team_merge_apply', { id, decision: 'merge' }), /审核|review/i)
+    assert.equal(git(repo, 'rev-parse', 'main'), mainBefore)
+    h.as('ses-review')
+    assert.equal((await h.call('team_merge_apply', { id, decision: 'merge' })).merged, true)
+    assert.equal(git(repo, 'show', 'main:game/rules.txt'), '游戏规则')
+    await until(() => h.handoffs.length > 0)
+    assert.deepEqual(h.handoffs.map(({ sessionId }) => sessionId), ['ses-review'])
+})
+
+test('看板：审核员合入后可为关联任务更新 fields、签验并结卡', async t => {
+    const { h, members, commit } = await mergeBoardTeam(t)
+    commit(members.code.dir, '实现伤害公式')
+
+    const acceptance = [
+        { id: 'unit-tests', text: '单测通过', done: false },
+        { id: 'damage', text: '伤害公式核对', done: false },
+    ]
+    h.as('ses-prod')
+    const task = await h.call('team_board_create', { block: 'task', title: '伤害公式', owner: 'code', acceptance })
+    const unrelated = await h.call('team_board_create', { block: 'task', title: '音效', owner: 'art', acceptance })
+    h.as('ses-code')
+    const merge = await h.call('team_board_create', { block: 'merge', title: '合入伤害公式', fields: { branch: 'role/code', task: task.id } })
+    const doing = await h.call('team_board_update', { id: task.id, revision: task.revision, status: 'doing' })
+
+    h.as('ses-review')
+    const partialAcceptance = [{ ...acceptance[0], done: true }, acceptance[1]]
+    const pending = { id: doing.id, revision: doing.revision }
+    await assert.rejects(h.call('team_board_update', { ...pending, acceptance: partialAcceptance, fields: { note: '未合入' } }), /不归你管/)
+    await assert.rejects(h.call('team_board_update', { ...pending, status: 'done' }), /不归你管/)
+
+    const rejected = await h.call('team_merge_apply', { id: merge.id, decision: 'reject', reason: '补充验收说明' })
+    assert.equal(rejected.merged, false)
+    assert.equal(Object.hasOwn(rejected, 'linkedTask'), false)
+    assert.equal((await h.call('team_merge_prepare', { id: merge.id })).ok, true)
+    const merged = await h.call('team_merge_apply', { id: merge.id, decision: 'merge' })
+    assert.equal(merged.merged, true)
+    assert.equal(merged.item.status, 'done')
+    assert.deepEqual(merged.linkedTask, doing)
+
+    const unlinked = { id: unrelated.id, revision: unrelated.revision }
+    await assert.rejects(h.call('team_board_update', { ...unlinked, acceptance: partialAcceptance, fields: { note: '无关联' } }), /不归你管/)
+    await assert.rejects(h.call('team_board_update', { ...unlinked, status: 'done' }), /不归你管/)
+    const signed = await h.call('team_board_update', { ...unlinked, acceptance: partialAcceptance })
+    assert.deepEqual(signed.acceptance, partialAcceptance)
+
+    const latest = { id: merged.linkedTask.id, revision: merged.linkedTask.revision }
+    for (const changes of [{ title: '改标题' }, { owner: 'review' }, { direction: '美术' }, { relations: { related: [unrelated.id] } }, { proposal: null }]) {
+        await assert.rejects(h.call('team_board_update', { ...latest, status: 'done', ...changes }), /不归你管/)
+    }
+    for (const status of ['todo', 'doing', 'review', 'closed', 'blocked']) {
+        await assert.rejects(h.call('team_board_update', { ...latest, status }), /不归你管/)
+    }
+
+    await assert.rejects(h.call('team_board_update', { ...latest, acceptance: [acceptance[0], acceptance[0]] }), /不归你管/)
+    await assert.rejects(h.call('team_board_update', {
+        ...latest, status: 'done', fields: { note: '合入后验收' },
+        acceptance: [{ ...partialAcceptance[0], text: '略过单测' }, { ...acceptance[1], done: true }],
+    }), /不归你管/)
+    const partial = await h.call('team_board_update', { ...latest, acceptance: partialAcceptance })
+    assert.equal(partial.status, 'doing')
+    assert.deepEqual(partial.acceptance, partialAcceptance)
+    const closure = { acceptance: acceptance.map(item => ({ ...item, done: true })), fields: { note: '已核对合入结果' }, status: 'done' }
+    await assert.rejects(h.call('team_board_update', { ...latest, ...closure }), /先看最新状态再改/)
+
+    const flagged = await h.call('team_board_update', { id: partial.id, revision: partial.revision, needsApproval: true })
+    await assert.rejects(h.call('team_board_update', { id: flagged.id, revision: flagged.revision, ...closure }), /还没批/)
+    h.as('hub-1')
+    const { item: approved } = await h.call('team_approve', { team: 'demo', id: flagged.id, quote: '可以', source: '示例消息' })
+    h.as('ses-review')
+    const done = await h.call('team_board_update', { id: approved.id, revision: approved.revision, ...closure })
+    assert.equal(done.status, 'done')
+    assert.deepEqual(done.acceptance, closure.acceptance)
+    assert.equal(done.fields.note, closure.fields.note)
 })
 
 test('批准门：谁都能标要用户批准，标了不能直接去掉、改不成完成；只有中枢能代录，要原话和出处；批准记录只追加', async () => {
@@ -495,11 +1111,77 @@ test('上升：只有制作人和监察能调，交给中枢，群里留一条',
     assert.match(read.messages.at(-1).text, /【上升给中枢】本周额度用得太快/)
 })
 
+test('群发和上升默认最多 800 个 Unicode 字符，超限不入账也不投递', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    const ledger = createLedger(h.tables)
+    const text = '😀'.repeat(800)
+    h.as('ses-code')
+    const sent = await h.call('team_post', { to: ['prod'], text: ` ${text} ` })
+    assert.equal(ledger.message('demo', sent.seq).text, text)
+    assert.equal(h.deliveries.at(-1).to, 'ses-prod')
+    assert.ok(h.deliveries.at(-1).text.includes(text))
+
+    h.as('ses-prod')
+    const escalated = await h.call('team_escalate', { text })
+    assert.equal(ledger.message('demo', escalated.seq).text, `【上升给中枢】${text}`)
+    assert.equal(h.deliveries.at(-1).to, 'hub')
+    assert.ok(h.deliveries.at(-1).text.includes(text))
+
+    const messages = ledger.messages('demo')
+    const delivered = h.deliveries.length
+    const attached = h.attached.length
+    const wakes = h.wakeCalls.length
+    const error = { message: '消息过长：当前 801 字，超过上限 800 字（超出 1 字），未发送。细节写进文件或任务卡，群里只写要谁做什么、结论和路径。' }
+    h.as('ses-code')
+    await assert.rejects(h.call('team_post', { to: ['art'], text: '字'.repeat(801) }), error)
+    h.as('hub-1')
+    await assert.rejects(h.call('team_post', { team: 'demo', to: ['art'], text: '😀'.repeat(801) }), error)
+    h.as('ses-prod')
+    await assert.rejects(h.call('team_escalate', { text: '😀'.repeat(801) }), error)
+    assert.deepEqual(ledger.messages('demo'), messages)
+    assert.equal(h.deliveries.length, delivered)
+    assert.equal(h.attached.length, attached)
+    assert.equal(h.wakeCalls.length, wakes)
+})
+
+test('群发和上升使用配置的正文上限，设为 0 时不限', async t => {
+    for (const maxPostChars of [20, 0]) {
+        const h = await demoTeam({ config: { maxPostChars } })
+        t.after(() => h.dispose())
+        const ledger = createLedger(h.tables)
+        const text = '字'.repeat(maxPostChars === 0 ? 1000 : maxPostChars)
+        h.as('ses-prod')
+        const sent = await h.call('team_post', { to: 'all', text })
+        assert.equal(ledger.message('demo', sent.seq).text, text)
+        const escalated = await h.call('team_escalate', { text })
+        assert.equal(ledger.message('demo', escalated.seq).text, `【上升给中枢】${text}`)
+        if (maxPostChars === 20) {
+            const over = `${text}字`
+            const error = /当前 21 字，超过上限 20 字（超出 1 字）/
+            await assert.rejects(h.call('team_post', { to: 'all', text: over }), error)
+            await assert.rejects(h.call('team_escalate', { text: over }), error)
+        }
+    }
+})
+
+test('桌面面板发帖和系统直接入账保持完整长正文', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    const ledger = createLedger(h.tables)
+    const text = '字'.repeat(1000)
+    const panel = await h.page('POST', 'post', { team: 'demo', to: 'all', text })
+    assert.equal(panel.status, 200)
+    assert.equal(ledger.message('demo', panel.body.seq).text, text)
+    const system = await ledger.post('demo', { from: 'system', text })
+    assert.equal(ledger.message('demo', system.seq).text, text)
+})
+
 test('读：成员默认读未读并记为已读；中枢按序号、时间、任务、成员查；中枢要写 team；成员不能看别的 team', async () => {
     const h = await demoTeam()
     h.as('ses-prod')
     await h.call('team_post', { text: '第一条', to: ['code'] })
-    await h.call('team_post', { text: '第二条广播' })
+    await h.call('team_post', { text: '第二条广播', to: 'all' })
     h.as('ses-code')
     const first = await h.call('team_read', {})
     assert.deepEqual(first.messages.map(value => value.text), ['第一条', '第二条广播'])
@@ -529,7 +1211,7 @@ test('导出：中枢把整本账写成 jsonl 和一份可读的 md', async () =
     const h = await demoTeam()
     h.as('ses-prod')
     await h.call('team_board_create', { block: 'decide', title: '主角要不要能二段跳' })
-    await h.call('team_post', { text: '待拍板加了一项' })
+    await h.call('team_post', { text: '待拍板加了一项', to: 'all' })
     h.as('hub-1')
     const dir = await mkdtemp(join(tmpdir(), 'team-export-'))
     const result = await h.call('team_export', { team: 'demo', dir })
@@ -573,7 +1255,7 @@ test('面板路由：状态里有消息、看板、决定和成员用量；额�
     assert.equal(posted.status, 200)
     assert.equal(posted.body.delivered.code, '叫醒了')
     assert.match(h.deliveries.at(-1).text, /#\d+ user @code/)
-    const bad = await h.page('POST', 'post', { team: 'demo', text: '' })
+    const bad = await h.page('POST', 'post', { team: 'demo', to: 'all', text: '' })
     assert.equal(bad.status, 400)
     assert.match(bad.body.error, /不能为空/)
     const state = await h.page('GET', 'state?team=demo')
@@ -699,7 +1381,7 @@ test('中枢代录补材料、暂缓和拍板共用版次锁，拍板只通知�
         relations: { blocks: [open.id, second.id, closed.id, removed.id] },
     })
     const body = { team: 'demo', id: decide.id, expectedRevision: decide.revision, kind: 'need-info', quote: '先看例子', source: 'QQ #123', note: '补上常规命中的伤害' }
-    await assert.rejects(h.call('team_decide_record', body), /只有中枢/)
+    await assert.rejects(h.call('team_decide_record', body), /尚未配置 QQ 群同步（groupSync）/)
     h.as('hub-1')
     const { review, ...remaining } = ROSTER
     await h.call('team_roster_set', { team: 'demo', members: remaining })
@@ -739,6 +1421,130 @@ test('中枢代录补材料、暂缓和拍板共用版次锁，拍板只通知�
     assert.deepEqual(state.rulings.map(row => row.kind), ['need-info', 'defer', 'choose'])
     assert.deepEqual(state.messages.map(({ from, task, systemKind }) => ({ from, task, systemKind })), Array(3).fill({ from: 'system', task: decide.id, systemKind: 'decision' }))
     assert.deepEqual(state.messages.at(-1).to.slice().sort(), ['code', 'prod'])
+})
+
+test('当前版发送失败后，拒绝代录旧卡时只排一份当前版并重新发进群', async t => {
+    const visible = []
+    const failed = new Set()
+    const receipt = Promise.withResolvers()
+    const groupId = '777'
+    const quote = '选 A。'
+    let now = 100
+    let spokeAt
+    let rejectCurrent = true
+    const h = harness({ sessions: DEMO, groups: ['ses-prod'], install: false, config: {
+        groupSync: { demo: { bindingTarget: groupId, groupOpenid: 'development-fake-group' } },
+    } })
+    h.ctx.get = key => key === 'assistantChannels' ? {
+        async sendProgramGroup({ text, deliveryKey }) {
+            if (failed.has(deliveryKey)) return { status: 'failed' }
+            if (text.includes('当前提案')) {
+                if (rejectCurrent) {
+                    failed.add(deliveryKey)
+                    return { status: 'failed' }
+                }
+                await receipt.promise
+            }
+            visible.push(text)
+            return { status: 'sent', sentAt: ++now }
+        },
+        async groupDecisionInput() { return { quote, spokeAt, source: `QQ 群 ${groupId} 的原件` } },
+    } : undefined
+    h.mount()
+    t.after(() => { receipt.resolve(); return h.dispose() })
+    await h.call('team_roster_set', { team: 'demo', members: ROSTER })
+    h.as('ses-prod')
+    const old = await h.call('team_board_create', { block: 'decide', title: '群里拍板', proposal: { ...decisionProposal, question: '旧提案' } })
+    await until(() => visible.some(text => text.includes('旧提案')))
+    spokeAt = ++now
+    const current = await h.call('team_board_update', { id: old.id, revision: old.revision, proposal: { ...decisionProposal, question: '当前提案' } })
+    await until(() => h.deliveries.some(entry => entry.to === 'hub' && entry.text.includes('确认发送失败')))
+    rejectCurrent = false
+
+    const args = { id: old.id, expectedRevision: old.revision, kind: 'choose', choice: 'A', quote }
+    await assert.rejects(h.call('team_decide_record', args), /进群后.*重新回复/)
+    await assert.rejects(h.call('team_decide_record', args), /进群后.*重新回复/)
+    assert.equal(visible.filter(text => text.includes('当前提案')).length, 0)
+    receipt.resolve()
+    await until(() => visible.some(text => text.includes('当前提案')))
+    spokeAt = ++now
+    const recorded = await h.call('team_decide_record', { ...args, expectedRevision: current.revision })
+    assert.equal(recorded.approval.revision, current.revision)
+    assert.equal(visible.filter(text => text.includes('当前提案')).length, 1)
+})
+
+test('制作人只按群里已送达的版次代录本 team 待拍板，原话逐字落账且通知署名', async t => {
+    const sent = []
+    const quote = '  选 A。\n '
+    const groupId = '777'
+    let spokeAt
+    let now = 100
+    const h = harness({ sessions: DEMO, groups: ['ses-prod'], install: false, config: {
+        groupSync: { demo: { bindingTarget: groupId, groupOpenid: 'development-fake-group' } },
+    } })
+    h.ctx.get = key => key === 'assistantChannels' ? {
+        async sendProgramGroup(request) {
+            sent.push(request.text)
+            return { status: 'sent', sentAt: ++now }
+        },
+        async groupDecisionInput(request) {
+            if (spokeAt !== undefined && request.sessionId === 'ses-prod' && request.groupId === groupId && request.quote === quote) {
+                return { quote, spokeAt, source: `QQ 群 ${groupId} 的原件` }
+            }
+            return null
+        },
+    } : undefined
+    h.mount()
+    t.after(() => h.dispose())
+    await h.call('team_roster_set', { team: 'demo', members: ROSTER })
+    h.as('ses-prod')
+    const makeCard = title => h.call('team_board_create', { block: 'decide', title, proposal: { ...decisionProposal, question: title } })
+    const card = await makeCard('群里拍板')
+    const ordinary = await h.call('team_board_create', { block: 'task', title: '等批准的任务', needsApproval: true })
+    await until(() => sent.some(text => text.includes(card.title)))
+    await settle()
+    const args = { id: card.id, expectedRevision: card.revision, kind: 'choose', choice: 'A', quote }
+    await assert.rejects(h.call('team_decide_record', args), /本轮/)
+    spokeAt = ++now
+    await assert.rejects(h.call('team_decide_record', { ...args, id: ordinary.id, expectedRevision: ordinary.revision, kind: 'approve' }), /待拍板/)
+    const stale = await makeCard('等待重新确认的卡')
+    await until(() => sent.some(text => text.includes(stale.title)))
+    const updated = await h.call('team_board_update', { id: stale.id, revision: stale.revision, fields: { note: '普通备注' } })
+    spokeAt = ++now
+    await assert.rejects(h.call('team_decide_record', { ...args, id: stale.id, expectedRevision: updated.revision }), /群里看到/)
+    const oldReply = await h.call('team_decide_record', { ...args, id: stale.id, expectedRevision: stale.revision })
+    assert.equal(oldReply.approval.revision, stale.revision)
+    assert.equal(oldReply.item.status, 'done')
+
+    const changed = await makeCard('提案改变前')
+    await until(() => sent.some(text => text.includes(changed.title)))
+    spokeAt = ++now
+    const revised = await h.call('team_board_update', {
+        id: changed.id, revision: changed.revision, proposal: { ...decisionProposal, question: '提案改变后' },
+    })
+    await until(() => sent.some(text => text.includes('提案改变后')))
+    await assert.rejects(h.call('team_decide_record', { ...args, id: changed.id, expectedRevision: revised.revision }), /提案/)
+
+    const latest = await h.call('team_board_update', { id: changed.id, revision: revised.revision, fields: { note: '仅内部备注' } })
+    const sentBeforeResend = sent.filter(text => text.includes('提案改变后')).length
+    await assert.rejects(h.call('team_decide_record', { ...args, id: changed.id, expectedRevision: changed.revision }), error => {
+        assert.match(error.message, /进群/)
+        assert.match(error.message, /重新回复/)
+        return true
+    })
+    await until(() => sent.filter(text => text.includes('提案改变后')).length > sentBeforeResend)
+    spokeAt = ++now
+    assert.equal((await h.call('team_decide_record', { ...args, id: changed.id, expectedRevision: latest.revision })).item.status, 'done')
+    h.as('ses-code')
+    await assert.rejects(h.call('team_decide_record', args), /制作人/)
+    h.as('ses-prod')
+    const recorded = await h.call('team_decide_record', args)
+    assert.equal(recorded.approval.quote, quote)
+    assert.match(recorded.approval.recordedBy, /ses-prod/)
+    assert.match(recorded.approval.source, /QQ 群/)
+    const state = (await h.page('GET', 'state?team=demo')).body
+    assert.match(state.messages.at(-1).text, /prod代录/)
+    await assert.rejects(h.call('team_decide_record', { ...args, expectedRevision: recorded.item.revision }), /待拍板/)
 })
 
 test('群消息持久化或 route 抛错时，界面和中枢收到失败结果且决定已落账', async t => {
@@ -854,6 +1660,32 @@ test('成员进程按会话收窄：skill 只给名册放行的，读写挡住 D
     assert.equal(policy('session-outside'), undefined)
 })
 
+test('名册的用户级 skill 需求按实际执行方告警，切模型补齐或清空名册需求时消警', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-art': CODEX }, { 'agent-sdk': { skills: true }, native: { skillFilter: true } })
+    const setRoster = members => h.call('team_roster_set', { team: 'demo', members })
+    const withSkills = { ...ROSTER, art: { ...ROSTER.art, skills: ['illustration-demo'] } }
+    const notices = () => h.reports.filter(report => report.kind === 'core/executor-capability-missing' && report.data.subject === 'team-skill:ses-art')
+
+    await setRoster(withSkills)
+    const [opened] = notices()
+    assert.equal(opened.sessionId, 'ses-art')
+    assert.match(opened.text, /成员 art（会话 ses-art）.*illustration-demo.*native/)
+    assert.deepEqual(opened.data, { subject: 'team-skill:ses-art', team: 'demo', member: 'art', executor: 'native', capability: 'skills', skills: ['illustration-demo'], persistent: true })
+    await setRoster(withSkills)
+    assert.equal(notices().length, 1)
+
+    h.select('ses-art', 1, CLAUDE)
+    await until(() => notices().length === 2)
+    assert.equal(notices()[1].data.resolved, true)
+    h.select('ses-art', 2, CODEX)
+    await until(() => notices().length === 3)
+    assert.equal(notices()[2].data.resolved, undefined)
+    await setRoster(ROSTER)
+    assert.equal(notices()[3].data.resolved, true)
+})
+
 test('成员进程的环境变量按配置 memberEnv 给，配置换掉默认的；内存上限 memberMemoryMB 设 0 就不声明', async () => {
     const h = await demoTeam({ config: { memberEnv: { OMP_NUM_THREADS: '2' }, memberMemoryMB: 0 } })
     assert.deepEqual(h.policies[0]('ses-code').env, { OMP_NUM_THREADS: '2' })
@@ -868,6 +1700,19 @@ test('team 的仓库不能放在配置挡住的目录下面', async () => {
     const h = await demoTeam({ config: { forbiddenRepoRoots: [WORK_ROOT] } })
     h.as('hub-1')
     await assert.rejects(h.call('team_repo_set', { team: 'demo', path: WORK_ROOT + '/game' }), /不能放在/)
+})
+
+test('成员提交：非成员不能调用 team_commit', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    const { meta } = h.tools.get('team_commit')
+    assert.equal(meta.allow({ kind: 'session', role: 'team', sessionId: 'ses-code' }), true)
+    assert.equal(meta.allow({ kind: 'session', role: 'hub', sessionId: 'hub-1' }), false)
+    h.as('hub-1')
+    await assert.rejects(h.call('team_commit', { message: '示例提交' }), /只有 team 成员能提交/)
+    h.as('ses-code')
+    h.owners.delete('ses-code')
+    await assert.rejects(h.call('team_commit', { message: '示例提交' }), /只有 team 成员能提交/)
 })
 
 test('team 的仓库和成员禁读的目录重叠就拒绝（不然成员读不了自己的文件）', async () => {
@@ -1022,7 +1867,7 @@ test('交接引用：群消息回复数从 0 到 1，line 写最新一条来源'
     const h = await demoTeam()
     const resolve = h.refs.get('team')
     h.as('ses-prod')
-    const message = await h.call('team_post', { text: '配色定了吗' })
+    const message = await h.call('team_post', { text: '配色定了吗', to: 'all' })
     const before = await resolve(`demo#${message.seq}`)
     assert.equal(before.state, 'replies:0')
     assert.equal(before.line, '没有回复')
@@ -1056,6 +1901,7 @@ test('闲置交接：声明成员参与，不是成员的不参与；memberIdleH
 
 test('排空合并 team 队列与核心准入等待：一个会话只走队列投递，只有核心等待时 wake', async () => {
     const h = await demoTeam({ config: { maxRunning: 1 } })
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE, 'ses-art': CODEX })
     h.status('ses-prod', 'running')
     h.as('ses-prod')
     await h.call('team_post', { to: ['code'], text: '队列消息' })
@@ -1075,6 +1921,302 @@ test('排空合并 team 队列与核心准入等待：一个会话只走队列�
     onlyCore.status('ses-watch', 'idle')
     await until(() => onlyCore.wakeCalls.length === 1)
     assert.deepEqual(onlyCore.wakeCalls, ['ses-art'], '只有核心等待时调用 wake')
+})
+
+test('核心因 Claude 并发拦下成员：名额满时不叫醒，释放后只叫醒一次', async t => {
+    const h = await demoTeam({ config: { maxRunning: 1 } })
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-art': CLAUDE })
+    h.status('ses-prod', 'running')
+    const turn = 8
+    const inputs = [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
+    const decision = await h.admission().admit('ses-art', { turn, inputs })
+    assert.deepEqual(decision, { wait: '已经有 1 个 Claude 成员在跑' })
+    h.waitingRecords.push({ sessionId: 'ses-art', role: 'team', cause: 'wait', reason: decision.wait, firstAt: 1, lastAt: 1, blockedTurn: turn })
+    h.setWakeResult({ status: 'delivered' })
+    h.status('ses-art', 'idle')
+    await settle()
+    h.status('ses-watch', 'idle')
+    await settle()
+    assert.deepEqual(h.wakeCalls, [])
+
+    h.status('ses-prod', 'idle')
+    await until(() => h.wakeCalls.length > 0)
+    await settle()
+    assert.deepEqual(h.wakeCalls, ['ses-art'])
+})
+
+test('排空报告已移出名册的等待成员，并在同一次扫描叫醒下一位', async t => {
+    const h = await demoTeam({ config: { maxRunning: 1 } })
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE, 'ses-art': CLAUDE })
+    h.status('ses-prod', 'running')
+    const inputs = [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
+    for (const [sessionId, turn] of [['ses-code', 8], ['ses-art', 9]]) {
+        const decision = await h.admission().admit(sessionId, { turn, inputs })
+        h.waitingRecords.push({ sessionId, role: 'team', cause: 'wait', reason: decision.wait, firstAt: 1, lastAt: 1, blockedTurn: turn })
+    }
+    h.setWakeResult({ status: 'delivered' })
+    h.status('ses-watch', 'idle')
+    await settle()
+    assert.deepEqual(h.wakeCalls, [])
+
+    h.as('hub-1')
+    const { code, ...remaining } = ROSTER
+    await h.call('team_roster_set', { team: 'demo', members: remaining })
+    h.status('ses-prod', 'idle')
+    await until(() => h.wakeCalls.length > 0)
+    await settle()
+
+    assert.deepEqual(h.wakeCalls, ['ses-art'])
+    const reports = h.reports.filter(report => report.kind === 'team/internal')
+    assert.equal(reports.length, 1)
+    assert.match(reports[0].text, /team demo 的成员 code/)
+    assert.match(reports[0].text, /不在账本名册里/)
+})
+
+test('额度恢复后，已有非用户准入等待的成员在 Claude 名额满时只收到一次面板用户发话', async t => {
+    const h = await demoTeam({ config: { maxRunning: 1 }, quota: { windows: { five_hour: { utilization: 0.9 } } } })
+    t.after(() => h.dispose())
+    gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': CLAUDE })
+    h.status('ses-prod', 'running')
+    const turn = 8
+    const inputs = [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
+    const decision = await h.admission().admit('ses-code', { turn, inputs })
+    h.waitingRecords.push({ sessionId: 'ses-code', role: 'team', cause: 'wait', reason: decision.wait, firstAt: 1, lastAt: 1, blockedTurn: turn })
+
+    const posted = await h.page('POST', 'post', { team: 'demo', to: ['code'], text: '额度恢复后先跑战斗用例' })
+    assert.equal(posted.status, 200)
+    assert.match(posted.body.delivered.code, /排队：five_hour 额度到了 70%/)
+    assert.deepEqual(h.deliveries, [])
+
+    h.setQuota({ windows: { five_hour: { utilization: 0.2 } } })
+    h.status('ses-watch', 'idle')
+    await until(() => h.deliveries.length > 0)
+    await settle()
+
+    assert.deepEqual(h.deliveries.map(delivery => delivery.to), ['ses-code'])
+    assert.match(h.deliveries[0].text, /额度恢复后先跑战斗用例/)
+    assert.deepEqual(h.wakeCalls, [])
+})
+
+for (const [title, human] of [
+    ['核心因工作树写入互斥拦下成员：互斥解除后只叫醒一次', false],
+    ['用户发话被工作树写入互斥拦下：互斥解除后 Claude 名额满也只叫醒一次', true],
+]) {
+    test(title, async t => {
+        const parent = await mkdtemp(join(tmpdir(), 'development_fake_waiting_member-'))
+        const h = await demoTeam({ config: { maxRunning: 1 } })
+        t.after(async () => { await h.dispose(); await rm(parent, { recursive: true, force: true }) })
+        gateModels(h, { 'ses-prod': CLAUDE, 'ses-code': human ? { provider: 'anthropic', model: 'opus' } : CODEX })
+        if (human) h.status('ses-prod', 'running')
+        const ledger = createLedger(h.tables)
+        await ledger.setRepo('demo', { path: join(parent, '..', 'development_fake_repo'), main: 'main', test: null, worktrees: parent }, 'hub')
+        const finish = worktreeWriters(h.ctx.core).begin(join(parent, 'code'), 'development_fake_writer')
+        try {
+            const turn = 8
+            const inputs = human
+                ? [{ sourceKind: 'ui', speaker: { kind: 'user' } }]
+                : [{ sourceKind: 'task-result', speaker: { kind: 'program', plugin: 'development_fake' } }]
+            assert.deepEqual(await h.admission().admit('ses-code', { turn, inputs }), { ok: true })
+            const reason = h.admission().beforeActive('ses-code', 'native')
+            assert.match(reason, /development_fake_writer/)
+            h.waitingRecords.push({ sessionId: 'ses-code', role: 'team', cause: 'wait', reason, firstAt: 1, lastAt: 1, blockedTurn: turn })
+            h.setWakeResult({ status: 'delivered' })
+            h.status('ses-code', 'idle')
+            await settle()
+            h.status('ses-watch', 'idle')
+            await settle()
+            assert.deepEqual(h.wakeCalls, [])
+        } finally { finish() }
+
+        h.status('ses-watch', 'idle')
+        await until(() => h.wakeCalls.length > 0)
+        await settle()
+        assert.deepEqual(h.wakeCalls, ['ses-code'])
+    })
+}
+
+test('内存守护暂缓开轮期间保留新旧群消息、核心等待和面板发话，逐个解除后由原有扫描接续', async t => {
+    const h = await demoTeam({ quota: { windows: { five_hour: { utilization: 0.9 } } } })
+    t.after(() => h.dispose())
+    const held = new Set()
+    h.ctx.core.memoryGuard = { held: sessionId => held.has(sessionId) }
+    const old = await h.page('POST', 'post', { team: 'demo', to: ['code'], text: '已经排着的群消息' })
+    assert.match(old.body.delivered.code, /额度/)
+    h.waitingRecords.push(
+        { sessionId: 'ses-art', role: 'team', cause: 'wait', reason: '并发已满', firstAt: 1, lastAt: 2, blockedTurn: 8 },
+        { sessionId: 'ses-watch', role: 'team', cause: 'wait', reason: '并发已满', firstAt: 1, lastAt: 2, blockedTurn: 9 },
+    )
+    h.setWakeResult(sessionId => {
+        const index = h.waitingRecords.findIndex(row => row.sessionId === sessionId)
+        h.waitingRecords.splice(index, 1)
+        return { status: 'delivered' }
+    })
+    h.status('ses-code', 'running')
+    held.add('ses-code')
+    held.add('ses-art')
+    h.setQuota(null)
+    const fresh = await h.page('POST', 'post', { team: 'demo', to: ['code'], text: '暂缓期间收到的群消息' })
+    const direct = await h.page('POST', 'say', { team: 'demo', member: 'code', text: '暂缓期间的面板发话' })
+    assert.match(fresh.body.delivered.code, /排队：内存守护/)
+    assert.equal(direct.body.queued, true)
+    assert.match(direct.body.reason, /内存守护/)
+    assert.match((await h.admission().admit('ses-code', { inputs: [{ speaker: { kind: 'user' } }] })).wait, /内存守护/)
+    assert.match(h.admission().beforeActive('ses-code', 'native'), /内存守护/)
+
+    h.status('ses-code', 'idle')
+    await until(() => h.wakeCalls.includes('ses-watch'))
+    assert.deepEqual(h.wakeCalls, ['ses-watch'])
+    assert.deepEqual(h.deliveries, [])
+    assert.deepEqual(h.prompts, [])
+    const [paused] = await h.call('team_list', {})
+    assert.deepEqual(paused.queued.map(row => row.messages), [[old.body.seq, fresh.body.seq]])
+    assert.deepEqual(paused.admissionWaiting.map(row => row.member), ['art'])
+    const member = await h.page('GET', 'member?team=demo&member=code')
+    assert.match(member.body.queuedReason, /内存守护/)
+    assert.deepEqual(member.body.pending.map(item => item.text), ['暂缓期间的面板发话'])
+
+    h.ctx.core.wake = async sessionId => {
+        assert.equal(held.has(sessionId), false)
+        return { status: 'delivered' }
+    }
+    const resume = sessionId => h.provided.team.resumeForMemory(sessionId, '上一轮 18:20 因本机内存不足被停，先看工作树和看板，从断处接着做', {
+        key: `resume-${sessionId}`, release: () => held.delete(sessionId),
+    })
+    assert.equal((await resume('ses-code')).status, 'delivered')
+    assert.deepEqual(h.wakeCalls, ['ses-watch'])
+    h.status('ses-watch', 'idle')
+    await until(() => h.deliveries.length === 2)
+    assert.deepEqual(h.wakeCalls, ['ses-watch'], '只解除 code，art 仍暂缓')
+    assert.equal((await resume('ses-art')).status, 'delivered')
+    h.status('ses-watch', 'idle')
+    await until(() => h.wakeCalls.includes('ses-art'))
+    assert.deepEqual(h.wakeCalls, ['ses-watch', 'ses-art'])
+    assert.deepEqual(h.deliveries.map(value => value.to), ['ses-code', 'ses-code', 'ses-art'])
+    assert.match(h.deliveries[0].text, /先看工作树和看板，从断处接着做/)
+    assert.match(h.deliveries[1].text, /已经排着的群消息[\s\S]+暂缓期间收到的群消息/)
+    assert.deepEqual(h.prompts.map(value => value.content[0].text), ['暂缓期间的面板发话'])
+    assert.deepEqual((await h.call('team_list', {}))[0].queued, [])
+    assert.deepEqual((await h.page('GET', 'member?team=demo&member=code')).body.pending, [])
+})
+
+test('内存守护接上被停成员，首轮收到接续话及保留的输入', async t => {
+    for (const pending of [true, false]) {
+        await t.test(pending ? '有待处理输入' : '只有接续话', async t => {
+            const pressure = memoryPressure()
+            const h = await makeHarness(t, { coreDeps: pressure.deps, coreConfig: { memoryGuard: { reportOnly: false } } })
+            const core = h.ctx.core
+            const hub = await h.createSession('development-fake-memory-hub')
+            const sessionId = 'development-fake-memory-team'
+            await h.createSession(sessionId)
+            const by = { kind: 'program', plugin: 'team-memory-test' }
+            await core.sessions.setHub(hub.session.id, { by })
+            const team = h.ctx.plugin(TeamModule, { queueCheckSeconds: 3600, gamePause: { enabled: false } })
+            t.after(() => team.dispose())
+            await team.await()
+            await h.ctx.tools.get('team_roster_set').execute({ team: 'demo', members: { code: ROSTER.code } }, { agent: hub })
+            await core.sessions.assign(sessionId, 'team', { team: 'demo', member: 'code', by })
+
+            const release = Promise.withResolvers()
+            t.after(release.resolve)
+            h.adapter.scripts.push(async function* () {
+                await release.promise
+                yield* textReply('原轮完成')
+            })
+            assert.equal((await core.deliver(sessionId, {
+                key: 'original-turn', text: '正在处理的工作', source: { kind: 'team-message' }, speaker: by,
+            })).status, 'delivered')
+            await waitFor(() => h.adapter.requests.length === 1, '成员开始处理原轮')
+            await pressure.tick()
+            release.resolve()
+            await waitFor(async () => (await h.turnEnds(sessionId)).at(-1)?.data.reason.kind === 'aborted', '成员原轮中止')
+
+            const original = '暂停期间收到的输入'
+            if (pending) {
+                assert.equal((await core.deliver(sessionId, {
+                    key: 'original-input', text: original, source: { kind: 'team-message' }, speaker: by, wake: 'next-turn',
+                })).status, 'delivered')
+            }
+            assert.equal(h.adapter.requests.length, 1)
+            await pressure.cool()
+            await waitFor(() => h.adapter.requests.length === 2, '成员真正开轮')
+            const messages = JSON.stringify(h.adapter.requests[1].messages)
+            if (pending) assert.ok(messages.includes(original))
+            assert.match(messages, /上一轮 \d\d:\d\d 因本机内存不足被停，先看工作树和看板，从断处接着做/)
+        })
+    }
+})
+
+test('从真停重启到默认只报后，被停的 team 成员收到新群消息并开轮', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'development_fake_team-memory-restart-'))
+    const cleanups = []
+    const lifecycle = { after: cleanup => cleanups.push(cleanup) }
+    const closeHost = async () => {
+        while (cleanups.length > 0) await cleanups.pop()()
+    }
+    t.after(async () => {
+        try { await closeHost() }
+        finally { await rm(root, { recursive: true, force: true, maxRetries: 3 }) }
+    })
+    const hubId = 'development-fake-memory-hub'
+    const sessionId = 'development-fake-memory-team'
+    const by = { kind: 'program', plugin: 'team-memory-test' }
+    const pressureBefore = memoryPressure()
+    const before = await makeHarness(lifecycle, {
+        root, controller: true, coreDeps: pressureBefore.deps, coreConfig: { memoryGuard: { reportOnly: false } },
+    })
+    const hubBefore = await before.createSession(hubId)
+    const agent = await before.createSession(sessionId)
+    await before.ctx.core.sessions.setHub(hubId, { by })
+    const teamBefore = before.ctx.plugin(TeamModule, { queueCheckSeconds: 3600, gamePause: { enabled: false } })
+    lifecycle.after(() => teamBefore.dispose())
+    await teamBefore.await()
+    await before.ctx.tools.get('team_roster_set').execute({ team: 'demo', members: { code: ROSTER.code } }, { agent: hubBefore })
+    await before.ctx.core.sessions.assign(sessionId, 'team', { team: 'demo', member: 'code', by })
+    const release = Promise.withResolvers()
+    lifecycle.after(release.resolve)
+    before.adapter.scripts.push(async function* () {
+        await release.promise
+        yield* textReply('原轮完成')
+    })
+    await before.ctx.tools.get('team_post').execute({ team: 'demo', to: ['code'], text: '正在处理的工作' }, { agent: hubBefore })
+    await waitFor(() => before.adapter.requests.length === 1, '成员在重启前开轮')
+    await pressureBefore.tick()
+    release.resolve()
+    await waitFor(async () => (await before.turnEnds(sessionId)).at(-1)?.data.reason.kind === 'aborted', '成员在重启前被内存守护停轮')
+    assert.equal(await before.ctx.sessions.flush(agent.session), true)
+    await closeHost()
+
+    const pressureAfter = memoryPressure()
+    const after = await makeHarness(lifecycle, { root, controller: true, coreDeps: pressureAfter.deps })
+    const team = after.ctx.plugin(TeamModule, { queueCheckSeconds: 3600, gamePause: { enabled: false } })
+    lifecycle.after(() => team.dispose())
+    await team.await()
+    const hub = await after.ctx.sessionController.resolveAgent(hubId)
+    if ('error' in hub) throw hub.error
+    const text = '重启后请继续处理接口'
+    const posted = JSON.parse(await after.ctx.tools.get('team_post').execute({ team: 'demo', to: ['code'], text }, { agent: hub.agent }))
+    assert.equal(posted.delivered.code, '叫醒了')
+    await waitFor(async () => (await after.turnEnds(sessionId)).at(-1)?.data.reason.kind === 'completed', '成员处理新消息并完成一轮')
+    assert.ok(after.adapter.requests.some(request => JSON.stringify(request.messages).includes(text)))
+})
+
+test('开轮预判放行后遇到内存守护，正在准备投递的群消息仍排队', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    let held = false
+    h.ctx.core.memoryGuard = { held: sessionId => held && sessionId === 'ses-code' }
+    const fit = h.ctx.core.effort.fit
+    h.ctx.core.effort.fit = async sessionId => {
+        await fit(sessionId)
+        held = true
+    }
+    const posted = await h.page('POST', 'post', { team: 'demo', to: ['code'], text: '准备投递时遇到暂缓' })
+    assert.match(posted.body.delivered.code, /排队：内存守护/)
+    assert.deepEqual(h.deliveries, [])
+    assert.deepEqual((await h.call('team_list', {}))[0].queued.map(row => row.messages), [[posted.body.seq]])
+    assert.match(h.admission().beforeActive('ses-code', 'native'), /内存守护/)
 })
 
 test('恢复扫描按 core.quota.state 跳过 limited，即使旧窗口数值低于线；正式准入比例规则不变', async t => {
@@ -1257,7 +2399,7 @@ async function teamHost(t) {
         assert.equal(healthyCleaned, false)
     }
     const mount = () => {
-        const fiber = host.ctx.plugin(TeamModule, { queueCheckSeconds: 3600 })
+        const fiber = host.ctx.plugin(TeamModule, { queueCheckSeconds: 3600, gamePause: { enabled: false } })
         t.after(() => fiber.dispose())
         return fiber
     }
@@ -1283,7 +2425,7 @@ test('team 真实登记、查询、重复拒绝、卸载重装和旧注销身份
     assert.equal(result.state, 'todo|')
     assert.equal(result.line, 'todo · development_fake：检查接口')
     assert.equal(typeof result.at, 'number')
-    const message = await h.fake.call('team_post', { text: 'development_fake：广播' })
+    const message = await h.fake.call('team_post', { text: 'development_fake：广播', to: 'all' })
     assert.deepEqual(await service.resolve({ kind: 'team', id: `demo#${message.seq}` }), { ok: true, state: 'replies:0', line: '没有回复' })
     await first.dispose()
     assert.deepEqual(await service.resolve({ kind: 'team', id: `demo/${item.id}` }), { ok: false, reason: 'unregistered' })
@@ -1370,4 +2512,25 @@ test('Windows 宿主未声明 ACL：面板话留在 directs，不唤醒；换执
     await until(() => h.prompts.length === 1 && h.wakeCalls.length === 1)
     assert.equal(h.prompts[0].requestId, `team-panel:${state.body.pending[0].id}`)
     assert.deepEqual((await h.page('GET', 'member?team=demo&member=code')).body.pending, [])
+})
+
+test('启动补交仅拦无关依赖时，Team 面板向健康成员发话和后台补交照常放行', async t => {
+    const h = await demoTeam()
+    t.after(() => h.dispose())
+    let blocked = new Set(['ses-art'])
+    h.drain.active = true
+    h.drain.blocks = sessionId => blocked.has(sessionId)
+
+    const okDirect = await h.page('POST', 'say', { team: 'demo', member: 'code', text: '给健康成员的话' })
+    assert.deepEqual(okDirect.body, { delivered: true, running: false })
+    assert.equal(h.prompts.length, 1)
+
+    const heldDirect = await h.page('POST', 'say', { team: 'demo', member: 'art', text: '给被压成员的话' })
+    assert.equal(heldDirect.body.queued, true)
+    assert.equal(h.prompts.length, 1)
+
+    blocked = new Set()
+    h.drain.emitStartupProgress()
+    await until(() => h.prompts.length === 2)
+    assert.deepEqual((await h.page('GET', 'member?team=demo&member=art')).body.pending, [])
 })

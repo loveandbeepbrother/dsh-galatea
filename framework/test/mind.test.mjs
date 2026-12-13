@@ -13,8 +13,8 @@ import { createUserMessage, makeHarness, ROUTE, SessionId, textReply, waitFor } 
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
 
-async function setup(t, config = {}) {
-    const h = await makeHarness(t)
+async function setup(t, config = {}, coreConfig) {
+    const h = await makeHarness(t, { coreConfig })
     const content = h.coreConfig.contentDirectory
     await mkdir(content, { recursive: true })
     await writeFile(join(content, 'personality.md'), '我是人格第一版。\n')
@@ -67,6 +67,64 @@ test('按轮固定版本：写入从下一轮生效；记下的那一轮的版�
     assert.match(stale.error, /已经变了[\s\S]*我是人格第二版/, '基于旧版本改不了，并带回当前内容')
 })
 
+test('中枢与团队成员心智按最终落盘全文提示，并按写权限分派巡检归属', async t => {
+    const hubParts = [
+        ['personality', 'assistant_persona_update', 'mind.personality', 'personality.md'],
+        ['cognition', 'assistant_cognition_update', 'mind.cognition', 'long-term-cognition.md'],
+        ['standing', 'assistant_standing_update', 'mind.standing', 'standing-memory.md'],
+        ['between_us', 'assistant_between_us_update', 'mind.between', 'between-us.md'],
+    ]
+    const teamParts = [
+        ['personality', 'assistant_persona_update', 'team.role.persona', 'teams/sample/writer/persona.md'],
+        ['cognition', 'assistant_cognition_update', 'team.role.cognition', 'teams/sample/writer/cognition.md'],
+        ['standing', 'assistant_standing_update', 'team.role.standing', 'teams/sample/writer/standing.md'],
+    ]
+    const limits = Object.fromEntries([...hubParts, ...teamParts].map(([, , category]) => [category, 2]))
+    limits['team.common'] = 2
+    const { h, content, call, turn } = await setup(t, {}, { sizeLimits: { limits } })
+    await h.ctx.core.sessions.assign('work', 'team', { team: 'sample', member: 'writer', by: BY })
+    const memberMind = 'team:sample:writer'
+    for (const parts of [hubParts, teamParts]) {
+        for (const [part, tool, category, path] of parts) {
+            const target = parts === teamParts ? { mind: memberMind } : {}
+            const args = { ...target, summary: '验证篇幅', ...(part === 'personality' ? { kind: 'daily' } : {}) }
+            const current = await call('main', 'assistant_mind_read', { ...target, part })
+            const atLimit = await call('main', tool, { ...args, text: '𠮷', baseHash: current.hash ?? '' })
+            assert.ok(atLimit.hash, atLimit.error)
+            assert.equal(atLimit.note, undefined)
+            const result = await call('main', tool, { ...args, text: '𠮷𠮷', baseHash: atLimit.hash })
+            assert.match(result.note, /上限 2 字（现在 3 字）/)
+            assert.ok(result.note.includes(h.ctx.core.sizeLimits.limitOf(category).guidance))
+            assert.equal(await readFile(join(content, path), 'utf8'), '𠮷𠮷\n')
+        }
+    }
+
+    for (const folder of ['_common', '_templates', 'sample']) {
+        const directory = join(content, 'teams', folder)
+        await mkdir(directory, { recursive: true })
+        await writeFile(join(directory, 'common.md'), '超过上限\n')
+    }
+    const scan = await h.ctx.core.sizeLimits.scan()
+    const ownerOf = path => scan.exceeded.find(item => item.path === join(content, path))?.ownerSessionId
+    for (const [, , , path] of hubParts) assert.equal(ownerOf(path), 'main')
+    assert.equal(ownerOf('teams/sample/writer/persona.md'), 'main')
+    assert.equal(ownerOf('teams/sample/writer/cognition.md'), 'work')
+    assert.equal(ownerOf('teams/sample/writer/standing.md'), 'work')
+    assert.equal(ownerOf('teams/_common/common.md'), 'main')
+    assert.equal(ownerOf('teams/sample/common.md'), null)
+    assert.equal(ownerOf('teams/_templates/common.md'), undefined)
+
+    const persona = await call('main', 'assistant_mind_read', { part: 'personality' })
+    const proposed = await call('main', 'assistant_persona_update', {
+        text: '🙂🙂', baseHash: persona.hash, kind: 'stable', summary: '验证确认后计数',
+    })
+    await turn('main', proposed.confirmPhrase)
+    const confirmed = await call('main', 'assistant_persona_decide', { candidate: proposed.candidate, decision: 'confirm' })
+    assert.equal(confirmed.state, 'confirmed')
+    assert.match(confirmed.note, /上限 2 字（现在 3 字）/)
+    assert.equal(await readFile(join(content, 'personality.md'), 'utf8'), '🙂🙂\n')
+})
+
 test('子会话第一轮沿用父会话正在跑的那一轮的版本：按会话头里的父会话找，不看文件现在是什么', async (t) => {
     const { h, content, agents, systemPrompt } = await setup(t)
     let release
@@ -109,6 +167,61 @@ test('谁能写：工作会话看不到写人格、认知的工具；后台思�
     assert.deepEqual(handed.source.speaker, { kind: 'program', plugin: MindModule.name })
     const cognition = await call('idle', 'assistant_mind_read', { part: 'cognition' })
     assert.ok((await call('idle', 'assistant_cognition_update', { text: '后台整理过的认知。', baseHash: cognition.hash, summary: '整理' })).commit !== undefined)
+})
+
+test('值班读取共享心智，专属开头段在文件缺失或为空时静默跳过', async (t) => {
+    const { h, content, call } = await setup(t, {}, { duty: { enabled: true } })
+    const reports = []
+    h.ctx.core.onReport(item => reports.push(item))
+    await h.ctx.core.sessions.setDuty('work', { by: BY })
+    const opening = id => h.ctx.core.segments.open(`duty-opening-${id}`, id)
+    const dutySegment = async id => (await opening(id)).find(entry => entry.name === 'duty')
+
+    assert.equal(await dutySegment('work'), undefined)
+    await writeFile(join(content, '值班.md'), ' \n')
+    assert.equal(await dutySegment('work'), undefined)
+    assert.deepEqual(reports.filter(item => item.kind === 'mind/file-missing'), [])
+    await writeFile(join(content, '值班.md'), '值班交接内容\n')
+    assert.equal((await dutySegment('work')).text, '值班交接内容')
+    assert.equal(await dutySegment('main'), undefined)
+    await writeFile(join(content, '值班.md'), '更新后的交接内容\n')
+    assert.deepEqual(await h.ctx.core.segments.changes('duty-opening-work', 'work'), ['（duty已更新）'])
+    await writeFile(join(content, '值班.md'), '')
+    assert.deepEqual(await h.ctx.core.segments.changes('duty-opening-work', 'work'), [])
+
+    const mindTools = (await call('work', null)).filter(name => MindModule.MIND_TOOLS.includes(name))
+    assert.deepEqual(mindTools, ['assistant_mind_read'])
+    assert.match((await call('work', 'assistant_mind_read', { part: 'personality' })).text, /人格第一版/)
+})
+
+test('自己的时间共享中枢心智，可以更新事实与提人格候选', async (t) => {
+    const { h, call } = await setup(t)
+    await h.createSession('personal')
+    await h.ctx.core.sessions.assign('personal', 'own-time', { by: BY })
+    const tools = await call('personal', null)
+    for (const name of MindModule.MIND_TOOLS) assert.equal(tools.includes(name), name !== 'assistant_persona_decide', name)
+    const persona = await call('personal', 'assistant_mind_read', { part: 'personality' })
+    assert.equal(persona.text, '我是人格第一版。\n')
+    const update = { text: '人格候选。', baseHash: persona.hash, summary: '调整表达' }
+    assert.match((await call('personal', 'assistant_persona_update', { ...update, kind: 'daily' })).error, /只能用 kind "stable" 提候选/)
+    const candidate = await call('personal', 'assistant_persona_update', { ...update, kind: 'stable' })
+    assert.equal(candidate.published, false)
+    assert.equal((await call('main', 'assistant_mind_read', { part: 'personality' })).text, persona.text)
+
+    const updates = [
+        ['cognition', 'assistant_cognition_update', '自己的时间更新的认知。'],
+        ['standing', 'assistant_standing_update', '自己的时间记下的事实。'],
+        ['between_us', 'assistant_between_us_update', '一起度过的片刻。'],
+    ]
+    for (const [part, tool, text] of updates) {
+        const { hash } = await call('personal', 'assistant_mind_read', { part })
+        assert.ok((await call('personal', tool, { text, baseHash: hash ?? '', summary: '更新' })).hash)
+        assert.equal((await call('main', 'assistant_mind_read', { part })).text, `${text}\n`)
+    }
+    const opening = await h.ctx.core.segments.open('own-time-opening', 'personal')
+    const mind = opening.find(entry => entry.name === MindModule.SEGMENT).text
+    for (const text of [persona.text.trim(), updates[0][2], updates[1][2]]) assert.ok(mind.includes(text))
+    assert.equal(opening.find(entry => entry.name === MindModule.BETWEEN_SEGMENT).text, updates[2][2])
 })
 
 test('确认人格只认用户本人：转交来的口令不算；本人回复以后新人格和候选状态一次提交；人格先变了候选作废', async (t) => {
@@ -219,14 +332,14 @@ test('谁能写常驻记忆：中枢和后台思考写，不走候选；工作�
     assert.equal(MindModule.permissions({ kind: 'session', role: 'hub' }).standing, true)
 })
 
-test('常驻记忆的篇幅：默认 3000 字，超了照样写，返回值里写明；上限可配，0 不限', async (t) => {
+test('常驻记忆默认上限为 9000 字，超限保留全文并提示', async (t) => {
     const { content, call } = await setup(t)
-    const long = '事'.repeat(3001)
+    const long = '事'.repeat(9000)
     const over = await call('main', 'assistant_standing_update', { text: long, baseHash: '', summary: '很长' })
-    assert.match(over.note, /超出篇幅上限 3000 字（现在 3001 字），已照样写入/)
-    assert.equal((await readFile(join(content, 'standing-memory.md'), 'utf8')).trim(), long)
+    assert.match(over.note, /超出篇幅上限 9000 字（现在 9001 字），已写入/)
+    assert.equal(await readFile(join(content, 'standing-memory.md'), 'utf8'), `${long}\n`)
     const read = await call('main', 'assistant_mind_read', { part: 'standing' })
-    assert.equal((await call('main', 'assistant_standing_update', { text: '事'.repeat(3000), baseHash: read.hash, summary: '压回去' })).note, undefined)
+    assert.equal((await call('main', 'assistant_standing_update', { text: '事'.repeat(8999), baseHash: read.hash, summary: '压回去' })).note, undefined)
 })
 
 test('别处改了常驻记忆：别的执行方下一轮只收到一句；开新对话（交接、切模型）带上最新的；自己改的不提', async (t) => {
@@ -296,4 +409,36 @@ test('常驻记忆文件还不存在时用 edits：报找不到，不创建文�
     const failed = await call('main', 'assistant_standing_update', { summary: '改', edits: [{ old: '某句。', new: '改。' }] })
     assert.match(failed.error, /找不到/)
     await assert.rejects(readFile(join(content, 'standing-memory.md'), 'utf8'), /ENOENT|no such file/)
+})
+
+test('心智更新拒收正文、摘要和替换片段中的非法控制字符，CRLF 文件照常编辑', async (t) => {
+    const { h, content, call } = await setup(t)
+    for (const [tool, part, file, extra] of [
+        ['assistant_cognition_update', 'cognition', 'long-term-cognition.md', {}],
+        ['assistant_standing_update', 'standing', 'standing-memory.md', {}],
+        ['assistant_persona_update', 'personality', 'personality.md', { kind: 'stable' }],
+        ['assistant_between_us_update', 'between_us', 'between-us.md', {}],
+    ]) {
+        const path = join(content, file)
+        const before = '原句。\r\n第二行。\r\n'
+        await writeFile(path, before)
+        const { hash } = await call('main', 'assistant_mind_read', { part })
+        assert.ok(hash, part)
+        for (const [args, code] of [
+            [{ text: '新正文\r路径' }, '000D'],
+            [{ summary: '改写\v', text: '新正文' }, '000B'],
+            [{ edits: [{ old: '原句。', new: '路径\u0082' }] }, '0082'],
+        ]) {
+            const rejected = await call('main', tool, { baseHash: hash, summary: '改写', ...extra, ...args })
+            assert.ok(rejected.error?.includes('U+' + code + '（疑似反斜杠路径被当成转义，路径请改用正斜杠）'), rejected.error ?? tool)
+            assert.equal(await readFile(path, 'utf8'), before)
+        }
+        assert.deepEqual(await h.ctx.core.content.list('candidates'), [])
+        const edited = await call('main', tool, {
+            summary: '改一句', ...part === 'personality' ? { kind: 'daily' } : {},
+            edits: [{ old: '原句。\n第二行。', new: '改句。\r\n第二行。' }],
+        })
+        assert.ok(edited.hash, edited.error ?? tool)
+        assert.equal(await readFile(path, 'utf8'), before.replace('原句。', '改句。'))
+    }
 })

@@ -4,12 +4,35 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { agyEnv, hookCommand, hooksConfig, sessionHome, writeHome } from '../agy/home.js'
+import { agyEnv, hookCommand, hooksConfig, latestAgyProgress, sessionHome, writeHome } from '../agy/home.js'
 import * as Home from '../agy/home.js'
+
+test('agy 进展取本对话的 transcript 和任务日志时间，收到 init 前扫描会话目录', async t => {
+    const home = await mkdtemp(join(tmpdir(), 'development-fake-cli-progress-'))
+    t.after(() => rm(home, { recursive: true, force: true }))
+    const generated = (id, ...parts) => join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', ...parts)
+    assert.equal(await latestAgyProgress(home), 0)
+    for (const [id, parts, at] of [
+        ['current', ['logs', 'transcript.jsonl'], 1_000],
+        ['current', ['logs', 'transcript_full.jsonl'], 2_000],
+        ['current', ['tasks', 'task.log'], 3_000],
+        ['current', ['tasks', 'other.txt'], 5_000],
+        ['another', ['logs', 'transcript.jsonl'], 4_000],
+    ]) {
+        await mkdir(generated(id, parts[0]), { recursive: true })
+        const path = generated(id, ...parts)
+        await writeFile(path, '')
+        await utimes(path, at / 1000, at / 1000)
+    }
+    assert.equal(await latestAgyProgress(home, 'current'), 3_000)
+    assert.equal(await latestAgyProgress(home), 4_000)
+    assert.equal(await latestAgyProgress(home, 'missing'), 0)
+    assert.equal(await latestAgyProgress(home, '../another'), 0)
+})
 
 test('P7：共享环境计划追踪请求来源，实际组装保留自定义变量且不放开隔离与运行时保护', () => {
     assert.equal(typeof Home.planAgyEnv, 'function', '需要共享的纯环境计划')
@@ -134,6 +157,74 @@ test('会话目录的三个文件：内容对；四个规则文件删掉、confi
         assert.deepEqual(JSON.parse(await readFile(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')), { mcpServers: {} })
     } finally {
         await rm(home, { recursive: true, force: true })
+    }
+})
+
+test('会话 skill 按配置目录名过滤，按真实源目录分组、排序和去重', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'galatea-skills-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const canonical = await realpath(root)
+    const profile = join(canonical, 'profile')
+    const shared = join(canonical, 'shared')
+    for (const dir of [join(shared, 'beta'), join(profile, 'local'), join(profile, 'synced'),
+        join(shared, 'alpha'), join(profile, '.trash')]) {
+        await mkdir(dir, { recursive: true })
+        await writeFile(join(dir, 'SKILL.md'), '---\nname: test\ndescription: test\n---\n')
+    }
+    await mkdir(join(profile, 'no-manifest'))
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    await symlink(join(shared, 'beta'), join(profile, 'b-alias'), linkType)
+    await symlink(join(shared, 'alpha'), join(profile, 'z-alias'), linkType)
+    await symlink(join(shared, 'alpha'), join(profile, 'a-alias'), linkType)
+    const profileEntry = { path: profile.replaceAll('\\', '/'), include_only: ['local'] }
+    const sharedEntry = { path: shared.replaceAll('\\', '/'), include_only: ['alpha', 'beta'] }
+
+    assert.deepEqual(await Home.resolveSessionSkills(profile, undefined), {
+        entries: [profileEntry, sharedEntry],
+        roots: [join(profile, 'local'), join(shared, 'alpha'), join(shared, 'beta')],
+    })
+    assert.deepEqual(await Home.resolveSessionSkills(profile, []), { entries: [], roots: [] })
+    assert.deepEqual(await Home.resolveSessionSkills(profile, ['z-alias', 'a-alias', 'alpha', 'B-ALIAS', 'synced', '.trash']), {
+        entries: [{ ...sharedEntry, include_only: ['alpha'] }],
+        roots: [join(shared, 'alpha')],
+    })
+})
+
+test('缺少 skill 根目录时静默，目录联接失效时告警并继续加载', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'galatea-skills-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const profile = await realpath(root)
+    await mkdir(join(profile, 'working'))
+    await writeFile(join(profile, 'working', 'SKILL.md'), '---\nname: working\ndescription: test\n---\n')
+    const missing = join(profile, 'missing')
+    await symlink(missing, join(profile, 'broken'), process.platform === 'win32' ? 'junction' : 'dir')
+    const warnings = []
+    const logger = { warn: (...args) => warnings.push(args) }
+    assert.deepEqual(await Home.resolveSessionSkills('', undefined, { logger }), { entries: [], roots: [] })
+    assert.deepEqual(await Home.resolveSessionSkills(missing, undefined, { logger }), { entries: [], roots: [] })
+    assert.deepEqual(warnings, [])
+
+    assert.deepEqual(await Home.resolveSessionSkills(profile, undefined, { logger }), {
+        entries: [{ path: profile.replaceAll('\\', '/'), include_only: ['working'] }],
+        roots: [join(profile, 'working')],
+    })
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0].map(String).join(' '), /broken/)
+})
+
+test('会话目录写入 skills.json，无 skill 的轮次和辅助请求清理旧配置', async t => {
+    const home = await mkdtemp(join(tmpdir(), 'galatea-home-'))
+    t.after(() => rm(home, { recursive: true, force: true }))
+    const file = join(home, '.gemini', 'config', 'skills.json')
+    const hooks = hooksConfig(event => `node hook.mjs agy ${event}`)
+    const skillEntries = [{ path: 'D:/development_fake/shared', include_only: ['alpha', 'beta'] }]
+    for (const next of [{ skillEntries: [] }, {}]) {
+        await writeHome(home, { hooks, skillEntries })
+        assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { entries: skillEntries })
+        assert.deepEqual(await temporaryFiles(home), [])
+
+        await writeHome(home, { hooks, ...next })
+        await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
     }
 })
 

@@ -18,8 +18,10 @@ function rig({ declared = true } = {}) {
         tokens: 250_000, epoch: 0, drain: false, quota: 'ok',
         activity: { busy: false, background: 0 },
         agent: { status: 'idle', inbox: { nextTurn: [], nextStep: [] } },
+        discardable: new Set(), heldSessions: new Set(),
         events: [],
     }
+    const quotaCalls = []
     const core = {
         deliver: async (sessionId, message) => {
             delivered.push({ sessionId, message })
@@ -27,12 +29,32 @@ function rig({ declared = true } = {}) {
         },
         report: (kind, data) => reports.push({ kind, ...data }),
         readEvents: async () => state.events,
-        drain: { get active() { return state.drain } },
+        drain: {
+            get active() { return state.drain },
+            discardable: message => state.discardable.has(message),
+            hasPendingHeld: sessionId => state.heldSessions.has(sessionId),
+        },
+        quota: {
+            state: async (sessionId) => {
+                quotaCalls.push(sessionId)
+                if (typeof sessionId !== 'string' || sessionId === '') throw new TypeError('missing sessionId')
+                return state.quota
+            },
+        },
     }
     const idle = createIdleHandoff({
         core,
         usage: async () => ({ tokens: state.tokens, window: 1_000_000, epoch: state.epoch }),
-        capabilities: async () => ({ activity: () => state.activity, quotaGate: { state: () => state.quota } }),
+        capabilities: async () => ({
+            activity: () => state.activity,
+            // 模拟原生执行方原始 quotaGate：不该被 idle.js 直接调用；若绕开核心调用且缺 sessionId 会异步拒绝。
+            quotaGate: {
+                state: async (sessionId) => {
+                    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('SESSION_QUERY_PERSISTENCE_FAILED: undefined')
+                    return state.quota
+                },
+            },
+        }),
         agentOf: () => state.agent,
         defaults: { minutes: 54, minTokens: 200_000 },
         speaker: SPEAKER,
@@ -52,7 +74,7 @@ function rig({ declared = true } = {}) {
         await settle()
     }
     const ended = (turn = 1, kind = 'completed') => idle.turnEnded('work-1', { type: 'turn/end', data: { turn, reason: { kind } } })
-    return { idle, timers, live, delivered, reports, state, fire, ended }
+    return { idle, timers, live, delivered, reports, quotaCalls, state, fire, ended }
 }
 
 test('没人声明不计时；声明了、用量够线才计时，按配置的分钟；不够线、线是 0 都不计', async () => {
@@ -108,12 +130,19 @@ test('到点都满足：投一条程序提示（来源、说话人、回复不�
     assert.equal(live().length, 1, '换了对话再计')
 })
 
-test('到点逐条再核：撤了声明、在一轮之中、收件箱有东西、有后台任务、执行方自己在跑、额度用完、在排空，都不投，也不算试过', async () => {
+test('到点逐条再核：有待处理输入、会话忙或撤了声明等情况暂缓交接，下次仍可计时', async () => {
     const cases = [
         ['撤了声明', (r) => { r.undeclare() }],
         ['会话在跑', (r) => { r.state.agent.status = 'running' }],
         ['收件箱下一轮有', (r) => { r.state.agent.inbox.nextTurn.push({}) }],
         ['收件箱下一步有', (r) => { r.state.agent.inbox.nextStep.push({}) }],
+        ['收件箱里有静默作业通知', (r) => {
+            r.state.agent.inbox.nextStep.push({ source: { kind: 'tool-jobs', form: 'notice' } })
+        }],
+        ['暂存区有待消费的静默作业通知', (r) => {
+            r.state.agent = undefined
+            r.state.heldSessions.add('work-1')
+        }],
         ['后台任务', (r) => { r.state.activity.background = 1 }],
         ['执行方自己开的一轮', (r) => { r.state.activity.busy = true }],
         ['额度用完', (r) => { r.state.quota = 'limited' }],
@@ -130,6 +159,24 @@ test('到点逐条再核：撤了声明、在一轮之中、收件箱有东西�
         await r.ended(2)
         assert.equal(r.live().length, 1, `${label}：没算试过，下次照样计时`)
     }
+})
+
+test('两段收件箱里的参考通知都可舍弃时，照常发闲置交接提示', async () => {
+    const { state, ended, fire, delivered } = rig()
+    await ended()
+    const notices = [
+        { kind: 'agent-instructions' },
+        { kind: 'working-directory' },
+        { kind: 'schedule', form: 'notice' },
+        { kind: 'user-approval' },
+        { kind: 'plan-mode', form: 'notice' },
+    ].map(source => ({ source }))
+    state.discardable = new Set(notices)
+    state.agent.inbox.nextTurn.push(notices[0])
+    state.agent.inbox.nextStep.push(...notices.slice(1))
+    await fire()
+    assert.equal(delivered.length, 1)
+    assert.equal(delivered[0].message.source.kind, IDLE_HANDOFF_SOURCE)
 })
 
 test('结算：提示那一轮结束时没调交接报 missed，被拒报 missed 带原因，调成了不报，这一轮失败报 failed；别的轮不结算', async () => {
@@ -201,4 +248,18 @@ test('投不进去（deliver 说 unavailable）报 failed', async () => {
     await settle()
     assert.deepEqual(reports.map(item => item.kind), ['context/idle-handoff-failed'])
     assert.match(reports[0].text, /会话不在/)
+})
+
+test('原生会话闲置交接统一走异步 core.quota.state(sessionId)，不绕开核心调原始 quotaGate', async () => {
+    const r = rig()
+    r.state.quota = 'limited'
+    await r.ended()
+    await r.fire()
+    assert.deepEqual(r.quotaCalls, ['work-1'])
+    assert.equal(r.delivered.length, 0, '异步额度受限时应拦下闲置交接')
+    r.state.quota = 'ok'
+    await r.ended(2)
+    await r.fire()
+    assert.deepEqual(r.quotaCalls, ['work-1', 'work-1'])
+    assert.equal(r.delivered.length, 1, '额度恢复后携带正确 sessionId 正常投递')
 })

@@ -89,13 +89,13 @@ test('旧卡按标题、问题、原因和按行写的选项生成纯文本', ()
 
 test('批次开场按转发顺序列紧凑编号并给出可用的回复示例', () => {
     const items = [decide, { ...decide, id: 'decide-19' }]
-    const batch = formatDecisionBatch('侠隐诀', items)
-    assert.equal(batch.batchIntro, '侠隐诀 有 2 条要你拍板：18、19。一条回一个字母就行，可以一起回，比如“18A 19B”；想加意见就跟在后面。')
+    const batch = formatDecisionBatch('示例项目', items)
+    assert.equal(batch.batchIntro, '示例项目 有 2 条要你拍板：18、19。一条回一个字母就行，可以一起回，比如“18A 19B”；想加意见就跟在后面。')
     assert.deepEqual(batch.relays, items.map(item => formatDecisionRelay(item)))
 
     const legacy = { id: 'decide-old', revision: 1, title: '旧卡' }
-    const legacyBatch = formatDecisionBatch('侠隐诀', [legacy])
+    const legacyBatch = formatDecisionBatch('示例项目', [legacy])
     assert.match(legacyBatch.batchIntro, /1 条要你拍板：decide-old。一条回一个选项或写下你的决定/)
     assert.deepEqual(legacyBatch.relays, [formatDecisionRelay(legacy)])
-    assert.deepEqual(formatDecisionBatch('侠隐诀', []), { batchIntro: '侠隐诀 没有要你拍板的事项。', relays: [] })
+    assert.deepEqual(formatDecisionBatch('示例项目', []), { batchIntro: '示例项目 没有要你拍板的事项。', relays: [] })
 })

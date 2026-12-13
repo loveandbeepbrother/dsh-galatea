@@ -6,6 +6,10 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 
 import { createTurnHooks } from '../agy/hooks.js'
 import * as CoreHooks from '../../framework/core/hooks.js'
@@ -64,6 +68,41 @@ function stopInput(fields = {}) {
 function invocationInput(conversationId = MAIN) {
     return hookInput('PreInvocation', { conversationId, invocationNum: 0 })
 }
+
+test('只有主对话交插话，PreInvocation 合并 toolAfter 上下文，后台空档由主对话钩子复位', async () => {
+    const batch = { text: '新指令', ackId: 'ack-1' }
+    const queue = [batch]
+    const waiting = []
+    const turn = makeTurn({ takeSteer: () => queue.shift(), waitingBackground: value => waiting.push(value) })
+    turn.answers.set('toolAfter', { context: '工具后的提示' })
+    await turn.hooks.toolDone({ name: 'run_command', stepIndex: 4, parameters: {}, output: '结果' })
+    assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput(SUB)), {})
+    assert.deepEqual(await turn.hooks.handle('Stop', stopInput({ conversationId: SUB })), {})
+    assert.equal(queue.length, 1)
+    assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {
+        result: { injectSteps: [{ systemMessage: { systemMessage: '工具后的提示\n\n新指令' } }] },
+        steerAck: batch.ackId,
+    })
+    await turn.hooks.handle('Stop', stopInput({ fullyIdle: false }))
+    await turn.hooks.handle('PreToolUse', hookInput('PreToolUse'))
+    await turn.hooks.handle('Stop', stopInput({ fullyIdle: false }))
+    await turn.hooks.handle('PreInvocation', invocationInput())
+    assert.deepEqual(waiting, [false, true, false, true, false])
+})
+
+test('两个 Stop 时机都先交出插话，只在完全空闲且无插话时核对定稿', async () => {
+    const queue = ['后台尚未完成', '完全空闲'].map(text => ({ text, ackId: text }))
+    const turn = makeTurn({ takeSteer: () => queue.shift() })
+    for (const [fullyIdle, reason] of [[false, '后台尚未完成'], [true, '完全空闲']]) {
+        assert.deepEqual(await turn.hooks.handle('Stop', stopInput({ fullyIdle })), {
+            result: { decision: 'continue', reason }, steerAck: reason,
+        })
+        assert.deepEqual(turn.calls, [])
+    }
+    assert.deepEqual(await turn.hooks.handle('Stop', stopInput()), {})
+    assert.deepEqual(await turn.hooks.handle('Stop', stopInput()), {})
+    assert.deepEqual(turn.calls.map(call => call.event), ['turnEnd'])
+})
 
 test('PreToolUse：toolBefore 拒了交回 deny 和理由，放行交回 allow，工具的字段和子智能体都对', async () => {
     const turn = makeTurn()
@@ -133,6 +172,102 @@ test('执行方自己拒的几样工具：不调 toolBefore，理由写给模型
     }
     assert.ok(refusals[0].reason.includes('IsDaemon'), '后台命令要说明白是 IsDaemon 那一条')
     assert.equal(turn.calls.length, 0, '执行方自己拒的不交 toolBefore')
+})
+
+test('PreToolUse：skill 目录只放行真实目录内的读取，其他工具仍由 toolBefore 判断', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'galatea-skill-hooks-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const skill = join(await realpath(root), 'skill')
+    const other = join(root, 'skill-other')
+    const skillFile = join(skill, 'references', 'guide.md')
+    const otherFile = join(other, 'SKILL.md')
+    await mkdir(join(skill, 'references'), { recursive: true })
+    await mkdir(other)
+    await writeFile(skillFile, 'guide')
+    await writeFile(otherFile, 'other')
+    await symlink(other, join(skill, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    const pathsOutsideSkill = [
+        otherFile,
+        `${skill}/../skill-other/SKILL.md`,
+        join(skill, 'linked', 'SKILL.md'),
+        skill,
+    ]
+    for (const allowedSkillRoots of [[skill], () => [skill]]) {
+        const turn = makeTurn({ allowedSkillRoots })
+        const denied = { decision: 'deny', reason: '不在文件访问范围内' }
+        turn.answers.set('toolBefore', { deny: denied.reason })
+        const decide = (name, args) => turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+            cwd: root,
+            toolCall: { name, args: JSON.stringify(args) },
+        }))
+        assert.deepEqual(await decide('read_file', { Path: skillFile }), { decision: 'allow' })
+        assert.deepEqual(turn.calls, [])
+
+        for (const Path of pathsOutsideSkill) {
+            assert.deepEqual(await decide('read_file', { Path }), denied, Path)
+        }
+        assert.deepEqual(await decide('write_file', { Path: skillFile, Content: 'demo' }), denied)
+        assert.deepEqual(await decide('edit_file', { Path: skillFile, Target: 'guide', Replacement: 'demo' }), denied)
+        assert.deepEqual(await decide('run_command', { CommandLine: 'echo demo', Cwd: skill }), denied)
+        assert.deepEqual(turn.calls.map(({ event, input }) => [event, input.tool.name]), [
+            ...pathsOutsideSkill.map(() => ['toolBefore', 'read_file']),
+            ['toolBefore', 'write_file'],
+            ['toolBefore', 'edit_file'],
+            ['toolBefore', 'run_command'],
+        ])
+    }
+
+    await rm(skill, { recursive: true })
+    await symlink(other, skill, process.platform === 'win32' ? 'junction' : 'dir')
+    const turn = makeTurn({ allowedSkillRoots: [skill] })
+    turn.answers.set('toolBefore', { deny: 'skill 根目录已更换' })
+    assert.deepEqual(await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+        toolCall: { name: 'read_file', args: JSON.stringify({ Path: join(skill, 'SKILL.md') }) },
+    })), { decision: 'deny', reason: 'skill 根目录已更换' })
+})
+
+test('PreToolUse：只放行已交付图片的真实单文件，链接逃逸、邻居和写入走原有检查', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'galatea-image-hooks-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const attachments = join(root, 'attachments')
+    const outside = join(root, 'outside')
+    await mkdir(attachments)
+    await mkdir(outside)
+    const path = join(attachments, 'development_fake_delivered')
+    const other = join(attachments, 'development_fake_other')
+    const linked = join(attachments, 'linked')
+    for (const file of [path, other, join(outside, 'development_fake_delivered')]) await writeFile(file, 'development_fake')
+    await symlink(outside, linked, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const allowedImagePaths = new Set([await realpath(path)])
+    const turn = makeTurn({ allowedImagePaths: () => allowedImagePaths })
+    const denied = { decision: 'deny', reason: '附件目录受保护' }
+    turn.answers.set('toolBefore', { deny: denied.reason })
+    const decide = (name, args) => turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+        cwd: attachments,
+        toolCall: { name, args: JSON.stringify(args) },
+    }))
+    for (const Path of [path, 'development_fake_delivered']) {
+        assert.deepEqual(await decide('read_file', { Path }), { decision: 'allow' })
+    }
+    assert.deepEqual(turn.calls, [])
+    for (const Path of [attachments, other, join(linked, 'development_fake_delivered')]) {
+        assert.deepEqual(await decide('read_file', { Path }), denied)
+    }
+    assert.deepEqual(await decide('write_file', { Path: path, Content: 'demo' }), denied)
+    assert.deepEqual(await decide('edit_file', { Path: path, Target: 'development_fake', Replacement: 'demo' }), denied)
+    assert.deepEqual(await decide('run_command', { CommandLine: 'echo demo', Cwd: attachments }), denied)
+    for (const name of ['glob', 'grep']) assert.equal((await decide(name, { Path: path })).decision, 'deny')
+
+    const uppercase = (await realpath(path)).toUpperCase()
+    for (const [platform, expected] of [['win32', { decision: 'allow' }], ['linux', denied]]) {
+        const sameFile = makeTurn({ allowedImagePaths: () => new Set([uppercase]), platform })
+        sameFile.answers.set('toolBefore', { deny: denied.reason })
+        assert.deepEqual(await sameFile.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+            toolCall: { name: 'read_file', args: JSON.stringify({ Path: path }) },
+        })), expected)
+    }
 })
 
 test('调 dsh 服务器的 call_mcp_tool 直接放行、不调 toolBefore；调别的 MCP 服务器照常调', async () => {
@@ -288,6 +423,88 @@ test('PreInvocation 等到工具后提示才交；达到等待上限时继续并
     const report = blocked.reports.find(entry => entry.kind === 'cli/hook-wait')
     assert.equal(report?.detail.sessionId, 'sess-demo')
     assert.equal(report?.detail.data.activeTools, 2)
+})
+
+test('PreInvocation 放行运行中的后台工具步，收到 PostToolUse 后等待结束事件', async () => {
+    const turn = makeTurn({ waitMs: 0 })
+    turn.state.activeTools = 1
+    const fields = { stepIdx: 4, toolCall: { name: 'run_command', args: '{"CommandLine":"echo demo"}' } }
+    assert.deepEqual(await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', fields)), { decision: 'allow' })
+    assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {})
+    assert.deepEqual(turn.reports, [])
+
+    assert.deepEqual(await turn.hooks.handle('PostToolUse', hookInput('PostToolUse', fields)), {})
+    assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {})
+    assert.deepEqual(turn.reports.map(entry => entry.kind), ['cli/hook-wait'])
+    assert.equal(turn.reports[0].detail.data.activeTools, 1)
+})
+
+test('Stop(fullyIdle: true) 等读取者的活跃工具步归零才调用 turnEnd', async () => {
+    const turn = makeTurn()
+    turn.state.activeTools = 1
+    assert.deepEqual(await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+        stepIdx: 4, toolCall: { name: 'invoke_subagent', args: '{}' },
+    })), { decision: 'allow' })
+
+    const stopped = turn.hooks.handle('Stop', stopInput())
+    await setImmediate()
+    assert.deepEqual(turn.calls.map(call => call.event), ['toolBefore'])
+    turn.state.activeTools = 0
+    assert.deepEqual(await stopped, {})
+    assert.deepEqual(turn.calls.map(call => call.event), ['toolBefore', 'turnEnd'])
+    assert.deepEqual(turn.reports, [])
+})
+
+test('PreToolUse 拒绝的工具步仍让 PreInvocation 等待结束事件', async () => {
+    const turn = makeTurn({ waitMs: 0 })
+    turn.state.activeTools = 1
+    turn.answers.set('toolBefore', { deny: '不批准这次调用' })
+    assert.equal((await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+        stepIdx: 4, toolCall: { name: 'run_command', args: '{"CommandLine":"echo demo"}' },
+    }))).decision, 'deny')
+
+    assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {})
+    assert.deepEqual(turn.reports.map(entry => entry.kind), ['cli/hook-wait'])
+})
+
+test('toolDone 和 subagentDone 清理未收到 PostToolUse 的工具步', async () => {
+    for (const [done, toolCall] of [
+        ['toolDone', { name: 'call_mcp_tool', args: '{"ServerName":"dsh","ToolName":"assistant_search","Args":{}}' }],
+        ['subagentDone', { name: 'invoke_subagent', args: '{}' }],
+    ]) {
+        const turn = makeTurn({ waitMs: 0 })
+        assert.deepEqual(await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+            stepIdx: 4, toolCall,
+        })), { decision: 'allow' })
+        turn.state.activeTools = 1
+        assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {})
+        assert.deepEqual(turn.reports, [])
+
+        await turn.hooks[done]({ stepIndex: 4, name: toolCall.name, parameters: JSON.parse(toolCall.args) })
+        assert.deepEqual(await turn.hooks.handle('PreInvocation', invocationInput()), {})
+        assert.deepEqual(turn.reports.map(entry => entry.kind), ['cli/hook-wait'], done)
+    }
+})
+
+test('后台工具步运行时，PreInvocation 仍等待已开始的 toolAfter 并带出上下文', async () => {
+    const turn = makeTurn()
+    turn.state.activeTools = 1
+    assert.deepEqual(await turn.hooks.handle('PreToolUse', hookInput('PreToolUse', {
+        stepIdx: 4, toolCall: { name: 'invoke_subagent', args: '{}' },
+    })), { decision: 'allow' })
+
+    let release
+    turn.answers.set('toolAfter', () => new Promise(resolve => { release = resolve }))
+    const after = turn.hooks.toolDone({ stepIndex: 3, name: 'read_file', output: 'demo' })
+    const invocation = turn.hooks.handle('PreInvocation', invocationInput())
+    await setImmediate()
+    release({ context: '工具后的提示' })
+
+    assert.deepEqual(await invocation, {
+        injectSteps: [{ systemMessage: { systemMessage: '工具后的提示' } }],
+    })
+    await after
+    assert.deepEqual(turn.reports, [])
 })
 
 test('Stop：子智能体、不是正常停、有错、没有 fullyIdle 的都不判；正常时交 turnEnd，草稿取最后一段', async () => {

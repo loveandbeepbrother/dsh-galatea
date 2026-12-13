@@ -6,14 +6,15 @@
  *   的绑定（缺了从 Goal 创建事件所在那一轮恢复）→ 会话本身的绑定 → 原生子代理取父会话这一轮的 → 读当前文件、
  *   存成版本再绑定。插件启用时已经在跑、又没有任何绑定的那一轮不补人格（补了会前几步没有、后几步有），
  *   下一轮生效，并报一条 `mind/suppressed-open-turn`。
- * - **谁能写**（默认配置，用工具的 `allow` 实现，不能写的工具不列给它）：
- *   人格——中枢写，稳定变化要用户本人确认；后台思考、外部调用方只能提候选；工作会话不能。
- *   长期认知——中枢、后台思考、外部调用方写；工作会话不能。常驻记忆——中枢、后台思考写，改了就是事实变了，不走候选；
+ * - **谁能写 hub**（默认配置）：
+ *   人格——中枢写，稳定变化要用户本人确认；后台思考、自己的时间、外部调用方只能提候选；工作会话不能。
+ *   长期认知——中枢、后台思考、自己的时间、外部调用方写；工作会话不能。常驻记忆——中枢、后台思考、自己的时间写，改了就是事实变了，不走候选；
  *   工作会话和外部调用方只读。确认、撤回候选只有中枢。没定角色的会话按工作会话算。
+ * - **谁能写 team**：中枢和非只读外部调用方直接写人格、长期认知和常驻记忆；成员写自己的长期认知和常驻记忆。
  * - **候选**：不是中枢提的，心智模块自己经 `core.deliver('hub')` 转交中枢，请它向用户确认。
  * - **确认**：调用会话里候选提出以后最近一条用户本人的消息（`core.provenance.latestFromUser`）含确认口令，
  *   人格的哈希还是候选记下的那个；新人格和候选状态在一次 `content.write` 里提交。
- * - **“我们之间”**：最近的共同经历、用户近来在意的事、彼此的默契和变化（陪伴的连续性，不只是协作规则）。中枢和后台思考写，
+ * - **“我们之间”**：最近的共同经历、用户近来在意的事、彼此的默契和变化（陪伴的连续性，不只是协作规则）。中枢、后台思考、自己的时间写，
  *   整份替换；单独一段（`between-us`），接在心智段后面，开对话时定下、别处改了提一句。不进按轮固定的版本：版本记录的 schema
  *   是严格的，加一份要加字段，回退到旧包会读不了新版本。没有这个文件按空，不算异常。
  * - 篇幅上限是配置：超了照样写，返回值里写明。
@@ -23,12 +24,17 @@
  * @module @loveandbeepbrother/dsh-galatea/mind
  */
 
+import { assertNoControlChars } from '../core/content.js'
+import { openStorageDomain, sqliteDomainPath } from '../core/open-storage-domain.js'
+import { readSizeLimitDirectory } from '../core/size-limits.js'
 import { describeError } from '../executor/errors.js'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { CANDIDATE_CODE, candidateCode, confirms, formatCandidate, parseCandidate, withState } from './candidates.js'
 import { composeText, createVersions, mindDomainSpec } from './versions.js'
 import { applyEdits, describeEditError } from '../core/text-edits.js'
+import { canonicalPath } from '../rule-review/match.js'
+import { join, relative, sep } from 'node:path'
 
 export const name = 'mind-framework-mind'
 export const inject = ['core', 'storageDomain', 'sessionProjections', 'agents']
@@ -43,6 +49,8 @@ const WRITES = Object.freeze([SEGMENT])
 const BETWEEN_WRITES = Object.freeze([BETWEEN_SEGMENT])
 const SPEAKER = Object.freeze({ kind: 'program', plugin: name })
 const PART_LABELS = Object.freeze({ persona: '人格', cognition: '长期认知', standing: '常驻记忆', between: '“我们之间”' })
+const HUB_CATEGORIES = { persona: 'mind.personality', cognition: 'mind.cognition', standing: 'mind.standing', between: 'mind.between' }
+const TEAM_CATEGORIES = { persona: 'team.role.persona', cognition: 'team.role.cognition', standing: 'team.role.standing' }
 /** 可以没有的文件：没有按空，不报。 */
 const OPTIONAL_PARTS = new Set(['standing', 'between'])
 
@@ -51,11 +59,8 @@ export const Config = Schema.object({
     cognitionFile: Schema.string().default('long-term-cognition.md').description('长期认知文件（相对内容库）'),
     standingFile: Schema.string().default('standing-memory.md').description('常驻记忆文件（相对内容库）；没有这个文件按空，不算异常'),
     candidatesDirectory: Schema.string().default('candidates').description('人格候选的目录（相对内容库）'),
-    personaMaxChars: Schema.natural().default(0).description('人格的篇幅上限（字），超了照样写、返回值里写明；0 不限'),
-    cognitionMaxChars: Schema.natural().default(0).description('长期认知的篇幅上限（字）；0 不限'),
-    standingMaxChars: Schema.natural().default(3000).description('常驻记忆的篇幅上限（字），超了照样写、返回值里写明；0 不限'),
     betweenFile: Schema.string().default('between-us.md').description('“我们之间”的文件（相对内容库）；没有这个文件按空，不算异常'),
-    betweenMaxChars: Schema.natural().default(1000).description('“我们之间”的篇幅上限（字），超了照样写、返回值里写明；0 不限'),
+    dutyFile: Schema.string().default('值班.md').description('值班开头段文件（相对内容库）；没有这个文件时跳过'),
     confirmTemplate: Schema.string().default('确认人格 {code}').description('用户确认人格候选要说的话，{code} 换成候选编号'),
 })
 
@@ -78,8 +83,8 @@ export function permissions(who, target) {
         return { read: true, personaDaily: false, personaCandidate: false, cognition: true, standing: true, between: false, decide: false }
     }
     if (key.startsWith('team:')) {
-        if (who?.kind === 'session' && who.role === 'hub') return { read: true, personaDaily: true, personaCandidate: false, cognition: false, standing: false, between: false, decide: false }
-        if (who?.kind === 'external') return { read: true, personaDaily: !who.readOnly, personaCandidate: false, cognition: false, standing: false, between: false, decide: false }
+        if (who?.kind === 'session' && who.role === 'hub') return { read: true, personaDaily: true, personaCandidate: false, cognition: true, standing: true, between: false, decide: false }
+        if (who?.kind === 'external') return { read: true, personaDaily: !who.readOnly, personaCandidate: false, cognition: !who.readOnly, standing: !who.readOnly, between: false, decide: false }
         return { read: false, personaDaily: false, personaCandidate: false, cognition: false, standing: false, between: false, decide: false }
     }
     if (key !== 'hub') return { read: false, personaDaily: false, personaCandidate: false, cognition: false, standing: false, between: false, decide: false }
@@ -87,6 +92,7 @@ export function permissions(who, target) {
     if (who?.kind !== 'session') return { read: true, personaDaily: false, personaCandidate: false, cognition: false, standing: false, between: false, decide: false }
     switch (who.role) {
         case 'hub': return { read: true, personaDaily: true, personaCandidate: true, cognition: true, standing: true, between: true, decide: true }
+        case 'own-time':
         case 'background': return { read: true, personaDaily: false, personaCandidate: true, cognition: true, standing: true, between: true, decide: false }
         // 交接整理只管事实：人格、长期认知和“我们之间”不归它，看到要改的告诉中枢。
         case 'tidy': return { read: true, personaDaily: false, personaCandidate: false, cognition: false, standing: true, between: false, decide: false }
@@ -96,11 +102,18 @@ export function permissions(who, target) {
 
 export async function apply(ctx, config) {
     const core = ctx.core
-    const domain = await ctx.storageDomain.open(mindDomainSpec)
+    const domain = await openStorageDomain(ctx, mindDomainSpec, sqliteDomainPath(ctx, mindDomainSpec))
     ctx.effect(() => () => domain.close?.(), 'mind-framework-mind: domain')
     const versions = createVersions(domain)
     const phrase = code => config.confirmTemplate.replaceAll('{code}', code)
     const files = { persona: config.personaFile, cognition: config.cognitionFile, standing: config.standingFile, between: config.betweenFile }
+    ctx.effect(() => core.sizeLimits.registerScanner('mind', scanMind), 'mind-framework-mind: size limits')
+    ctx.inject(['ruleReview'], sub => {
+        sub.effect(() => sub.ruleReview.registerRules('mind-templates', () => config.dutyFile ? [{
+            id: 'mind-duty-template', paths: [config.dutyFile],
+            audience: '值班会话（duty）每轮开轮前经 duty 开头段读取；定义值班会话的职责与执行规矩。',
+        }] : []), 'mind-framework-mind: rule-review templates')
+    })
 
     function mindOf(sessionId) {
         const team = sessionId === undefined || sessionId === null ? null : core.sessions.teamOf(sessionId)
@@ -121,6 +134,63 @@ export async function apply(ctx, config) {
         const [, team, member] = match
         const prefix = `teams/${team}/${member}`
         return { persona: `${prefix}/persona.md`, cognition: `${prefix}/cognition.md`, standing: `${prefix}/standing.md` }
+    }
+
+    async function scanMind() {
+        const root = core.content.root
+        if (root === null) return []
+        const hub = core.sessions.hub()
+        const teamService = ctx.get('team')
+        const candidates = Object.entries(files).map(([part, file]) => ({
+            categoryId: HUB_CATEGORIES[part], path: join(root, file), label: PART_LABELS[part], ownerSessionId: hub, ownerLabel: '中枢',
+        }))
+        const unreadableRoots = []
+        async function list(directory) {
+            const { entries, status } = await readSizeLimitDirectory(directory)
+            if (status === 'unreadable') unreadableRoots.push(directory)
+            return entries
+        }
+
+        const teamsRoot = join(root, 'teams')
+        for (const team of await list(teamsRoot)) {
+            if (!team.isDirectory() || team.name === '_templates') continue
+            const directory = join(teamsRoot, team.name)
+            const common = team.name === '_common'
+            const producer = common ? hub : teamService?.producerSessionOf(team.name) ?? null
+            for (const entry of await list(directory)) {
+                if ((entry.isFile() || entry.isSymbolicLink()) && entry.name.toLowerCase().endsWith('.md')) {
+                    candidates.push({
+                        categoryId: 'team.common', path: join(directory, entry.name), label: entry.name,
+                        ownerSessionId: producer, ownerLabel: common ? '中枢' : `${team.name} 制作人`,
+                    })
+                } else if (!common && entry.isDirectory()) {
+                    const member = teamService == null
+                        ? core.sessions.membersOf(team.name).find(id => core.sessions.teamOf(id)?.member === entry.name) ?? null
+                        : teamService.memberSessionOf(team.name, entry.name)
+                    for (const [part, categoryId] of Object.entries(TEAM_CATEGORIES)) {
+                        candidates.push({
+                            categoryId, path: join(directory, entry.name, `${part}.md`), label: PART_LABELS[part],
+                            ownerSessionId: part === 'persona' ? hub : member,
+                            ownerLabel: part === 'persona' ? '中枢' : `${team.name}/${entry.name}`,
+                        })
+                    }
+                }
+            }
+        }
+        return { candidates, unreadableRoots }
+    }
+
+    function ruleWriteTarget(path) {
+        const root = core.content.root
+        const target = canonicalPath(path, root)
+        for (const part of ['persona', 'cognition', 'standing']) {
+            if (target === canonicalPath(files[part], root)) return { mind: 'hub', part }
+        }
+        const rel = relative(canonicalPath(root), target).split(sep).join('/')
+        const match = /^teams\/([a-z0-9-]+)\/([a-z0-9-]+)\/(persona|cognition|standing)\.md$/.exec(rel)
+        if (match === null) return undefined
+        const [, team, member, part] = match
+        return { mind: `team:${team}:${member}`, part }
     }
 
     /* ------------------------------------------------------------------ 读文件 */
@@ -152,6 +222,27 @@ export async function apply(ctx, config) {
             if (first.every((part, index) => part.hash === second[index].hash)) return { persona: second[0].text, cognition: second[1].text, standing: second[2].text }
         }
         throw new Error('心智：人格、长期认知、常驻记忆一直在变，读不到稳定的一份')
+    }
+
+    async function readTeamCommon() {
+        const entries = (await core.content.list('teams/_common')).filter(entry => entry.path.endsWith('.md'))
+            .sort((left, right) => left.path.split('/').at(-1).localeCompare(right.path.split('/').at(-1)))
+        const contents = []
+        for (const entry of entries) {
+            const stored = await core.content.read(entry.path)
+            if (stored !== null) contents.push(stored.text)
+        }
+        return contents.join('\n\n')
+    }
+
+    async function ruleReviewContext(sessionId) {
+        const mind = mindOf(sessionId)
+        const stable = await readStable(mind.files, mind.key === 'hub')
+        return { ...stable, team: mind.team, common: mind.team === undefined ? '' : await readTeamCommon() }
+    }
+
+    function isRuleReviewer(sessionId) {
+        return sessionId != null && ctx.get('ruleReview')?.isReviewer(String(sessionId)) === true
     }
 
     /* ------------------------------------------------------------------ 这一轮的版本 */
@@ -285,6 +376,7 @@ export async function apply(ctx, config) {
         // 读不出就不往下跑：没有人格的一轮不该当成正常的一轮。
         onError: 'fail',
         text: async ({ agent, sessionId }) => {
+            if (isRuleReviewer(sessionId ?? agent?.session?.id)) return ''
             // 没有正在跑的一轮（预览、开对话前取开头）：读当前文件，不写绑定。
             const version = agent === undefined ? undefined : await currentVersion(agent)
             if (version === 'suppressed') return ''
@@ -300,10 +392,21 @@ export async function apply(ctx, config) {
         nativeTarget: 'section',
         onChange: 'notice',
         noticeText: '“我们之间”已由别处更新；需要时用 `assistant_mind_read`（part "between_us"）读最新版本。',
-        text: async ({ sessionId }) => {
+        text: async ({ sessionId, agent }) => {
+            if (isRuleReviewer(sessionId ?? agent?.session?.id)) return ''
             const mind = mindOf(sessionId)
             return mind.between ? (await readPart('between', mind.files)).text.trim() : ''
         },
+    })
+
+    core.segment({
+        name: 'duty',
+        order: 315,
+        audience: 'opening',
+        nativeTarget: 'section',
+        onChange: 'notice',
+        onRemove: 'silent',
+        text: async ({ role }) => role === 'duty' ? (await core.content.read(config.dutyFile))?.text.trim() ?? '' : '',
     })
 
     core.segment({
@@ -313,16 +416,9 @@ export async function apply(ctx, config) {
         nativeTarget: 'section',
         onChange: 'notice',
         noticeText: 'team 公共内容已更新；需要时读内容库 teams/_common/ 下的文件。',
-        text: async ({ sessionId }) => {
-            if (mindOf(sessionId).team === undefined) return ''
-            const entries = (await core.content.list('teams/_common')).filter(entry => entry.path.endsWith('.md'))
-                .sort((left, right) => left.path.split('/').at(-1).localeCompare(right.path.split('/').at(-1)))
-            const contents = []
-            for (const entry of entries) {
-                const stored = await core.content.read(entry.path)
-                if (stored !== null) contents.push(stored.text)
-            }
-            return contents.join('\n\n')
+        text: async ({ sessionId, agent }) => {
+            if (isRuleReviewer(sessionId ?? agent?.session?.id) || mindOf(sessionId).team === undefined) return ''
+            return readTeamCommon()
         },
     })
 
@@ -377,7 +473,10 @@ export async function apply(ctx, config) {
         return pending
     }
 
-    ctx.provide(SERVICE, { snapshot, pin, read, candidates })
+    ctx.provide(SERVICE, {
+        snapshot, pin, read, candidates, ruleReviewContext, prepareRuleWrite, createRuleCandidate,
+        ruleReviewTarget: () => files.persona, ruleWriteTarget, sizeNoteForPath,
+    })
 
     /* ------------------------------------------------------------------ 写入 */
 
@@ -396,6 +495,8 @@ export async function apply(ctx, config) {
      * @returns {{ base, text }}  base 是 readPart / requireBase 读到的当前版本（有 hash、text）。
      */
     async function nextText(part, args, targetFiles = files) {
+        assertNoControlChars(args.text)
+        if (Array.isArray(args.edits)) for (const edit of args.edits) assertNoControlChars(edit?.new)
         const hasText = typeof args.text === 'string' && args.text.trim() !== ''
         const hasEdits = Array.isArray(args.edits)
         if (hasText === hasEdits) throw new MindWriteError('text 和 edits 二选一：局部改动用 edits，重新组织整份时才交全文')
@@ -415,17 +516,31 @@ export async function apply(ctx, config) {
     }
 
     const withNewline = text => (text.endsWith('\n') ? text : `${text}\n`)
-    const overLimit = (text, limit) => (limit > 0 && text.length > limit ? `超出篇幅上限 ${limit} 字（现在 ${text.length} 字），已照样写入；下次整理时压缩一下` : undefined)
+    function sizeNote(categoryId, text) {
+        const { exceeded, chars, maxChars, guidance } = core.sizeLimits.checkText(categoryId, text)
+        return exceeded ? `超出篇幅上限 ${maxChars} 字（现在 ${chars} 字），已写入。${guidance}` : undefined
+    }
 
-    /** 整份替换长期认知或常驻记忆。 */
-    async function replaceWhole(part, limit, args, who, targetFiles = files) {
-        const summary = String(args.summary ?? '').trim()
-        if (summary === '') throw new MindWriteError('summary 不能为空：写明这次整理了什么')
-        const { base, text } = await nextText(part, args, targetFiles)
-        const path = targetFiles[part]
-        const written = await core.content.write([{ path, text: withNewline(text), baseHash: base.hash }], { message: `${PART_LABELS[part]}：${summary}`, by: who })
-        const note = overLimit(text, limit)
-        return { hash: written.hashes[path] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
+    function sizeNoteForPath(contentPath, text) {
+        const hubPart = Object.keys(files).find(part => relative(files[part], contentPath) === '')
+        if (hubPart !== undefined) return sizeNote(HUB_CATEGORIES[hubPart], text)
+
+        const match = /^teams\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/.exec(contentPath)
+        if (match === null) return
+        const [, team, entry, memberFile] = match
+        if (team === '_templates') return
+        if (memberFile === undefined && entry.toLowerCase().endsWith('.md')) return sizeNote('team.common', text)
+        const memberPart = /^(persona|cognition|standing)\.md$/.exec(memberFile ?? '')
+        if (team !== '_common' && memberPart !== null) return sizeNote(TEAM_CATEGORIES[memberPart[1]], text)
+    }
+
+    function writeSummary(part, value) {
+        assertNoControlChars(value)
+        const summary = String(value ?? '').trim()
+        if (summary === '') {
+            throw new MindWriteError(part === 'persona' ? 'summary 不能为空：写明这次改了什么' : 'summary 不能为空：写明这次整理了什么')
+        }
+        return summary
     }
 
     function targetFor(args, who, item, actionLabel) {
@@ -440,36 +555,84 @@ export async function apply(ctx, config) {
         return { target, targetFiles: filesForKey(target) }
     }
 
-    async function updatePersona(args, who) {
-        const summary = String(args.summary ?? '').trim()
-        if (summary === '') throw new MindWriteError('summary 不能为空：写明这次改了什么')
+    function personaTarget(args, who) {
         const ownKey = who?.kind === 'session' && who.role === 'team' ? mindOf(who.sessionId).key : 'hub'
-        if ((args.mind ?? ownKey) === 'hub' && args.kind === 'daily' && !permissionsFor(who, 'hub').personaDaily) {
+        const targetsHub = (args.mind ?? ownKey) === 'hub'
+        if (targetsHub && args.personaKind === 'daily' && !permissionsFor(who, 'hub').personaDaily) {
             throw new MindWriteError('这个会话不能直接改人格，只能用 kind "stable" 提候选，由中枢请用户确认')
         }
-        const permission = args.kind === 'stable' && (args.mind ?? 'hub') === 'hub' ? 'personaCandidate' : 'personaDaily'
+        const stable = targetsHub && args.personaKind === 'stable'
+        const permission = stable ? 'personaCandidate' : 'personaDaily'
         const { target, targetFiles } = targetFor(args, who, permission)
-        if (target !== 'hub') {
-            const { base, text } = await nextText('persona', args, targetFiles)
-            const written = await core.content.write([{ path: targetFiles.persona, text: withNewline(text), baseHash: base.hash }], { message: `人格日常变化：${summary}`, by: who })
-            const note = overLimit(text, config.personaMaxChars)
-            return { published: true, hash: written.hashes[targetFiles.persona] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
+        if (target === 'hub' && !stable && args.personaKind !== 'daily') {
+            throw new MindWriteError('kind 只能是 daily 或 stable')
         }
-        if (args.kind === 'daily') {
-            const { base, text } = await nextText('persona', args, targetFiles)
-            const written = await core.content.write([{ path: targetFiles.persona, text: withNewline(text), baseHash: base.hash }], { message: `人格日常变化：${summary}`, by: who })
-            const note = overLimit(text, config.personaMaxChars)
-            return { published: true, hash: written.hashes[targetFiles.persona] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
+        return { targetFiles, stable }
+    }
+
+    async function prepareRuleWrite(args, who) {
+        const part = args.part === 'personality' ? 'persona' : args.part
+        if (!['persona', 'cognition', 'standing'].includes(part)) {
+            throw new MindWriteError('part 只能是 personality、cognition 或 standing')
         }
-        if (args.kind !== 'stable') throw new MindWriteError('kind 只能是 daily 或 stable')
-        const { base, text } = await nextText('persona', args, targetFiles)
+        const summary = writeSummary(part, args.summary)
+        const { targetFiles, stable = false } = part === 'persona' ? personaTarget(args, who) : targetFor(args, who, part)
+        return prepareWrite(part, args, targetFiles, summary, stable)
+    }
+
+    async function prepareWrite(part, args, targetFiles, summary, stable = false) {
+        const { base, text } = await nextText(part, args, targetFiles)
+        const finalText = withNewline(text)
+        const categoryId = (targetFiles === files ? HUB_CATEGORIES : TEAM_CATEGORIES)[part]
+        return { path: targetFiles[part], base, text: finalText, stable, summary, note: sizeNote(categoryId, finalText) }
+    }
+
+    async function publishWrite({ path, base, text, summary, note }, label, who) {
+        const written = await core.content.write([{ path, text, baseHash: base.hash }], { message: `${label}：${summary}`, by: who })
+        return { hash: written.hashes[path] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
+    }
+
+    function checkRuleWrite(plan, who) {
+        const { path, base, text, stable, summary } = plan
+        return ctx.get('ruleReview')?.checkMindWrite({ path, base, text, stable, summary }, who)
+    }
+
+    async function replaceWhole(part, args, who) {
+        const plan = part === 'between'
+            ? await prepareWrite(part, args, files, writeSummary(part, args.summary))
+            : await prepareRuleWrite({ ...args, part }, who)
+        if (part !== 'between') await checkRuleWrite(plan, who)
+        return publishWrite(plan, PART_LABELS[part], who)
+    }
+
+    async function updatePersona(args, who) {
+        const plan = await prepareRuleWrite({ ...args, part: 'persona', personaKind: args.kind }, who)
+        await checkRuleWrite(plan, who)
+        if (plan.stable) return savePersonaCandidate(plan, who)
+        return { published: true, ...await publishWrite(plan, '人格日常变化', who) }
+    }
+
+    /** 评审通过或批次免审后建候选；令牌由评审模块持有。 */
+    async function createRuleCandidate(plan, who, { token, reviewId } = {}) {
+        const ruleReview = ctx.get('ruleReview')
+        if (ruleReview?.isCandidateToken(token) !== true) throw new MindWriteError('无权从评审批次建立人格候选')
+        if (plan.path !== files.persona || plan.stable !== true) throw new MindWriteError('评审批次的人格候选须指向 hub 人格')
+        personaTarget({ mind: 'hub', personaKind: 'stable' }, who)
+        if (typeof plan.text !== 'string') throw new MindWriteError('人格候选须有完整正文')
+        const summary = writeSummary('persona', plan.summary)
+        await requireBase('persona', plan.base.hash)
+        return savePersonaCandidate({ ...plan, summary }, who, reviewId, ruleReview)
+    }
+
+    async function savePersonaCandidate({ base, text, summary }, who, reviewId, ruleReview) {
         const code = candidateCode()
         const path = `${config.candidatesDirectory}/${code}.md`
         const written = await core.content.write([{
             path,
-            text: formatCandidate({ code, baseHash: base.hash, created: Date.now(), summary, body: withNewline(text) }),
+            text: formatCandidate({ code, baseHash: base.hash, created: Date.now(), summary, body: text }),
             baseHash: null,
         }], { message: `人格候选 ${code}：${summary}`, by: who })
+        if (reviewId !== undefined) await ruleReview.candidateCreated(code, reviewId)
         const asked = phrase(code)
         if (who?.kind === 'session' && who.role === 'hub') {
             return {
@@ -525,15 +688,18 @@ export async function apply(ctx, config) {
             throw new MindWriteError(`人格在候选提出后已被修改，候选 ${code} 作废；请基于当前人格重新提出`, current.text)
         }
         // 新人格和候选状态一次提交。
+        const text = withNewline(candidate.body)
         const written = await core.content.write([
-            { path: files.persona, text: candidate.body, baseHash: current.hash },
+            { path: files.persona, text, baseHash: current.hash },
             { path, text: withState(stored.text, 'confirmed'), baseHash: stored.hash },
         ], { message: `人格稳定变化（用户确认 ${code}）：${candidate.summary}`, by: who })
-        const note = overLimit(candidate.body, config.personaMaxChars)
+        await ctx.get('ruleReview')?.personaPublished(code)
+        const note = sizeNote(HUB_CATEGORIES.persona, text)
         return { candidate: code, state: 'confirmed', commit: written.commit ?? null, ...note === undefined ? {} : { note } }
     }
 
     async function readMind(args, who) {
+        who = ctx.get('ruleReview')?.readerOf(who?.sessionId) ?? who
         if (args.part === 'candidates') {
             const { target } = targetFor(args, who, 'read', '读取人格候选')
             if (target !== 'hub') throw new MindWriteError('候选只作用于 hub')
@@ -597,7 +763,7 @@ export async function apply(ctx, config) {
             summary: { type: 'string', required: true, description: 'What was added, changed or removed.' },
             mind: { type: 'string', description: '要读写的那一套：不给是你自己的；中枢可以写 team:<team>:<member>' },
         },
-        execute: (args, who) => { const { targetFiles } = targetFor(args, who, 'cognition'); return replaceWhole('cognition', config.cognitionMaxChars, args, who, targetFiles) },
+        execute: (args, who) => replaceWhole('cognition', args, who),
     }, { effect: 'write', writesSegments: WRITES, team: true, allow: who => permissionsFor(who).cognition })
     tool({
         name: 'assistant_standing_update',
@@ -609,8 +775,8 @@ export async function apply(ctx, config) {
             summary: { type: 'string', required: true, description: 'What was added, changed or removed.' },
             mind: { type: 'string', description: '要读写的那一套：不给是你自己的；中枢可以写 team:<team>:<member>' },
         },
-        execute: (args, who) => { const { targetFiles } = targetFor(args, who, 'standing'); return replaceWhole('standing', config.standingMaxChars, args, who, targetFiles) },
-    }, { effect: 'write', writesSegments: WRITES, team: true, allow: who => permissionsFor(who).standing })
+        execute: (args, who) => replaceWhole('standing', args, who),
+    }, { effect: 'write', writesSegments: WRITES, team: true, allow: who => permissionsFor(who).standing || permissionsFor(who, 'team:a:b').standing })
     tool({
         name: 'assistant_between_us_update',
         description: 'Replace "between us" (effective from the next conversation of every session): recent shared experiences, what the user has cared about lately, the understandings and changes between the two of you. It is the continuity of companionship, not working rules (those belong in standing memory). Write dates as absolute dates. Use edits for local changes (baseHash optional); pass the complete text only when reorganizing the whole file (baseHash required). baseHash comes from assistant_mind_read with part "between_us" (empty when it does not exist yet); summary says what changed.',
@@ -620,7 +786,7 @@ export async function apply(ctx, config) {
             edits: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { old: { type: 'string', required: true }, new: { type: 'string', required: true } } }, description: 'Local changes: each old must occur exactly once in the current file; empty new deletes. All-or-nothing.' },
             summary: { type: 'string', required: true, description: 'What changed.' },
         },
-        execute: (args, who) => replaceWhole('between', config.betweenMaxChars, args, who),
+        execute: (args, who) => replaceWhole('between', args, who),
     }, { effect: 'write', writesSegments: BETWEEN_WRITES, allow: who => permissions(who).between })
 }
 

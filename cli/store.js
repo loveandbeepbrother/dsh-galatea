@@ -6,6 +6,7 @@
  * - `gates`：每个驱动一条额度闸门记录（`agy` 一条，以后 `codex` 一条），结构是框架闸门的 `gateRecordSchema`。
  * - `watches`：每个驱动一条，记上次看用户自己那份程序时的大小、修改时间、哈希和版本（规格第 9 节“发现新版本”）。
  *   存下来是为了 Host 重启以后还能比出“变了”，不会把重启期间的更新当成第一次看到。
+ * - `waiters`：已持久化回箱、等待轮前容量的会话。
  *
  * @module @loveandbeepbrother/dsh-galatea-cli/store
  */
@@ -34,6 +35,8 @@ export const watchSchema = z.object({
 export const bindingSchema = z.object({
     /** 驱动：`agy`（以后 `codex`）。 */
     driver: z.string(),
+    /** 鉴权方式（可选，缺省按旧数据 `api-key` 算）：切换鉴权方式时从头交接开新对话。 */
+    auth: z.enum(['api-key', 'account']).optional(),
     /** CLI 自己的对话编号（agy 的 `conversation_id`）；新对话、换驱动、交接后为 null。 */
     conversationId: z.string().nullable(),
     /** 开头上下文的对话键（核心 `segments` 按它记这段对话看到的版本），由执行方生成，新对话一个。 */
@@ -47,7 +50,14 @@ export const bindingSchema = z.object({
     usage: usageSchema.nullable(),
     /** 这一轮在跑（读到 `init` 时打上，正常结束时清掉）：Host 重启后据此补报被打断的一轮。值是开始的时间。 */
     runningSince: z.number().nullable(),
+    consecutiveTimeouts: z.number().int().nonnegative().optional(),
     updatedAt: z.number(),
+}).strict()
+
+const waiterSchema = z.object({
+    sessionId: z.string().min(1),
+    since: z.number().nonnegative(),
+    reason: z.enum(['slot', 'memory']),
 }).strict()
 
 export const cliDomainSpec = defineDomain({
@@ -58,6 +68,7 @@ export const cliDomainSpec = defineDomain({
         bindings: { valueSchema: bindingSchema },
         gates: { valueSchema: gateRecordSchema },
         watches: { valueSchema: watchSchema },
+        waiters: { valueSchema: waiterSchema },
     },
 })
 
@@ -69,6 +80,7 @@ export const cliDomainSpec = defineDomain({
 export function createStore(domain, { now = Date.now } = {}) {
     const bindings = () => domain.table('bindings')
     const gates = () => domain.table('gates')
+    const waiters = () => domain.table('waiters')
     return Object.freeze({
         /** 这个会话的执行绑定；没有时为 `undefined`。 */
         binding: sessionId => bindings().get(String(sessionId)),
@@ -82,6 +94,12 @@ export function createStore(domain, { now = Date.now } = {}) {
         },
         /** 还带着“在跑”标记的绑定：`[[会话, 绑定], …]`。 */
         running: () => [...bindings().entries()].filter(([, value]) => value.runningSince !== null).map(([id, value]) => [String(id), value]),
+        waiters: () => [...waiters().entries()].map(([, value]) => value),
+        async putWaiter(sessionId, record) {
+            const id = String(sessionId)
+            await waiters().put(id, waiterSchema.parse({ ...record, sessionId: id }))
+        },
+        deleteWaiter: sessionId => waiters().delete(String(sessionId)),
         /** 某个驱动的闸门记录读写（交给 `QuotaGate` 的 `load`、`save`）。 */
         gate: driver => ({
             load: () => gates().get(driver),

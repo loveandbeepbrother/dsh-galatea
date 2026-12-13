@@ -27,15 +27,19 @@ const TOOL_RESULT_CHARS = 600
 /**
  * 取消息内容中的可读文本。
  * @param content - 消息的内容块。
- * @returns 文本块按顺序拼接，图片与文件以占位说明代替。
+ * @param options.formatImage - 可选的未卸载图片格式化函数。
+ * @returns 文本块按顺序拼接，图片与文件默认以占位说明代替。
  */
-export function textOf(content) {
+export function textOf(content, { formatImage } = {}) {
     const parts = []
     for (const block of content ?? []) {
         if (block.type === 'text') parts.push(block.text)
         else if (block.type === 'image') {
-            const label = block.attachment?.name ?? block.attachment?.attachmentId
-            parts.push(label ? `[图片 ${label}]` : '[图片]')
+            if (formatImage && block.offloaded !== true) parts.push(formatImage(block))
+            else {
+                const label = block.attachment?.name ?? block.attachment?.attachmentId
+                parts.push(label ? `[图片 ${label}]` : '[图片]')
+            }
         }
         else if (block.type === 'file') {
             const label = block.attachment?.name ?? block.attachment?.attachmentId
@@ -127,11 +131,11 @@ export function asksModel(message, { resolve, surfacedKey = noSurfaced } = {}) {
 }
 
 /** 一条历史消息在接续材料中的写法；不进入材料时返回空串。 */
-function renderHistory(message, classify, resolve) {
+function renderHistory(message, classify, resolve, formatImage) {
     if (message.source?.kind === CHECKPOINT_SOURCE) return `${BOUNDARY_LINE_LEAD}
 ${textOf(message.content)}`
     if (isUserInput(message, classify)) {
-        return `${resolve(message).speaker.kind === 'user' ? '用户' : '系统转交'}：${textOf(message.content)}`
+        return `${resolve(message).speaker.kind === 'user' ? '用户' : '系统转交'}：${textOf(message.content, { formatImage })}`
     }
     if (message.role === 'assistant') {
         const source = message.source ?? {}
@@ -153,11 +157,12 @@ ${textOf(message.content)}`
  *   交过的最后一条已经被 DSH 侧的边界换掉时，以边界为锚：是已知的边界，只交它后面的；不是，先交它的正文，再交后面的。
  *   `shown(message)` 这条输入已经在上一步跑着时经轮中插话交给执行方：照样算这一组的输入、记到它，
  *   但不再放进提问；一组输入全交过时 `promptBlocks` 为空，执行方这一步不调它的模型。
+ *   `formatImage(block)` 自定义交接历史中未卸载图片的写法。
  * @returns `{ prompt, promptBlocks, promptIds, sources, surfaced, lastMessageId, context, snapshot, handoff }`；没有新输入时
  *   `promptIds` 为空；`surfaced` 是其中执行方自己开的轮的编号，它们不进 `prompt`。
  *   文件在请求组装时已投影为带只读路径的文字，按文字处理。
  */
-export function planTurn(messages, { resolve, route, lastMessageId, knownBoundary = null, handoffChars = DEFAULT_HANDOFF_CHARS, classify = intentOf, audience = audienceOf, shown = () => false, surfacedKey = noSurfaced } = {}) {
+export function planTurn(messages, { resolve, route, lastMessageId, knownBoundary = null, handoffChars = DEFAULT_HANDOFF_CHARS, classify = intentOf, audience = audienceOf, shown = () => false, surfacedKey = noSurfaced, formatImage } = {}) {
     requireResolve(resolve)
     const isInput = message => isUserInput(message, classify)
     const nativeOnly = message => audience(message) === 'native-only'
@@ -204,7 +209,7 @@ export function planTurn(messages, { resolve, route, lastMessageId, knownBoundar
     // 续接时执行方已有自己的回复；从头交接时它们也是历史。
     const lines = [...carried === null ? [] : [carried], ...added.slice(0, start)]
         .filter(message => fresh || !(message.role === 'assistant' && message.source?.provider === route))
-        .map(message => renderHistory(message, classify, resolve))
+        .map(message => renderHistory(message, classify, resolve, formatImage))
         .filter(line => line.length > 0)
     let handoff = ''
     if (lines.length > 0) {
@@ -258,6 +263,9 @@ export function planTurn(messages, { resolve, route, lastMessageId, knownBoundar
         // 这一轮的输入是别的插件放进来的参考，不是提问：不当成压缩命令。
         reference: references.length > 0,
         promptIds: turnInputs.map(message => message.id),
+        userInputIds: turnInputs.filter(message => resolve(message).speaker.kind === 'user' && message.id !== undefined && message.id !== null)
+            .map(message => String(message.id)),
+        userInput: turnInputs.some(message => resolve(message).speaker.kind === 'user'),
         // 各条输入的来源（额度用完时记进积压，只有后台思考输入的会话恢复后不唤醒）。
         sources: turnInputs.map(message => message.source?.kind ?? 'user'),
         surfaced,

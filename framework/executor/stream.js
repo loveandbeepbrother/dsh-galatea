@@ -131,11 +131,11 @@ export async function* streamText({ feed, run, tagInfo = new Map(), tail = () =>
 
 /**
  * 同一会话的轮次串行执行：上一轮不论成败结束后才开始下一轮。
- * @returns `serial(sessionId, task)`，交回 `task` 的结果。
+ * @returns `serial(sessionId, task)` 交回 `task` 的结果，`serial.pending(sessionId)` 查有没有尚未完成的请求。
  */
 export function createSerial() {
     const chains = new Map()
-    return function serial(sessionId, task) {
+    function serial(sessionId, task) {
         const previous = chains.get(sessionId) ?? Promise.resolve()
         const run = previous.then(task, task)
         const settled = run.then(() => {}, () => {})
@@ -145,4 +145,6 @@ export function createSerial() {
         })
         return run
     }
+    serial.pending = sessionId => chains.has(sessionId)
+    return serial
 }

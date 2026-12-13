@@ -6,7 +6,7 @@ import * as MemoryModule from '../../framework/memory/index.js'
 import { AgentSdkAdapter, HANDOFF_BEFORE_COMPACT, SYSTEM_APPEND, USAGE_METHOD, RECALL_SURFACED, HOOK_CONTEXT_CHARS, NOTE_LEAD, OPENING_LEAD, OPENING_SLOTS, failureCode } from '../adapter.js'
 import { ACCOUNT_UNAVAILABLE, limitSignal } from '../quota.js'
 import { STOP_FEEDBACK_LEAD } from '../stopcheck.js'
-import { bindingDomainSpec } from '../index.js'
+import { bindingDomainSpec, Config } from '../index.js'
 import { NO_QUESTION_LEAD, asksModel, planTurn, surfaceText, textOf } from '../plan.js'
 import { makeHarness, createUserMessage, waitFor, withTimeout } from '../../framework/test/harness.mjs'
 import { SURFACE_SOURCE } from '../plan.js'
@@ -325,7 +325,7 @@ const planTurnT = (messages, options) => planTurn(messages, { resolve, classify:
 
 const TEST_PROMPT_KINDS = new Set(['user', 'assistant-task', 'schedule', 'assistant-thinking', 'assistant-contact', 'assistant-gemini', 'assistant-session', 'agent-sdk', 'assistant-quota'])
 
-function harness({ script, config, tools, reachable, spawnFor, quota, hooks, readFile, authProblem, land, preview, turns = { open: () => ({ turn: 1, step: 2 }) }, ready, effortOf = async () => 'high' } = {}) {
+function harness({ script, config, tools, reachable, spawnFor, quota, hooks, readFile, authProblem, land, preview, turns = { open: () => ({ turn: 1, step: 2 }) }, ready, effortOf = async () => 'high', roleOf } = {}) {
     const sdk = fakeSdk(script)
     const store = new Map()
     const reads = []
@@ -348,7 +348,7 @@ function harness({ script, config, tools, reachable, spawnFor, quota, hooks, rea
         ...config,
     }, {
         loadSdk: () => sdk,
-        turns, ready,
+        turns, ready, roleOf,
         // 推理强度由框架核心按场景定，执行方照着交给进程。
         effortOf,
         ...spawnFor === undefined ? {} : { spawnFor },
@@ -529,6 +529,31 @@ test('同一会话两轮：一个进程，第二轮只发新消息，绑定记�
     assert.deepEqual(sdk.calls[0].options.settings, { crossSessionInbound: 'refuse', effortLevel: 'high', autoMemoryEnabled: false })
     assert.equal(sdk.calls[0].options.skills, undefined, '没给 skill 名单时不限制')
     assert.deepEqual(store.get('S'), { ...store.get('S'), claudeSessionId: 'claude-1', lastMessageId: 'u2' })
+})
+
+test('默认提示缓存：后台、自主时间、整理和值班会话使用 5 分钟', async () => {
+    const { shortCacheRoles } = new Config({ auth: 'existing-login' })
+    assert.deepEqual(shortCacheRoles, ['background', 'own-time', 'tidy', 'duty'])
+    for (const role of shortCacheRoles) {
+        const { adapter, sdk } = harness({ config: { shortCacheRoles }, roleOf: () => role })
+        await collect(adapter, { sessionId: 'S', messages: [system, user('u1', '你好')] })
+        assert.equal(sdk.calls[0].options.settings.promptCacheTtl, '5m', role)
+    }
+    for (const role of ['hub', 'worker', 'team', undefined]) {
+        const { adapter, sdk } = harness({ config: { shortCacheRoles }, roleOf: () => role })
+        await collect(adapter, { sessionId: 'S', messages: [system, user('u1', '你好')] })
+        assert.equal(Object.hasOwn(sdk.calls[0].options.settings, 'promptCacheTtl'), false, role ?? '无会话角色')
+    }
+})
+
+test('提示缓存角色名单为空时，所有默认短缓存角色沿用 SDK 默认值', async () => {
+    const { shortCacheRoles } = new Config({ auth: 'existing-login', shortCacheRoles: [] })
+    assert.deepEqual(shortCacheRoles, [])
+    for (const role of ['background', 'own-time', 'tidy', 'duty']) {
+        const { adapter, sdk } = harness({ config: { shortCacheRoles }, roleOf: () => role })
+        await collect(adapter, { sessionId: 'S', messages: [system, user('u1', '你好')] })
+        assert.equal(Object.hasOwn(sdk.calls[0].options.settings, 'promptCacheTtl'), false, role)
+    }
 })
 
 test('Host 重启后续接：按绑定 resume，只发新消息', async () => {
@@ -771,6 +796,7 @@ test('取回时回复已不在（Host 重启过）：请 Claude Code 把那一�
     const notice = { text: surfaceText('cc-0000abcd', '后台任务有了结果') }
     await collect(adapter, { sessionId: 'S', messages: [system, user('u1', 'a'), reply('a1', 'b'), surfaceInput('n1', notice)] })
     assert.deepEqual(sdk.calls[0].sent, [RECALL_SURFACED])
+    assert.match(sdk.calls[0].sent[0], /完整地再说一遍/)
 })
 
 test('G06-20：真实核心拒绝 SDK 混合取回后，原结果保留，放行只交一次', { timeout: 45_000 }, async t => {
@@ -905,6 +931,45 @@ test('自己开的一轮失败或没有文字：不转进 DSH', async () => {
     sdk.calls[0].emit({ type: 'result', subtype: 'success', is_error: false, result: '', origin: { kind: 'task-notification' }, session_id: 'claude-1' })
     await tick()
     assert.equal(surfaced.length, 0)
+})
+
+test('后台任务明细按快照替换，并随进程关闭清空', async (t) => {
+    const { adapter, sdk } = harness()
+    t.after(() => adapter.close())
+    const inactive = { live: false, background: 0, backgroundJobs: [], busy: false, lastOutputAt: null }
+    assert.deepEqual(adapter.activity('S'), inactive)
+    await collect(adapter, { sessionId: 'S', messages: [system, user('u1', 'a')] })
+    const emitTasks = (tasks) => sdk.calls[0].emit({ type: 'system', subtype: 'background_tasks_changed', tasks, session_id: 'claude-1' })
+    emitTasks([
+        { task_id: 'bg1', task_type: 'local_agent', description: ` 读\r\n${'x'.repeat(203)}` },
+        { task_id: 'w', task_type: 'monitor', ambient: true },
+        { task_id: 2, task_type: 3, subagent_type: 'review', ambient: 'true' },
+        null,
+    ])
+    await waitFor(() => adapter.activity('S').background === 3, '处理首个后台任务快照')
+    const first = adapter.activity('S')
+    assert.deepEqual(first.backgroundJobs, [
+        { id: 'bg1', source: 'agent-sdk', kind: 'local_agent', summary: `读 ${'x'.repeat(198)}`, startedAt: null },
+        { id: null, source: 'agent-sdk', kind: 'task', summary: 'review', startedAt: null },
+        { id: null, source: 'agent-sdk', kind: 'task', summary: '', startedAt: null },
+    ])
+    first.backgroundJobs.pop()
+    assert.equal(adapter.activity('S').backgroundJobs.length, 3)
+
+    const replacement = [{ task_id: 'bg2', task_type: 'local_bash', ambient: false }]
+    emitTasks(replacement)
+    await waitFor(() => adapter.activity('S').background === 1, '处理替换快照')
+    assert.deepEqual(adapter.activity('S').backgroundJobs, [
+        { id: 'bg2', source: 'agent-sdk', kind: 'local_bash', summary: 'local_bash', startedAt: null },
+    ])
+
+    emitTasks([])
+    await waitFor(() => adapter.activity('S').background === 0, '处理空快照')
+    assert.deepEqual(adapter.activity('S').backgroundJobs, [])
+    emitTasks(replacement)
+    await waitFor(() => adapter.activity('S').background === 1, '关闭前仍有后台任务')
+    assert.equal(adapter.dispose('S'), true)
+    assert.deepEqual(adapter.activity('S'), inactive)
 })
 
 test('后台任务还在跑时空闲不关进程；任务都结束后照常计时关闭', async () => {
@@ -1043,6 +1108,7 @@ test('上下文里的图片累计越过一档时，下一轮开头提醒一次�
     assert.deepEqual(sdk.calls[0].contexts.slice(0, 2), [null, null], '没到 100 字节不提醒；子代理读的 1 万字节不算')
     assert.match(sdk.calls[0].contexts[2], /已有 2 张图片/)
     assert.match(sdk.calls[0].contexts[2], /assistant_context_compact/)
+    assert.match(sdk.calls[0].contexts[2], /团队\/项目会话默认压完自动续跑，也可显式传 `resume: true\/false`/)
     assert.equal(sdk.calls[0].contexts[3], null, '同一档只提醒一次')
     assert.equal((await adapter.compact('S')).compacted, true)
     await say('u5', 'e')
@@ -1808,6 +1874,29 @@ test('账号用不了期间再来一轮：不起 Claude Code 就拒，码是 ACC
     assert.equal(world.adapter.quota.snapshot().backlog.main.pending, 1, '这一条留在 DSH')
 })
 
+test('账号恢复后新用户输入先被预拦，随即探测、唤醒并各交出一次积压消息', async () => {
+    const account = { on: true }
+    const world = outageWorld({ account, config: { quota: { usageQuery: false } } })
+    const probes = () => world.sdk.calls.filter(call => call.options.persistSession === false && call.options.maxTurns === 1)
+    assert.equal((await world.turn('main', user('m0', '最初的问题'))).code, ACCOUNT_UNAVAILABLE)
+    await world.clock.advance(0)
+    assert.equal(probes().length, 0)
+
+    account.on = false
+    assert.equal((await world.turn('worker', user('w1', '积压的问题'))).code, ACCOUNT_UNAVAILABLE)
+    assert.equal((await world.turn('main', user('m1', '重登后再问'))).code, ACCOUNT_UNAVAILABLE)
+    assert.equal(probes().length, 0)
+    await world.clock.advance(0)
+    await world.wakesDone()
+    assert.equal(probes().length, 1)
+    assert.deepEqual(world.wakes.map(wake => wake.sessionId), ['main', 'worker'])
+    const sent = world.sdk.calls.flatMap(call => call.sent).join('\n')
+    for (const prompt of ['最初的问题', '积压的问题', '重登后再问']) {
+        assert.equal(sent.split(prompt).length - 1, 1, prompt)
+    }
+    assert.equal(world.adapter.quota.record.last.via, 'probe')
+})
+
 test('账号用不了时查恢复：不调用量查询，直接用被拒的模型探；探到能用就是 allowed，又是账号报错就还是账号那种', async () => {
     let usageAsked = 0
     const account = { on: true, reason: 'oauth_org_not_allowed' }
@@ -2205,9 +2294,11 @@ test('轮中插话：跑着时插进来的话下一次工具调用后整条交�
     })
     const steered = user('u2', '插一句：还要多久')
     assert.equal(h.adapter.noteSteer('main', steered), false, '没在跑一轮：不记，上游照常在下一步交')
+    assert.equal(h.adapter.steerState('main', steered.id), 'deferred')
     const first = collect(h.adapter, { sessionId: 'main', messages: [system, persona, user('u1', '先做长活')] })
     await started()
     assert.equal(h.adapter.noteSteer('main', steered), true)
+    assert.equal(h.adapter.steerState('main', steered.id), 'queued')
     assert.deepEqual(await postToolUse({ hook_event_name: 'PostToolUse', agent_id: 'sub-1' }), {}, '子代理里的工具调用不交')
     const output = await postToolUse({ hook_event_name: 'PostToolUse' })
     const context = output.hookSpecificOutput.additionalContext
@@ -2218,6 +2309,7 @@ test('轮中插话：跑着时插进来的话下一次工具调用后整条交�
     assert.deepEqual(await postToolUse({ hook_event_name: 'PostToolUse' }), {}, '交过一次就不再交')
     release.first()
     assert.equal(textOfChunks(await first), '答：先做长活')
+    assert.equal(h.adapter.steerState('main', steered.id), 'queued', '这一轮结束后仍能查到已经交付的输入')
 
     // 上游在这一轮的第 2 步把插进来的那条记成 user/message、再请求一次：不调 Claude Code，空着结束。
     const sent = h.sdk.calls[0].sent.length
@@ -2225,6 +2317,7 @@ test('轮中插话：跑着时插进来的话下一次工具调用后整条交�
     assert.equal(h.sdk.calls[0].sent.length, sent, '第 2 步不调 Claude Code')
     assert.equal(textOfChunks(second), '')
     assert.equal(h.store.get('main').lastMessageId, 'u2', '记到插进来的那条')
+    assert.equal(h.adapter.steerState('main', steered.id), 'deferred', '消费后清理已交记录')
     // 下一轮只交新的话。
     await collect(h.adapter, { sessionId: 'main', messages: [system, persona, user('u1', '先做长活'), reply('a1', '答：先做长活'), steered, user('u3', '下一句')] })
     assert.equal(h.sdk.calls[0].sent.at(-1), '下一句')
@@ -2248,13 +2341,20 @@ test('轮中插话：放不进钩子安全长度的不在轮中交；交了一�
     const { h, release, started, postToolUse } = steerWorld()
     const short = user('u2', '短的一句')
     const long = user('u3', '长'.repeat(HOOK_CONTEXT_CHARS))
+    const tooLong = user('u4', '长'.repeat(HOOK_CONTEXT_CHARS + 1))
     const first = collect(h.adapter, { sessionId: 'main', messages: [system, persona, user('u1', '先做长活')] })
     await started()
-    h.adapter.noteSteer('main', short)
-    h.adapter.noteSteer('main', long)
+    assert.equal(h.adapter.noteSteer('main', short), true)
+    assert.equal(h.adapter.noteSteer('main', long), true)
+    assert.equal(h.adapter.steerState('main', long.id), 'queued')
+    assert.equal(h.adapter.noteSteer('main', tooLong), false)
+    assert.equal(h.adapter.steerState('main', tooLong.id), 'deferred')
     const context = (await postToolUse({ hook_event_name: 'PostToolUse' })).hookSpecificOutput.additionalContext
     assert.match(context, /短的一句/)
     assert.doesNotMatch(context, /长长长/)
+    assert.equal(h.adapter.steerState('main', short.id), 'queued')
+    assert.equal(h.adapter.steerState('main', long.id), 'deferred', '组装后放不下的消息改为下一步交')
+    assert.deepEqual(h.adapter.steerSeen('main'), new Set([short.id]))
     release.first()
     await first
     await collect(h.adapter, { sessionId: 'main', messages: [system, persona, user('u1', '先做长活'), reply('a1', '答：先做长活'), short, long] })
@@ -2283,7 +2383,9 @@ test('轮中插话：压缩命令、带图的不在轮中交（留给下一步�
     assert.equal(h.adapter.noteSteer('main', { id: 'u3', role: 'user', source: { kind: 'user', speaker: { kind: 'user' } }, content: [{ type: 'text', text: '看这张' }, { type: 'image', mediaType: 'image/png', data: 'AAAA' }] }), false, '带图的留给下一步')
     const broken = user('u4', '算原文会出错的一句')
     assert.equal(h.adapter.noteSteer('main', broken), true)
+    for (const id of ['u2', 'u3', 'u5']) assert.equal(h.adapter.steerState('main', id), 'deferred')
     assert.deepEqual(await postToolUse({ hook_event_name: 'PostToolUse' }), {}, '唯一一条算不出原文：什么也不交')
+    assert.equal(h.adapter.steerState('main', broken.id), 'deferred')
     const delegated = { ...user('u6', '/compact 转交任务'), source: { kind: 'user', speaker: { kind: 'user' } } }
     assert.equal(h.adapter.noteSteer('main', delegated), true)
     assert.match((await postToolUse({ hook_event_name: 'PostToolUse' })).hookSpecificOutput.additionalContext, /\/compact 转交任务/)

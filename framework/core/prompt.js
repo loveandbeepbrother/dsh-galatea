@@ -50,11 +50,15 @@ function receiptOf(session, { requestId, content }) {
     return receipt
 }
 
+function channelReplyOf(source) {
+    return source.via === undefined ? undefined : { to: 'exit' }
+}
+
 function createInboxPrompt({ resolveAgent, currentAgent, admitContent, modelInfo, flush, draining }) {
     const requests = new Map()
     const images = new WeakMap()
     return (payload, source, signal) => serial(requests, JSON.stringify([payload.sessionId, payload.requestId]), async () => {
-        if (draining()) return { accepted: false, draining: true }
+        if (draining(payload.sessionId, channelReplyOf(source))) return { accepted: false, draining: true }
         signal?.throwIfAborted()
         const { sessionId, requestId, content, mode } = payload
         if (typeof requestId !== 'string' || requestId === '' || !Array.isArray(content) || !content.length
@@ -78,7 +82,7 @@ function createInboxPrompt({ resolveAgent, currentAgent, admitContent, modelInfo
                 }
                 const admitted = await admitContent(content)
                 signal?.throwIfAborted()
-                if (draining()) return { accepted: false, draining: true }
+                if (draining(sessionId, channelReplyOf(source))) return { accepted: false, draining: true }
                 if (currentAgent(sessionId) !== agent) throw promptError('session/not-found', `会话 ${sessionId} 在准入期间已离开`)
                 receipt = receiptOf(agent.session, payload)
                 if (receipt === null) {
@@ -98,7 +102,7 @@ function createInboxPrompt({ resolveAgent, currentAgent, admitContent, modelInfo
 
 /**
  * @param deps.controller - 取上游的 `sessionController`（按需取：核心装上时它可能还没有）。
- * @param deps.draining - 现在是否在部署前排空。
+ * @param deps.draining - 按目标会话和回复去向判断是否挡住这次准入。
  */
 export function createPrompt({ controller, draining, ...inbox }) {
     const inboxPrompt = typeof inbox.resolveAgent === 'function' ? createInboxPrompt({ ...inbox, draining }) : null
@@ -121,7 +125,7 @@ export function createPrompt({ controller, draining, ...inbox }) {
             error.code = 'INVALID_PROMPT_ATTRIBUTION'
             throw error
         }
-        if (draining()) return { accepted: false, draining: true }
+        if (draining(payload?.sessionId, channelReplyOf(origin))) return { accepted: false, draining: true }
         const value = controller()
         const speaker = Object.fromEntries(Object.entries(attribution.speaker).filter(([, field]) => field !== undefined))
         const source = {

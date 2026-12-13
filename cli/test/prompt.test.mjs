@@ -6,7 +6,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { CONTEXT_LEAD, NOTE_LEAD, isCompactCommand, userText } from '../prompt.js'
+import { ACCOUNT_PRODUCT_NOTE, CONTEXT_LEAD, NOTE_LEAD, PRODUCT_NOTE, imageLine, isCompactCommand, userText } from '../prompt.js'
 
 test('isCompactCommand：认单独一条 /compact 与 /压缩，不认别的写法、参考轮和没有命令文字的轮', () => {
     assert.equal(isCompactCommand({ commandText: '/compact' }), true)
@@ -51,11 +51,20 @@ test('userText：只有输入时就是输入本身，系统转交的按序排在
         blocks: [{ type: 'image', attachment: { name: 'img.png' } }, { type: 'text', text: '这张图里是什么' }],
         imagePath: () => 'D:\\demo\\img.png',
     })
-    assert.equal(withImage, '[图片附件（只读）：D:\\demo\\img.png]\n\n这张图里是什么')
-
-    const noPath = userText({ blocks: [{ type: 'image', attachment: { name: 'img.png' } }] })
-    assert.equal(noPath, '[图片附件：这里取不到路径]')
+    assert.equal(withImage, '[图片附件（只读，请用 read_file 读取查看内容）：D:\\demo\\img.png]\n\n这张图里是什么')
 
     const emptyParts = userText({ blocks, handoff: '', history: '', attachments: ['', undefined], started: '', notes: [] })
     assert.equal(emptyParts, '把 forward.js 那段读一下')
+})
+
+test('imageLine：提示先用 read_file，取不到路径时说明原因并调用报告回调', () => {
+    const block = { type: 'image', attachment: { name: 'development_fake.png' } }
+    const missing = []
+    const report = (...args) => missing.push(args)
+    assert.equal(imageLine(block, () => 'D:\\demo\\img.png', report), '[图片附件（只读，请用 read_file 读取查看内容）：D:\\demo\\img.png]')
+    assert.deepEqual(missing, [])
+    assert.equal(imageLine(block, () => '', report), '[图片附件读取失败：取不到可读的附件文件；请直接告知用户这张图片未能送达，不要假装看到了图片]')
+    assert.deepEqual(missing, [[block, '取不到可读的附件文件']])
+    assert.match(userText({ blocks: [{ type: 'image' }] }), /图片附件读取失败：消息缺少图片附件引用/)
+    for (const note of [PRODUCT_NOTE, ACCOUNT_PRODUCT_NOTE]) assert.match(note, /先用 read_file 读取该路径查看图片内容再回答/)
 })

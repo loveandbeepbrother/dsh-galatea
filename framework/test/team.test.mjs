@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as CredentialsLocalModule from '@deepseek-ai/dsh-credentials-local'
 
 import * as ExperienceModule from '../experience/index.js'
 import * as MemoryModule from '../memory/index.js'
@@ -51,11 +52,11 @@ async function setup(t) {
     }))
 
     const endpoints = {}
-    const call = async (id, name, args) => {
+    const call = async (id, name, args, token) => {
         endpoints[id] ??= await h.ctx.core.toolEndpoint.open(id)
         const response = await fetch(endpoints[id].url, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoints[id].token}` },
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${token ?? endpoints[id].token}` },
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: name === null ? 'tools/list' : 'tools/call', params: name === null ? {} : { name, arguments: args } }),
         })
         const body = JSON.parse(await response.text())
@@ -117,24 +118,72 @@ test('team 心智段使用成员文件，team-common 只给 team；hub 心智和
     assert.equal(hub.opening.find(entry => entry.name === 'between-us').text, '中枢之间的记忆。')
 })
 
-test('team 只能改自己的常驻记忆；中枢能读和改 team 人格，但不能改其常驻记忆', async (t) => {
+test('team 只能读写自己的常驻记忆；中枢能读写 team 人格、长期认知和常驻记忆', async (t) => {
     const { call, content } = await setup(t)
-    await mkdir(join(content, 'teams', 'demo', 'numeric'), { recursive: true })
-    await writeFile(join(content, 'teams', 'demo', 'numeric', 'persona.md'), '原始数值人格。\n')
+    const mind = 'team:demo:numeric'
+    const directory = 'teams/demo/numeric'
+    await mkdir(join(content, directory), { recursive: true })
+    await writeFile(join(content, directory, 'persona.md'), '原始数值人格。\n')
 
     const standing = await call('numeric', 'assistant_mind_read', { part: 'standing' })
     const updated = await call('numeric', 'assistant_standing_update', { text: '只属于数值角色的事实。', baseHash: standing.hash ?? '', summary: '记下 team 事实' })
-    assert.ok(updated.commit !== undefined)
-    assert.equal(await readFile(join(content, 'teams', 'demo', 'numeric', 'standing.md'), 'utf8'), '只属于数值角色的事实。\n')
+    assert.equal(await readFile(join(content, directory, 'standing.md'), 'utf8'), '只属于数值角色的事实。\n')
+    const otherMind = 'team:demo:art'
+    assert.match((await call('numeric', 'assistant_mind_read', { part: 'standing', mind: otherMind })).error, /无权.*team:demo:art.*读取常驻记忆/)
+    assert.match((await call('numeric', 'assistant_standing_update', { mind: otherMind, text: '不许改', baseHash: '', summary: '越权' })).error, /无权.*team:demo:art.*修改常驻记忆/)
     assert.match((await call('numeric', 'assistant_mind_read', { part: 'personality', mind: 'hub' })).error, /无权.*hub.*人格/)
-    assert.match((await call('numeric', 'assistant_persona_update', { mind: 'hub', text: '不许改', baseHash: '', kind: 'daily', summary: '越权' })).error ?? '工具不可用', /无权|不可用|不能调/)
+    assert.match((await call('numeric', 'assistant_persona_update', { mind: 'hub', text: '不许改', baseHash: '', kind: 'daily', summary: '越权' })).error, /无权|不可用|不能调/)
 
-    const read = await call('main', 'assistant_mind_read', { part: 'personality', mind: 'team:demo:numeric' })
+    const read = await call('main', 'assistant_mind_read', { part: 'personality', mind })
     assert.equal(read.text, '原始数值人格。\n')
-    const persona = await call('main', 'assistant_persona_update', { mind: 'team:demo:numeric', text: '中枢写入的数值人格。', baseHash: read.hash, kind: 'daily', summary: '写 team 人格' })
+    const persona = await call('main', 'assistant_persona_update', { mind, text: '中枢写入的数值人格。', baseHash: read.hash, kind: 'daily', summary: '写 team 人格' })
     assert.equal(persona.published, true)
-    assert.equal(await readFile(join(content, 'teams', 'demo', 'numeric', 'persona.md'), 'utf8'), '中枢写入的数值人格。\n')
-    assert.match((await call('main', 'assistant_standing_update', { mind: 'team:demo:numeric', text: '不许改', baseHash: '', summary: '越权' })).error, /无权.*team:demo:numeric.*修改常驻记忆/)
+    assert.equal(await readFile(join(content, directory, 'persona.md'), 'utf8'), '中枢写入的数值人格。\n')
+
+    const cognition = await call('main', 'assistant_mind_read', { part: 'cognition', mind })
+    assert.equal(cognition.text, '')
+    const written = await call('main', 'assistant_cognition_update', { mind, text: '先验证数值，再记录结论。', baseHash: cognition.hash ?? '', summary: '写 team 认知' })
+    assert.equal(await readFile(join(content, directory, 'cognition.md'), 'utf8'), '先验证数值，再记录结论。\n')
+    const edited = await call('main', 'assistant_cognition_update', { mind, edits: [{ old: '验证数值', new: '核对范围' }], summary: '调整 team 认知' })
+    assert.equal(await readFile(join(content, directory, 'cognition.md'), 'utf8'), '先核对范围，再记录结论。\n')
+
+    const teamStanding = await call('main', 'assistant_mind_read', { part: 'standing', mind })
+    assert.equal(teamStanding.text, '只属于数值角色的事实。\n')
+    const hubWrite = await call('main', 'assistant_standing_update', { mind, text: '中枢补充的数值事实。', baseHash: teamStanding.hash, summary: '补充 team 事实' })
+    assert.equal(await readFile(join(content, directory, 'standing.md'), 'utf8'), '中枢补充的数值事实。\n')
+    const commits = [updated, persona, written, edited, hubWrite].map(result => result.commit)
+    for (const commit of commits) assert.match(commit, /^[0-9a-f]{12}$/)
+    assert.equal(new Set(commits).size, commits.length)
+})
+
+test('外部工具端点按登记权限开放 team 认知和常驻记忆写入', async (t) => {
+    const { h, call, content } = await setup(t)
+    const credentials = await h.ctx.plugin(CredentialsLocalModule.default ?? CredentialsLocalModule, {
+        path: join(h.root, 'home', 'credentials.json'), dshHome: join(h.root, 'home'), watch: false,
+    })
+    t.after(() => credentials.dispose())
+    const external = h.ctx.core._parts.external
+    const writer = await external.register({ name: 'team-writer', readOnly: false })
+    const reader = await external.register({ name: 'team-reader', readOnly: true })
+    const writerTools = await call(writer.sessionId, null, undefined, writer.token)
+    const readerTools = await call(reader.sessionId, null, undefined, reader.token)
+    const mind = 'team:demo:numeric'
+    const directory = 'teams/demo/numeric'
+    const update = { text: '外部调用方记录的内容。', baseHash: '', summary: '更新 team 心智' }
+    for (const part of ['cognition', 'standing']) {
+        const tool = `assistant_${part}_update`
+        assert.ok(writerTools.includes(tool))
+        assert.ok(!readerTools.includes(tool))
+        const result = await call(writer.sessionId, tool, { ...update, mind }, writer.token)
+        assert.ok(result.hash)
+        const denied = await call(reader.sessionId, tool, { ...update, mind, text: '不许改', baseHash: result.hash }, reader.token)
+        assert.match(denied.error, /不能调/)
+        assert.equal(await readFile(join(content, directory, `${part}.md`), 'utf8'), `${update.text}\n`)
+    }
+    for (const args of [update, { ...update, mind: 'hub' }]) {
+        const denied = await call(writer.sessionId, 'assistant_standing_update', args, writer.token)
+        assert.match(denied.error, /无权.*hub.*修改常驻记忆/)
+    }
 })
 
 test('team 记忆只在 team 作用域读写；中枢可读 team 记忆但不能写入', async (t) => {

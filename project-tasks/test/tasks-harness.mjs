@@ -2,15 +2,18 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { apply, Config } from '../index.js'
-import { isDiscardableNotice } from '../../framework/core/deliver.js'
+import { createClassifier } from '../../framework/core/classify.js'
+import { drainDisposition } from '../../framework/core/deliver.js'
 import { defaultReply } from '../../framework/core/outcome.js'
 import { createTools } from '../../framework/core/tools.js'
 import { createSettings } from '../../framework/core/settings.js'
 import { createExecutors } from '../../framework/core/executors.js'
 import { createHooks } from '../../framework/core/hooks.js'
 import { createReplies } from '../../framework/core/replies.js'
+import { createSizeLimits } from '../../framework/core/size-limits.js'
 
 const MAIN = 'session-main'
+const { declarationOf } = createClassifier({ report() {} })
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 /**
@@ -19,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  * @param options.notice - 出口通知的回答；给了就当项目会话由出口接着（`served` 可以另给接着的会话）。
  * @param options.place - 放进会话的回答（默认照常放进去）。
  */
-async function harness({ findingReducer, projectDir, reconcileDelayMs = 1_000_000, notice, served, projectSessions = [], quota, place, reflection, context, projectOf = () => null, selectionOf, beforeApply, config: extra = {} } = {}) {
+async function harness({ findingReducer, projectDir, reconcileDelayMs = 1_000_000, notice, served, projectSessions = [], quota, place, reflection, context, projectOf = () => null, selectionOf, beforeApply, sizeLimits, config: extra = {} } = {}) {
     const events = new Map()
     const agents = new Map()
     const handlers = new Map()
@@ -151,6 +154,7 @@ async function harness({ findingReducer, projectDir, reconcileDelayMs = 1_000_00
     const roleListeners = new Set()
     const findings = new Map()
     const core = {
+        sizeLimits: createSizeLimits(sizeLimits),
         // development_fake：真正的待换目标、审计与兑现由 framework.test.mjs 核对。
         models: { scheduleNext: async () => {}, cancelNext: async () => ({ cleared: false }) },
         sessionPolicy: { add: (provider) => { policies.push(provider); return () => {} } },
@@ -162,6 +166,7 @@ async function harness({ findingReducer, projectDir, reconcileDelayMs = 1_000_00
         caller: exec => coreTools.caller(exec),
         sessions: {
             roleOf: id => roles.get(String(id)) ?? null,
+            isStoredDuty: id => roles.get(String(id)) === 'duty',
             labelOf: id => labels.get(String(id)) ?? null,
             projectOf: id => projectOf(String(id)),
             withRole: role => [...roles].filter(([, value]) => value === role).map(([id]) => id),
@@ -188,7 +193,7 @@ async function harness({ findingReducer, projectDir, reconcileDelayMs = 1_000_00
         },
         quota: { state: async () => quota?.value.state ?? 'unknown' },
         waits: { unsettled: () => [] },
-        drain: { hasPendingHeld: () => false, discardable: isDiscardableNotice },
+        drain: { hasPendingHeld: () => false, discardable: message => drainDisposition(message, declarationOf) === 'discard' },
         /** 普通轮次直接使用核心默认规则；专项结果分类由调用方另测。 */
         replyOf: async (sessionId, turn, sessionEvents) => defaultReply(sessionEvents, turn),
         exits: {

@@ -27,6 +27,30 @@ const BINDING = Object.freeze({
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
+test('上游确定拒收图片时抛 ATTACHMENT_INVALID，临时写失败继续核对原件', async () => {
+    const images = [{ mediaType: 'image/png', data: 'AAAA' }]
+    for (const [field, reason] of [['details', 'MODEL_DOES_NOT_SUPPORT_IMAGES'], ['data', 'INVALID_IMAGE']]) {
+        const world = createWorld()
+        const error = Object.assign(new Error('图片无法准入'), { code: 'session/attachment-invalid', [field]: { reason } })
+        world.state.promptImpl = async () => { throw error }
+        await assert.rejects(createIngress(world).admit(message({ images })), thrown => {
+            assert.equal(codeOf(thrown), 'ATTACHMENT_INVALID')
+            assert.equal(thrown.cause, error)
+            assert.match(thrown.message, /图片无法准入/)
+            return true
+        })
+        assert.equal(world.state.observes.length, 1)
+    }
+    const world = createWorld()
+    world.state.promptImpl = async () => {
+        throw Object.assign(new Error('磁盘暂时写不了'), {
+            code: 'session/attachment-invalid', details: { reason: 'ATTACHMENT_WRITE_FAILED' },
+        })
+    }
+    assert.equal((await createIngress(world).admit(message({ images }))).status, 'unknown')
+    assert.equal(world.state.observes.length, 2)
+})
+
 function codeOf(error) {
     assert.ok(error instanceof IngressError, `期望 IngressError，收到 ${String(error)}`)
     return error.code

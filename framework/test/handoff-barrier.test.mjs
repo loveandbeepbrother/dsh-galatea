@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { hostRestoresClaims, observeInboxRestores, makeHarness, ROUTE, SessionId, createUserMessage, waitFor, textReply } from './harness.mjs'
 import * as Context from '../context/index.js'
 import * as Reflection from '../reflection/index.js'
-import { BOUNDARY_RECORD, MindCompactionEngine } from '../context/engine.js'
+import { MindCompactionEngine } from '../context/engine.js'
 import { drainDomainSpec } from '../core/drain.js'
 import { turnsDomainSpec } from '../core/attach.js'
 import { settingsCall } from './context-settings-helper.mjs'
@@ -198,7 +198,12 @@ test('development_fake 整理目标：首次原生不做交接、有历史才压
         const seen = external ? await installSdk(t, env, { capturePromptContext: true }) : undefined
         const handoff = h.ctx.context.handoff.bind(h.ctx.context)
         const handoffs = []
-        t.mock.method(h.ctx.context, 'handoff', (target, ...args) => { handoffs.push(target); return handoff(target, ...args) })
+        let tidyDocument
+        t.mock.method(h.ctx.context, 'handoff', (target, path, options) => {
+            handoffs.push(target)
+            tidyDocument = path
+            return handoff(target, path, options)
+        })
         const discardHistory = h.ctx.reflection.contribute('development_fake-history', () => [LONG_HISTORY])
         const first = await h.ctx.reflection.tidy(id, { document })
         discardHistory()
@@ -226,8 +231,8 @@ test('development_fake 整理目标：首次原生不做交接、有历史才压
         assert.deepEqual(handoffs, [target])
         await waitFor(async () => {
             const events = await h.events(target)
-            return events.some(event => event.type === 'compaction/end' && !event.data.error)
-                && events.some(event => event.type === BOUNDARY_RECORD && event.data.kind === 'handoff' && event.data.executor === 'native')
+            const cutoff = h.ctx.core.handoffs.compactionOf(target, tidyDocument)
+            return events.some(event => event.type === 'compaction/end' && event.data.error === undefined && event.data.compactionId === cutoff)
         }, '同一原生整理目标成功压缩并落下交接边界')
     }
 })

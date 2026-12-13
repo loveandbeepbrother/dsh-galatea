@@ -14,8 +14,9 @@
  * @module @loveandbeepbrother/dsh-galatea-delegate
  */
 
+import { openStorageDomain, sqliteDomainPath } from '@loveandbeepbrother/dsh-galatea/storage'
 import { describeError, worktreeWriters } from '@loveandbeepbrother/dsh-galatea/executor'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
@@ -24,7 +25,10 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { createNativeRoute } from './routes/native.js'
 import { createCodexCliRoute } from './routes/codex-cli.js'
+import { createAgyCliRoute } from './routes/agy-cli.js'
+import { createClaudeCliRoute } from './routes/claude-cli.js'
 import { createTestRunner } from './test-run.js'
+import { QUOTA_KINDS, createQuotaReader } from './quota.js'
 
 export { ACL_PATH_ENV, createAclChecker, usageOf } from './routes/native.js'
 
@@ -38,13 +42,15 @@ export const inject = ['core', 'storageDomain', 'tools']
  * @property {() => ({ ok: true } | { ok: false, reason: string })} available - 这个 DSH 上能不能用。
  * @property {(input: { cwd, mode, provider, model }, context: { otherRoutes: string[] }) => Promise<void>} check
  *   派前检查，不通过就抛 Error（消息给派活方看）。`otherRoutes` 是此刻另外能用的路由名，报错里提示换路由时用。
- * @property {(input: { jobId, prompt, cwd, mode, provider, model, label, signal, checkStart, warn }) => Promise<{ sessions?: { child?: string, parent?: string }, done: Promise<{ text: string }> }>} start
+ * @property {(input: { jobId, prompt, cwd, mode, provider, model, label, signal, checkStart, recordSessions, warn }) => Promise<{ sessions?: { child?: string, parent?: string }, done: Promise<{ text: string }> }>} start
  *   起一个任务。真正开跑前同步调用 `checkStart()`（排空或中止时抛错），启动底层继续传 `signal`。
  *   `done` 做完 resolve、失败 reject、`signal` 中止时 reject。自己抛错时，已经建出的东西由路由自己清理。
- *   可选 `startup: { submitted, sessions, cleanup? }` 随返回值或启动错误交回：首条提示是否已提交、会话编号与清理结果。
- *   `cleanup` 是 `{ id, status: 'archived' | 'missing' | 'failed', error? }[]`；路由 cleanup 返回相同结果。
+ *   可选 `startup: { submitted, sessions, cleanup?, confirmStop? }` 随返回值或启动错误交回。
+ *   `cleanup` 是 `{ id, status: 'archived' | 'missing' | 'failed', error?, stopped? }[]`；路由 cleanup 返回相同结果。
+ *   `confirmStop` 交回是否已确认子会话停下，供内存守护在归档后核对。
  * @property {(record) => Promise<{ inputTokens, cacheReadTokens, outputTokens, steps }>} usage - 按任务记录算用量。
  * @property {(record) => Promise<void>} cleanup - 任务结束后清理；出错就抛，任务层只报一条。
+ * @property {(record, cleanupResult?, options?: { keepChild?: boolean }) => Promise<void>} [purge] - 等待结局落盘后清理已释放的会话。
  */
 
 const WAIT_KIND = 'delegate-job'
@@ -83,6 +89,10 @@ const jobSchema = z.object({
     /** 路由建出的 DSH 会话（native 有；别的路由可能没有）。 */
     childSessionId: z.string().optional(),
     parentSessionId: z.string().optional(),
+    memoryStop: z.object({
+        status: z.enum(['requested', 'stopped', 'unconfirmed']), taskDigest: z.string(), at: z.number().optional(),
+    }).strict().optional(),
+    memoryResumeLaunched: z.literal(true).optional(),
     state: z.enum(STATES),
     startedAt: z.number(),
     endedAt: z.number().nullable(),
@@ -100,12 +110,23 @@ export const delegateDomainSpec = defineDomain({ name: 'galatea_delegate', versi
 export const Config = Schema.object({
     routes: Schema.dict(Schema.object({
         enabled: Schema.boolean().default(false).description('打开这条路由'),
-    })).default({ native: { enabled: true } }).description('路由开关（路由名 → 开关）。内置 native、codex-cli（本机的 Codex CLI，默认关）；别的插件登记的路由也在这里开'),
-    defaultRoute: Schema.string().default('native').description('不指定路由时用哪条'),
+    })).default({ native: { enabled: true } }).description('路由开关（路由名 → 开关）。内置 native、codex-cli、agy-cli、claude-cli（CLI 路由默认关）；别的插件登记的路由也在这里开'),
+    defaultRoute: Schema.string().default('native').description('不指定路由且模型别名未绑定路由时用哪条'),
     codexCli: Schema.object({
         command: Schema.string().default('codex').description('Codex CLI 的命令'),
         providers: Schema.array(Schema.string()).default(['openai-codex']).description('codex-cli 路由接哪些提供方的模型（Codex 自己的）'),
     }).default({}).description('codex-cli 路由'),
+    agyCli: Schema.object({
+        command: Schema.string().default('').description('Antigravity CLI（agy）的可执行文件路径'),
+        node: Schema.string().default('').description('跑 PreToolUse 权限钩子用的 node 路径；DSH 跑在 Electron 里时必填'),
+        providers: Schema.array(Schema.string()).default(['agy']).description('agy-cli 路由接哪些提供方的模型'),
+        env: Schema.dict(Schema.string()).default({}).description('传给 agy 的附加环境变量（如 HTTPS_PROXY）'),
+    }).default({}).description('agy-cli 路由（Antigravity 个人账号，默认用于调用反重力里的 Claude）'),
+    claudeCli: Schema.object({
+        command: Schema.string().default('').description('Claude Code CLI（claude）的可执行文件路径'),
+        providers: Schema.array(Schema.string()).default(['claude-cli']).description('claude-cli 路由接哪些提供方的模型'),
+        env: Schema.dict(Schema.string()).default({}).description('传给 claude 的附加环境变量（如 CLAUDE_CONFIG_DIR、HTTPS_PROXY）'),
+    }).default({}).description('claude-cli 路由（本机 Claude Code 订阅）'),
     native: Schema.object({
         worktreeParent: Schema.string().default('').description('专用工作树的父目录（绝对路径）；Windows 原生可写派活未配置就拒绝，只读和其他平台不查'),
         preset: Schema.string().default('delegate').description('子会话用的预设：只带文件和命令工具'),
@@ -120,7 +141,16 @@ export const Config = Schema.object({
         provider: Schema.string().required().description('DSH 里的提供方'),
         model: Schema.string().required().description('模型'),
         modes: Schema.array(Schema.union(MODES)).default([]).description('允许的模式；空是都允许（比如只拿来复核的模型只给 read-only）'),
-    })).default({}).description('模型别名（别名 → 提供方和模型）；调用时也能直接写 provider/model'),
+        route: Schema.string().description('未显式指定路由时这个别名默认走哪条路由（不做自动回退）'),
+    })).default({}).description('模型别名（别名 → 提供方、模型与可选默认路由）；调用时也能直接写 provider/model'),
+    quotas: Schema.dict(Schema.object({
+        kind: Schema.union(QUOTA_KINDS).required().description('套餐余量接口类型'),
+        url: Schema.string().required().description('查询地址（绝对 HTTP/HTTPS URL）'),
+        apiKeyEnv: Schema.string().required().description('存放 API Key 的环境变量名；不把密钥写进配置'),
+        label: Schema.string().default('').description('展示名称，留空使用键名'),
+        models: Schema.array(Schema.string()).default([]).description('对应的派活模型别名列表'),
+        timeoutMs: Schema.natural().default(10_000).description('单次查询超时（毫秒）'),
+    })).default({}).description('外部模型套餐余量查询（键名 → 配置），供 assistant_delegate_quota 在派活前查看'),
     maxConcurrent: Schema.natural().default(3).description('同时在跑的任务上限'),
     timeoutMinutes: Schema.natural().default(60).description('一个任务最长跑多久'),
     outputChars: Schema.natural().default(20_000).description('任务记录的结果最多几个字；截断时标记总字数，全文从核心等待结局取'),
@@ -139,16 +169,18 @@ export function reportText(job, { includeResult = true } = {}) {
     return `${head}\n${job.error ?? ''}${restart}${touched}${partial}`
 }
 
-/** 配置里提到、却没登记的路由名（`routes` 的键和 `defaultRoute`）。 */
+/** 配置里提到、却没登记的路由名（`routes` 的键、`defaultRoute` 与别名绑定的 `route`）。 */
 export function unknownRoutes(config, registered) {
-    return [...new Set([...Object.keys(config.routes), config.defaultRoute])].filter(route => !registered.includes(route))
+    const modelRoutes = Object.values(config.models ?? {}).map(item => item?.route).filter(route => typeof route === 'string' && route !== '')
+    return [...new Set([...Object.keys(config.routes), config.defaultRoute, ...modelRoutes])].filter(route => !registered.includes(route))
 }
 
 export function apply(ctx, config, deps = {}) {
     const core = ctx.core
     const now = deps.now ?? Date.now
+    const quotaReader = createQuotaReader(config.quotas, { fetchImpl: deps.fetch, env: deps.env, now, timezone: core.timezone })
     let domain
-    const ready = ctx.storageDomain.open(delegateDomainSpec).then((opened) => {
+    const ready = openStorageDomain(ctx, delegateDomainSpec, sqliteDomainPath(ctx, delegateDomainSpec)).then((opened) => {
         domain = opened
     })
     ctx.effect(() => () => domain?.close?.(), 'delegate-framework: domain')
@@ -205,9 +237,15 @@ export function apply(ctx, config, deps = {}) {
     }
     const usable = routeName => routeState(routeName).enabled && routeState(routeName).available
     const listRoutes = () => [...routes.keys()].map(routeName => ({ name: routeName, ...routeState(routeName) }))
-    ctx.provide('delegate', { registerRoute, addCheck, routes: listRoutes })
+    ctx.provide('delegate', { registerRoute, addCheck, routes: listRoutes, memoryCandidates, memoryTarget,
+        cancelForMemory, memoryStopStatus, resumeForMemory, memoryResumeStatus, quota: args => quotaReader.query(args) })
 
-    const builtIn = deps.routes ?? [createNativeRoute(ctx, config.native, { checkWorktree: deps.checkWorktree, checkAcl: deps.checkAcl, stopWaitMs: deps.nativeStopWaitMs }), createCodexCliRoute({ ...config.codexCli, probe: config.routes['codex-cli']?.enabled === true }, deps.codexCli)]
+    const builtIn = deps.routes ?? [
+        createNativeRoute(ctx, config.native, { checkWorktree: deps.checkWorktree, checkAcl: deps.checkAcl, stopWaitMs: deps.nativeStopWaitMs }),
+        createCodexCliRoute({ ...config.codexCli, probe: config.routes['codex-cli']?.enabled === true }, deps.codexCli),
+        createAgyCliRoute({ ...config.agyCli, probe: config.routes['agy-cli']?.enabled === true }, deps.agyCli),
+        createClaudeCliRoute({ ...config.claudeCli, probe: config.routes['claude-cli']?.enabled === true }, deps.claudeCli),
+    ]
     for (const route of builtIn) ctx.effect(() => registerRoute(route), `delegate-framework: route ${route.name}`)
 
     // 别的插件的路由可能晚一点登记，所以等一会儿再核对配置里的路由名。
@@ -235,6 +273,8 @@ export function apply(ctx, config, deps = {}) {
     }
     /** 已预留启动额度及在跑的任务：任务号 → `{ controller, cancelledBy, drainError }`；只在本次 Host 内计数。 */
     const running = new Map()
+    const recoveringStops = new Set()
+    const failedStopObservations = new Set()
     const writers = worktreeWriters(core)
     ctx.effect(() => writers.observe(() => [...running.values()].flatMap(entry => entry.writer ? [entry.writer] : [])), 'delegate-framework: worktree writers')
     const testRunner = createTestRunner({ config: config.testRun, report: (...args) => core.report(...args), writers, ...deps.testRun,
@@ -248,7 +288,10 @@ export function apply(ctx, config, deps = {}) {
 
     function modelOf(key) {
         const alias = config.models[key]
-        if (alias !== undefined) return { provider: alias.provider, model: alias.model, modes: alias.modes ?? [], alias: key }
+        if (alias !== undefined) {
+            const bound = typeof alias.route === 'string' && alias.route.trim() !== '' ? alias.route.trim() : undefined
+            return { provider: alias.provider, model: alias.model, modes: alias.modes ?? [], ...(bound ? { route: bound } : {}), alias: key }
+        }
         const match = /^([^/\s]+)\/([^/\s]+)$/.exec(String(key ?? ''))
         if (match !== null) return { provider: match[1], model: match[2], modes: [], alias: key }
         const aliases = Object.keys(config.models)
@@ -265,9 +308,21 @@ export function apply(ctx, config, deps = {}) {
         return routes.get(routeName)
     }
 
-    async function save(job) {
-        await (await jobs()).put(job.jobId, job)
-        return job
+    const jobWrites = new Map()
+    function writeJob(jobId, update) {
+        const previous = jobWrites.get(jobId) ?? Promise.resolve()
+        const writing = previous.catch(() => {}).then(async () => {
+            const table = await jobs()
+            const job = update(table.get(jobId))
+            await table.put(jobId, job)
+            return job
+        })
+        jobWrites.set(jobId, writing)
+        return writing.finally(() => { if (jobWrites.get(jobId) === writing) jobWrites.delete(jobId) })
+    }
+
+    function save(job) {
+        return writeJob(job.jobId, current => ({ ...job, ...(current?.memoryStop ? { memoryStop: current.memoryStop } : {}) }))
     }
 
     async function readableJob(ref, who) {
@@ -287,19 +342,27 @@ export function apply(ctx, config, deps = {}) {
         return { result: chars.slice(0, config.outputChars).join(''), truncated: chars.length > config.outputChars, totalChars: chars.length }
     }
 
+    function assistantMessageText(event) {
+        return (event?.data?.message?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
+    }
+
+    function lastAssistantText(events) {
+        let last = ''
+        for (const event of events ?? []) {
+            if (event.type !== 'assistant/message') continue
+            const text = assistantMessageText(event)
+            if (text.trim()) last = text
+        }
+        return last
+    }
+
     /** 仅重建尚未写入等待结局的存量终态；子会话日志解压由核心负责。 */
     async function recoverFullText(job) {
         if (!job.childSessionId) {
             if (!job.truncated) return job.result
             throw new Error(`任务 ${job.jobId} 没有子会话日志，路由 ${job.route} 的全文不可用（记录已截断，共 ${job.totalChars} 字）`)
         }
-        const events = await core.readEvents(job.childSessionId)
-        let last = ''
-        for (const event of events) {
-            if (event.type !== 'assistant/message') continue
-            const text = (event.data?.message?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n')
-            if (text.trim()) last = text
-        }
+        const last = lastAssistantText(await core.readEvents(job.childSessionId))
         if (!last) throw new Error(`子会话 ${job.childSessionId} 的日志里没有模型文字`)
         return last
     }
@@ -352,12 +415,20 @@ export function apply(ctx, config, deps = {}) {
         }
     }
 
+    async function purge(route, job, cleanupResult, options) {
+        try {
+            await route?.purge?.(job, cleanupResult, options)
+        } catch (error) {
+            core.report('delegate/cleanup-failed', { text: `派活任务 ${job.jobId} 没清理干净（${describeError(error)}）` })
+        }
+    }
+
     async function usageOfJob(route, job) {
         try {
-            return await route.usage(job)
+            return { usage: await route.usage(job) }
         } catch (error) {
             core.report('delegate/usage-failed', { text: `派活任务 ${job.jobId} 的用量没算出来（${describeError(error)}）` })
-            return job.usage
+            return { usage: job.usage, keepChild: true }
         }
     }
 
@@ -377,11 +448,13 @@ export function apply(ctx, config, deps = {}) {
     }
 
     /** 启动提交与清理由路由交结构化事实；不能用“没开跑”诱导重复执行可写任务。 */
-    function withStartup(outcome, startup) {
+    function withStartup(outcome, startup, mode) {
         if (!startup?.submitted) return outcome
         const child = startup.cleanup?.find(item => item.id === startup.sessions?.child)
-        const stopped = child?.stopped === false ? '子会话已归档，但未确认停下；工作树占用到 Host 重启'
-            : child?.status === 'archived' ? '子会话已按停下并归档处理'
+        const stopped = child?.status === 'archived'
+            ? child.stopped === false
+                ? `子会话已归档，但未确认停下${mode === 'workspace-write' ? '；工作树占用到 Host 重启' : ''}`
+                : '子会话已按停下并归档处理'
             : `子会话未能停下并归档（${child?.error ?? (child?.status === 'missing' ? '会话不存在' : '未取得清理结果')}）`
         const parent = startup.cleanup?.find(item => item.id === startup.sessions?.parent)
         const carrier = parent?.status === 'archived' ? '父会话已归档' : `父会话未归档（${parent?.error ?? '会话不存在或未取得清理结果'}）`
@@ -392,8 +465,8 @@ export function apply(ctx, config, deps = {}) {
         ...(typeof sessions?.parent === 'string' ? { parentSessionId: sessions.parent } : {}),
     })
 
-    async function start(args, exec) {
-        const who = core.caller(exec)
+    async function start(args, exec, replay) {
+        const who = replay?.who ?? core.caller(exec)
         if (!canDelegate(who)) throw new Error('这个会话不能派活')
         // 部署前排空时不派：子会话的轮次由路由直接开，核心拦不到，会把排空拖到超时。
         if (core.drain.active) throw new Error('部署前排空中（十来分钟内部署完），这会儿不派活；部署完再派')
@@ -413,8 +486,10 @@ export function apply(ctx, config, deps = {}) {
         let stage = '保存任务失败，没派出去'
         try {
             if (core.drain.active) onDrain()
-            route = pickRoute(args.route)
-            const model = modelOf(args.model)
+            const explicitRoute = typeof args.route === 'string' && args.route.trim() !== '' ? args.route : undefined
+            if (explicitRoute !== undefined) route = pickRoute(explicitRoute)
+            const model = replay?.model ?? modelOf(args.model)
+            route ??= pickRoute(model.route)
             const mode = args.mode ?? 'read-only'
             if (!MODES.includes(mode)) throw new Error('mode 只能是 read-only 或 workspace-write')
             if (model.modes.length > 0 && !model.modes.includes(mode)) throw new Error(`${args.model} 只能用 ${model.modes.join('、')}`)
@@ -431,13 +506,14 @@ export function apply(ctx, config, deps = {}) {
             // 检查与预留同一步完成；存储、登记、路由启动都属于这份额度。历史恢复不占额度。
             const count = [...running.values()].filter(value => !value.finished).length
             if (count >= config.maxConcurrent) throw new Error(`已经有 ${count} 个任务在跑（上限 ${config.maxConcurrent}），等一个做完再派`)
-            jobId = `dlg-${now().toString(36)}-${randomUUID().slice(0, 8)}`
+            jobId = replay?.jobId ?? `dlg-${now().toString(36)}-${randomUUID().slice(0, 8)}`
             if (mode === 'workspace-write') {
                 const writer = { path: cwd, label: `派活 ${jobId}`, owner: jobId, exclusive: route.name === 'native' }
                 const busy = writers.conflict(cwd, writer)
                 if (busy) throw new Error(busy)
                 entry.writer = writer
             }
+            entry.memoryTarget = { jobId, mode, route: route.name, cwd, provider: model.provider, model: model.model, task }
             running.set(jobId, entry)
             job = await save({
                 // 任务描述只留交接引用所需的开头。
@@ -457,11 +533,14 @@ export function apply(ctx, config, deps = {}) {
             signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
             stage = '没起来'
             checkStart()
-            started = await route.start({ jobId, prompt, ...input, label: model.alias, signal, deadlineAt, checkStart, warn: text => warnings.push(text) })
+            const recordSessions = async (sessions) => {
+                job = await save({ ...job, ...sessionFields(sessions) })
+            }
+            started = await route.start({ jobId, prompt, ...input, label: model.alias, signal, deadlineAt, checkStart, recordSessions, warn: text => warnings.push(text) })
             // 保存会话投影也可能失败，先观察路由的拒绝，异常出口负责中止和清理。
             Promise.resolve(started.done).catch(() => {})
             const sessions = sessionFields(started.sessions)
-            job = { ...job, ...sessions }
+            job = { ...job, ...sessions, ...(replay ? { memoryResumeLaunched: true } : {}) }
             // 最后一次检查仍在订阅范围内；覆盖 begin 已置 active、尚未通知的交回微任务。
             checkStart()
             stopDrainWatch()
@@ -480,8 +559,15 @@ export function apply(ctx, config, deps = {}) {
                 const result = await cleanup(route, job)
                 if (startup) startup.cleanup = result
             }
-            outcome = withStartup(outcome, startup)
-            if (job) await ended({ ...job, ...outcome, endedAt: now(), warnings })
+            outcome = withStartup(outcome, startup, job?.mode)
+            if (job) {
+                try {
+                    const { usage, keepChild } = job.route === 'native' && job.childSessionId
+                        ? await usageOfJob(route, job) : { usage: job.usage }
+                    const finalJob = await ended({ ...job, ...outcome, endedAt: now(), warnings, usage })
+                    await purge(route, finalJob, startup?.cleanup, { keepChild })
+                } finally { observeMemoryStop(job.jobId, entry, outcome, startup) }
+            }
             if (startup?.submitted) throw Object.assign(new Error(outcome.error), { name: error?.name ?? 'Error' })
             throw error
         } finally {
@@ -494,6 +580,7 @@ export function apply(ctx, config, deps = {}) {
     async function finish(route, job, started, entry, warnings, signal) {
         const { done, startup } = started
         let outcome, fullText = ''
+        let routeSettled = false
         try {
             const giveUp = new Promise((resolve, reject) => {
                 const later = () => {
@@ -504,7 +591,7 @@ export function apply(ctx, config, deps = {}) {
                 else signal.addEventListener('abort', later, { once: true })
             })
             giveUp.catch(() => {})
-            const result = await Promise.race([done, giveUp])
+            const result = await Promise.race([Promise.resolve(done).finally(() => { routeSettled = true }), giveUp])
             fullText = String(result?.text ?? '')
             outcome = { state: 'done', error: null }
         } catch (error) {
@@ -515,14 +602,154 @@ export function apply(ctx, config, deps = {}) {
         } finally {
             if (!entry.writer) running.delete(job.jobId)
         }
-        const usage = await usageOfJob(route, job)
+        const stoppedByRoute = routeSettled
+        const native = route.name === 'native'
+        const normal = native && outcome.state === 'done' && !signal.aborted
+        const usageBeforeCleanup = !native || normal ? await usageOfJob(route, job) : undefined
+        if (normal && !signal.aborted) {
+            const { usage, keepChild } = usageBeforeCleanup
+            let finalJob, result
+            const ending = { ...job, ...outcome, endedAt: now(), usage, warnings }
+            try {
+                finalJob = await ended(ending, fullText)
+            } finally {
+                result = await cleanup(route, ending)
+                releaseWriter(job.jobId, entry, startup, result)
+                observeMemoryStop(job.jobId, entry, outcome, startup, stoppedByRoute)
+            }
+            await purge(route, finalJob, result, { keepChild })
+            return
+        }
         const result = await cleanup(route, { ...job, ...outcome })
         releaseWriter(job.jobId, entry, startup, result)
+        const usageResult = native ? await usageOfJob(route, job) : usageBeforeCleanup
+        const { usage } = usageResult
+        let keepChild = usageResult.keepChild
+        if (native && fullText === '' && job.childSessionId) {
+            try {
+                fullText = lastAssistantText(await core.readEvents(job.childSessionId))
+            } catch (error) {
+                keepChild = true
+                core.report('delegate/recovery-failed', { text: `派活任务 ${job.jobId} 的子会话正文没读出来（${describeError(error)}）` })
+            }
+        }
         if (signal.aborted || outcome.state === 'cancelled') {
             if (startup) startup.cleanup = result
-            outcome = withStartup(abortOutcome(entry, signal, startup), startup)
+            outcome = withStartup(abortOutcome(entry, signal, startup), startup, job.mode)
         }
-        await ended({ ...job, ...outcome, endedAt: now(), usage, warnings }, fullText)
+        try {
+            const finalJob = await ended({ ...job, ...outcome, endedAt: now(), usage, warnings }, fullText)
+            await purge(route, finalJob, result, { keepChild })
+        } finally { observeMemoryStop(job.jobId, entry, outcome, startup, stoppedByRoute) }
+    }
+
+    function observeMemoryStop(jobId, entry, outcome, startup, routeSettled = true) {
+        if (entry.memoryStop === undefined) return
+        Promise.resolve().then(async () => {
+            const child = startup?.cleanup?.find(item => item.id === startup.sessions?.child)
+            const stopped = outcome.state === 'cancelled' && (startup?.submitted
+                ? child?.status === 'archived' && (child.stopped ?? await startup.confirmStop?.()) === true
+                : routeSettled)
+            await writeJob(jobId, job => ({ ...job, memoryStop: {
+                ...job.memoryStop, ...(stopped ? { status: 'stopped', at: now() } : { status: 'unconfirmed' }),
+            } }))
+            return stopped
+        }).then(entry.memoryStop.resolve, error => {
+            failedStopObservations.add(jobId)
+            entry.memoryStop.resolve(false)
+            core.report('delegate/cleanup-failed', { text: `派活任务 ${jobId} 未能保存停下的结果（${describeError(error)}）` })
+        })
+    }
+
+    function cancelJob(jobId, entry, by) {
+        if (!entry.controller.signal.aborted) {
+            entry.cancelledBy = by
+            entry.controller.abort()
+        }
+        return { jobId, cancelling: true }
+    }
+
+    const hubJob = job => job?.state === 'running' && job.caller.kind === 'session' && job.caller.hub === true
+    const cancellable = entry => entry !== undefined && !entry.finished && !entry.controller.signal.aborted
+    const digest = text => createHash('sha256').update(text).digest('hex')
+
+    async function memoryCandidates() {
+        const table = await jobs()
+        return [...running].filter(([jobId, entry]) => hubJob(table.get(jobId)) && cancellable(entry))
+            .map(([jobId]) => jobId)
+    }
+
+    async function memoryTarget(jobId) {
+        const table = await jobs()
+        const entry = running.get(jobId)
+        return hubJob(table.get(jobId)) && cancellable(entry) ? { ...entry.memoryTarget } : null
+    }
+
+    async function cancelForMemory(jobId) {
+        const table = await jobs()
+        const entry = running.get(jobId)
+        if (!hubJob(table.get(jobId)) || !cancellable(entry) || entry.memoryStopRequested) return null
+        entry.memoryStopRequested = true
+        try {
+            await writeJob(jobId, job => ({ ...job, memoryStop: { status: 'requested', taskDigest: digest(entry.memoryTarget.task) } }))
+            if (running.get(jobId) !== entry || !cancellable(entry)) {
+                await writeJob(jobId, ({ memoryStop, ...job }) => job)
+                return null
+            }
+            entry.memoryStop = Promise.withResolvers()
+            return { ...cancelJob(jobId, entry, '内存守护'), stopped: entry.memoryStop.promise }
+        } finally { entry.memoryStopRequested = false }
+    }
+
+    async function memoryStopStatus(jobId) {
+        const job = (await jobs()).get(jobId)
+        if (job?.memoryStop?.status === 'stopped') return { status: 'stopped', at: job.memoryStop.at }
+        if (failedStopObservations.has(jobId)) return { status: 'failed' }
+        if (job?.memoryStop?.status === 'requested' || recoveringStops.has(jobId)) return { status: 'stopping' }
+        if (hubJob(job) && cancellable(running.get(jobId))) return { status: 'running' }
+        return { status: 'failed' }
+    }
+
+    const resumedJobId = jobId => `dlg-resume-${digest(jobId).slice(0, 24)}`
+    const redispatching = new Map()
+
+    async function resumeForMemory(jobId, original) {
+        if (redispatching.has(jobId)) return redispatching.get(jobId)
+        const replaying = (async () => {
+            const table = await jobs()
+            const source = table.get(jobId)
+            if (source?.caller.kind !== 'session' || source.caller.hub !== true || source.mode !== 'read-only'
+                || (await memoryStopStatus(jobId)).status !== 'stopped') throw new Error(`派活任务 ${jobId} 无法由内存守护重派`)
+            if (typeof original?.task !== 'string' || original.jobId !== jobId
+                || ['cwd', 'mode', 'provider', 'model', 'route'].some(key => source[key] !== original[key])
+                || digest(original.task) !== source.memoryStop.taskDigest) throw new Error(`派活任务 ${jobId} 的原参数无法核对`)
+            const id = resumedJobId(jobId)
+            const existing = table.get(id)
+            if (existing) {
+                if (existing.state === 'running' || existing.state === 'done') return { jobId: id, childSessionId: existing.childSessionId, parentSessionId: existing.parentSessionId }
+                throw new Error(`重派任务 ${id} 已经是 ${existing.state}`)
+            }
+            const who = { kind: 'session', role: 'hub', sessionId: source.caller.id }
+            const model = { provider: source.provider, model: source.model, modes: [], alias: `${source.provider}/${source.model}` }
+            return start(original, undefined, { jobId: id, who, model })
+        })()
+        redispatching.set(jobId, replaying)
+        try { return await replaying }
+        finally { redispatching.delete(jobId) }
+    }
+
+    async function memoryResumeStatus(jobId) {
+        const id = resumedJobId(jobId)
+        const job = (await jobs()).get(id)
+        if (!job) return { status: 'pending' }
+        const fields = { jobId: id, childSessionId: job.childSessionId, parentSessionId: job.parentSessionId }
+        if (job.state === 'done') return { status: 'started', ...fields }
+        if (job.childSessionId) {
+            if (core.turnGate?.waiting('subagent').some(row => row.sessionId === job.childSessionId)) return { status: 'started', ...fields }
+            if ((await core.readEvents(job.childSessionId)).some(event => event?.type === 'turn/start')) return { status: 'started', ...fields }
+        }
+        if (job.route !== 'native' && !job.childSessionId && job.memoryResumeLaunched) return { status: 'started', ...fields }
+        return { status: job.state === 'running' ? 'pending' : 'failed', ...fields }
     }
 
     function cancel(args, exec) {
@@ -533,10 +760,18 @@ export function apply(ctx, config, deps = {}) {
             if (job === undefined || !owns(who, job)) throw new Error(`没有任务 ${args.jobId}，或者不是你派的`)
             const entry = running.get(job.jobId)
             if (job.state !== 'running' || entry === undefined) throw new Error(`任务 ${job.jobId} 已经是 ${job.state}，不用取消`)
-            entry.cancelledBy = who.kind === 'session' ? String(who.sessionId) : String(who.name ?? '外部调用方')
-            entry.controller.abort()
-            return { jobId: job.jobId, cancelling: true }
+            return cancelJob(job.jobId, entry, who.kind === 'session' ? String(who.sessionId) : String(who.name ?? '外部调用方'))
         })
+    }
+
+    async function recoverMemoryStop(job) {
+        const result = await cleanup(routes.get(job.route), job)
+        // 原生子代理在旧 Host 内运行。新 Host 清理已记录的子会话和输入后，旧 activation 无需续等。
+        const stopped = !job.childSessionId || (core.turns?.open(job.childSessionId) == null
+            && result?.some(row => row.id === job.childSessionId && ['archived', 'missing'].includes(row.status)))
+        await writeJob(job.jobId, current => ({ ...current, memoryStop: {
+            ...current.memoryStop, ...(stopped ? { status: 'stopped', at: now() } : { status: 'unconfirmed' }),
+        } }))
     }
 
     async function recoverJob(job) {
@@ -559,23 +794,79 @@ export function apply(ctx, config, deps = {}) {
         }
         if (running.has(job.jobId)) return
         const route = routes.get(job.route)
-        const lost = { ...job, state: 'lost', endedAt: now(), usage: route ? await usageOfJob(route, job) : job.usage }
+        const usageResult = route ? await usageOfJob(route, job) : { usage: job.usage, keepChild: false }
+        let text
+        let keepChild = usageResult.keepChild
+        if (job.route === 'native' && job.childSessionId) {
+            try { text = lastAssistantText(await core.readEvents(job.childSessionId)) }
+            catch (error) {
+                keepChild = true
+                core.report('delegate/recovery-failed', { text: `派活任务 ${job.jobId} 的子会话正文没读出来（${describeError(error)}）` })
+            }
+        }
+        if (keepChild) keepChildOnSweep.add(job.jobId)
+        if (job.memoryStop?.status === 'stopped' || (job.route === 'native' && job.memoryStop?.status === 'requested')) {
+            await ended({ ...job, state: 'cancelled', error: '被 内存守护 取消了', endedAt: now(), usage: usageResult.usage }, text)
+            return
+        }
+        const lost = { ...job, state: 'lost', endedAt: now(), usage: usageResult.usage }
         core.report('delegate/lost', { text: `派活任务 ${job.jobId} 被 Host 重启打断，没有自动重开` })
-        try { await ended(lost) }
+        try { await ended(lost, text) }
         finally { await cleanup(route, lost) }
     }
+    const keepChildOnSweep = new Set()
     // 每条独立恢复；历史坏记录不阻断其它恢复，也不成为新派活的启动前提。
-    ready.then(async () => {
-        await Promise.all([...(await jobs()).entries()].map(async ([, job]) => {
-            try { await recoverJob(job) }
-            catch (error) { core.report('delegate/internal', { text: `派活任务 ${job.jobId} 恢复出错（${describeError(error)}）` }) }
+    const recovery = ready.then(async () => {
+        const records = [...(await jobs()).entries()]
+        await Promise.all(records.map(async ([, job]) => {
+            const needsStop = job.route === 'native' && ['requested', 'unconfirmed'].includes(job.memoryStop?.status)
+            if (needsStop) recoveringStops.add(job.jobId)
+            try {
+                await recoverJob(job)
+                const current = (await jobs()).get(job.jobId)
+                if (needsStop && current.memoryStop?.status !== 'stopped' && ['cancelled', 'lost'].includes(current.state)) await recoverMemoryStop(current)
+                else if (current.memoryStop?.status === 'requested') await writeJob(job.jobId, item => ({ ...item, memoryStop: { ...item.memoryStop, status: 'unconfirmed' } }))
+            } catch (error) {
+                if (job.memoryStop?.status === 'requested') failedStopObservations.add(job.jobId)
+                core.report('delegate/internal', { text: `派活任务 ${job.jobId} 恢复出错（${describeError(error)}）` })
+            } finally { recoveringStops.delete(job.jobId) }
         }))
+        return records.filter(([, job]) => job.route === 'native').map(([id]) => id)
     }).catch(error => core.report('delegate/internal', { text: `派活存储打开失败（${describeError(error)}）` }))
+
+    async function sweepNativeSessions(jobIds) {
+        const route = routes.get('native')
+        const query = ctx.get('sessionQuery')
+        if (!route?.purge || !query) return
+        const sessions = await query.listSessions()
+        const onDisk = new Set(sessions.filter(row => row.persisted).map(row => row.header.id))
+        const table = await jobs()
+        for (const jobId of jobIds) {
+            const job = table.get(jobId)
+            if (job?.route !== 'native' || job.state === 'running') continue
+            const childSessionId = onDisk.has(job.childSessionId) ? job.childSessionId : undefined
+            const parentSessionId = onDisk.has(job.parentSessionId) ? job.parentSessionId : undefined
+            if (childSessionId || parentSessionId) await purge(route, { ...job, childSessionId, parentSessionId }, undefined, { keepChild: keepChildOnSweep.has(jobId) })
+        }
+    }
+
+    ctx.effect(() => {
+        let timer, disposed = false
+        recovery.then(jobIds => {
+            // 本次启动的任务由各自收尾负责，包括保留未确认停下的会话。
+            if (disposed || !jobIds?.length) return
+            timer = setTimeout(() => {
+                sweepNativeSessions(jobIds).catch(error => core.report('delegate/cleanup-failed', { text: `派活会话启动清理失败（${describeError(error)}）` }))
+            }, deps.sweepDelayMs ?? 15_000)
+            timer.unref?.()
+        })
+        return () => { disposed = true; clearTimeout(timer) }
+    }, 'delegate-framework: native session sweep')
 
     async function status(args, exec) {
         const who = core.caller(exec)
         if (!canRead(who)) throw new Error('这个会话不能看派活记录')
-        const all = [...(await jobs()).entries()].map(([, job]) => job).filter(job => owns(who, job))
+        const all = [...(await jobs()).entries()].map(([, { memoryStop, memoryResumeLaunched, ...job }]) => job).filter(job => owns(who, job))
         if (args.jobId !== undefined && args.jobId !== '') {
             const job = all.find(item => item.jobId === args.jobId)
             if (job === undefined) throw new Error(`没有任务 ${args.jobId}，或者不是你派的`)
@@ -614,13 +905,14 @@ export function apply(ctx, config, deps = {}) {
             + 'Returns a job id at once and automatically registers a delegate-job wait for the caller; the wait service returns the ending once (outside callers use assistant_wait next and ack). '
             + 'The worker starts from an empty conversation: write the task so it stands alone, with the goal, the files involved and how to check the result. '
             + 'For workspace-write tasks, hand over one file or one function at a time and spell out the target shape (signatures, behaviour, what must not change). '
-            + 'Analysis and decisions stay with you; check the result before using it.',
+            + 'Analysis and decisions stay with you; check the result before using it.'
+            + (Object.keys(config.quotas ?? {}).length > 0 ? ' Call assistant_delegate_quota before dispatching to inspect live remaining plan quotas.' : ''),
         parameters: {
             model: { type: 'string', required: true, description: `A configured alias (${Object.keys(config.models).join(', ') || 'none configured'}) or provider/model.` },
             task: { type: 'string', required: true, description: 'The complete task, self-contained.' },
             cwd: { type: 'string', required: true, description: 'Absolute working directory the worker operates in.' },
             mode: { type: 'string', description: '"read-only" (default) or "workspace-write".' },
-            route: { type: 'string', description: 'Route name; the default comes from config. There is no automatic fallback to another route.' },
+            route: { type: 'string', description: 'Route name; defaults to the alias route or config defaultRoute. There is no automatic fallback to another route.' },
         },
         output,
         execute: async (args, exec) => JSON.stringify(await start(args ?? {}, exec), null, 1),
@@ -635,6 +927,18 @@ export function apply(ctx, config, deps = {}) {
         output,
         execute: async (args, exec) => JSON.stringify(await status(args ?? {}, exec), null, 1),
     }), { effect: 'read', team: true, allow: canRead }), 'delegate-framework: status tool')
+    ctx.effect(() => core.tool(defineTool({
+        name: 'assistant_delegate_quota',
+        description: 'Read live remaining quotas and reset times for configured external model plans.',
+        parameters: {
+            source: { type: 'string', description: 'Optional quota source key or delegated model alias (for example "m4"). Omit to query all configured quota sources.' },
+        },
+        output,
+        execute: async (args, exec) => {
+            if (!canRead(core.caller(exec))) throw new Error('这个会话不能查看外部套餐余量')
+            return JSON.stringify(await quotaReader.query(args ?? {}), null, 1)
+        },
+    }), { effect: 'read', team: true, allow: canRead }), 'delegate-framework: quota tool')
     ctx.effect(() => core.tool(defineTool({
         name: 'assistant_delegate_cancel',
         description: 'Cancel a running delegated task. Only tasks you dispatched (the hub can cancel any). Returns at once; the task then ends as cancelled and its record and result notice follow as usual.',

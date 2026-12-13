@@ -81,13 +81,15 @@ function defaultSpawn({ command, args, cwd, env }) {
  * @param options.onLine - 标准输出的每一行（去掉行尾 `\r`）。
  * @param options.onStderr - 标准错误的每一行，可选。
  * @param options.timeoutMs - 一轮最长多久，到了 `stop('timeout')`。
+ * @param options.idleTimeoutMs - 最长允许多久无进展，到了 `stop('idle-timeout')`。
+ * @param options.probeProgress - 临近无进展超时时确认最新进展的时间（epoch 毫秒）。
  * @param options.signal - 可选的 `AbortSignal`，中止时 `stop('abort')`。
  * @param options.killTree - `(pid) => void`，3 秒还没退时结束整组。
  * @param options.exitGraceMs - 进程退了以后等管道关多久（测试用），默认 5 秒。
  * @param options.quietMs - `drained()` 的安静窗口，默认 50。
  * @param options.drainMaxMs - `drained()` 最多等多久，默认 2000。
  * @param options.now - 默认 `Date.now`。
- * @returns `{ pid, drained, stop, done }`。`done` 在进程退出、输出读完以后兑现这一轮的结果。
+ * @returns `{ pid, drained, stop, touch, done }`。`touch(at?)` 记录进展，`done` 在进程退出、输出读完后兑现结果。
  */
 export function startRun(options = {}) {
     const {
@@ -101,6 +103,8 @@ export function startRun(options = {}) {
         onLine,
         onStderr,
         timeoutMs,
+        idleTimeoutMs,
+        probeProgress,
         signal,
         killTree = defaultKillTree,
         exitGraceMs = EXIT_GRACE_MS,
@@ -110,12 +114,14 @@ export function startRun(options = {}) {
     } = options
 
     const startedAt = now()
-    /** 最后一次收到标准输出数据的时间：`drained()` 按它算安静了多久。 */
-    let lastDataAt = startedAt
+    /** 最后一次收到标准输出数据的时间：`drained()` 按真实墙钟算管道安静时长，不受假时钟冻结影响。 */
+    let lastDataAt = Date.now()
+    let lastProgressAt = startedAt
     /** 标准输出已经关了：`drained()` 马上兑现。 */
     let stdoutEnded = false
     /** 进程已经结束（`close` 到了，或者进程根本没起来）。 */
     let closed = false
+    let exited = false
     /** 这一轮被谁结束的；没结束过是 `null`。 */
     let stoppedBy = null
     let stopPromise = null
@@ -124,6 +130,7 @@ export function startRun(options = {}) {
     let signalCode = null
     let stderrText = ''
     let timeoutTimer = null
+    let idleTimer = null
     let killTimer = null
     let exitTimer = null
     let settleClose = () => {}
@@ -149,14 +156,22 @@ export function startRun(options = {}) {
         }
     }
 
-    /** 标准输出：逐行交出去，同时记下最后收到数据的时间（`drained` 用）。 */
+    function touch(at = now()) {
+        if (Number.isFinite(at) && at > lastProgressAt) lastProgressAt = at
+    }
+
+    const noteStdout = () => {
+        lastDataAt = Date.now()
+        touch(now())
+    }
+    /** 标准输出：收到数据就记进展和管道活动，完整行再交给调用方。 */
     const stdout = child?.stdout
     if (stdout !== undefined && stdout !== null) {
         stdout.on('error', () => {})
-        stdout.on('data', () => { lastDataAt = now() })
+        stdout.on('data', noteStdout)
         const lines = createInterface({ input: stdout, crlfDelay: Infinity })
         lines.on('line', (line) => {
-            lastDataAt = now()
+            noteStdout()
             if (typeof onLine === 'function') onLine(line.replace(/\r$/, ''))
         })
         lines.on('close', () => { stdoutEnded = true })
@@ -183,6 +198,7 @@ export function startRun(options = {}) {
         settleClose = () => {
             if (closed) return
             closed = true
+            clearDeadlineTimers()
             clearTimeout(killTimer)
             killTimer = null
             clearTimeout(exitTimer)
@@ -200,6 +216,9 @@ export function startRun(options = {}) {
         })
         // 进程退了，管道可能还被它开的后台子孙进程占着（继承了句柄）：等一会儿还没关，就结束整组；再等一会儿还没关，按退出收尾。
         child.on('exit', (code, exitSignal) => {
+            if (closed) return
+            exited = true
+            clearDeadlineTimers()
             exitCode = code ?? null
             signalCode = exitSignal ?? null
             exitTimer = setTimeout(async () => {
@@ -231,6 +250,7 @@ export function startRun(options = {}) {
     function stop(reason) {
         if (stoppedBy !== null) return stopPromise ?? Promise.resolve(false)
         stoppedBy = typeof reason === 'string' && reason !== '' ? reason : 'stopped'
+        clearDeadlineTimers()
         stopPromise = (async () => {
             let ended = false
             if (typeof end === 'function') {
@@ -263,6 +283,35 @@ export function startRun(options = {}) {
         return stopPromise
     }
 
+    function clearDeadlineTimers() {
+        clearTimeout(timeoutTimer)
+        clearTimeout(idleTimer)
+        timeoutTimer = null
+        idleTimer = null
+    }
+
+    const idlePollMs = Math.min(60_000, Math.max(50, Math.floor(idleTimeoutMs / 4)))
+    function watchIdle() {
+        if (closed || exited || stoppedBy !== null) return
+        idleTimer = setTimeout(async () => {
+            idleTimer = null
+            if (now() - lastProgressAt >= idleTimeoutMs) {
+                try {
+                    const at = await probeProgress?.()
+                    if (at !== undefined) touch(at)
+                } catch {
+                    // 文件进展探测失败时仍按已知进展判定。
+                }
+                if (closed || exited || stoppedBy !== null) return
+                if (now() - lastProgressAt >= idleTimeoutMs) {
+                    void stop('idle-timeout')
+                    return
+                }
+            }
+            watchIdle()
+        }, idlePollMs)
+    }
+
     /**
      * 标准输出“此刻管道里已有的都读完了”时兑现：安静了 `quietMs` 没有新数据，或者等满 `drainMaxMs`，
      * 或者标准输出已经关了。
@@ -272,13 +321,13 @@ export function startRun(options = {}) {
     function drained() {
         if (stdoutEnded) return Promise.resolve()
         return new Promise((resolve) => {
-            const deadline = now() + drainMaxMs
+            const deadline = Date.now() + drainMaxMs
             const check = () => {
                 if (stdoutEnded) {
                     resolve()
                     return
                 }
-                const time = now()
+                const time = Date.now()
                 if (time - lastDataAt >= quietMs || time >= deadline) {
                     resolve()
                     return
@@ -293,9 +342,6 @@ export function startRun(options = {}) {
     const onAbort = () => { void stop('abort') }
 
     const done = closedPromise.then(async () => {
-        // 进程已经结束，这一轮不会再有时限到了：先清掉计时器，免得交回结果前又被算成超时。
-        clearTimeout(timeoutTimer)
-        timeoutTimer = null
         // 没被结束过的一轮：进程退了，作业里可能还留着它开的子孙进程，也交回一次。
         if (stoppedBy === null && typeof end === 'function') {
             try {
@@ -320,13 +366,14 @@ export function startRun(options = {}) {
         return result
     })
 
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    if (!closed && Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timeoutTimer = setTimeout(() => { void stop('timeout') }, timeoutMs)
     }
+    if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) watchIdle()
     if (signal !== undefined && signal !== null) {
         if (signal.aborted) onAbort()
         else signal.addEventListener('abort', onAbort, { once: true })
     }
 
-    return { pid: child?.pid, drained, stop, done }
+    return { pid: child?.pid, drained, stop, touch, done }
 }

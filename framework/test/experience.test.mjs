@@ -426,7 +426,7 @@ test('文件型来源：一次拉取里逐份 append（各带 replaceFrom、ops�
 })
 
 test('能查的范围：中枢看全部；工作会话只看本项目的会话；串联不经过看不见的时间线，只写数目', async (t) => {
-    const { h, who } = await setup(t)
+    const { h, who } = await setup(t, { coreConfig: { duty: { enabled: true } } })
     const s = h.ctx.experience.registerSource({ id: 'test-s', label: '会话', category: 'dsh' })
     s.append([
         entry('w1', 'writer', 1, 'out', '发给编辑', '第三章请审', { link: 'L1' }),
@@ -450,6 +450,33 @@ test('能查的范围：中枢看全部；工作会话只看本项目的会话�
     const fromHub = await h.ctx.experience.thread({ ref: 'w1' }, who('main'))
     assert.deepEqual(fromHub.items.map(item => item.ref), ['w1', 'e1', 'e2', 'm1'])
     assert.equal(fromHub.note, undefined)
+
+    await h.ctx.core.sessions.setDuty('stranger', { by: BY })
+    assert.deepEqual(await linksOf('stranger'), ['L1', 'L2', 'x1'])
+    assert.equal((await h.ctx.experience.read({ ref: 'm1' }, who('stranger'))).entries[0].text, '第三章审完了')
+})
+
+test('自己的时间只查自己的时间线和当前中枢，即使它在项目目录里', async (t) => {
+    const { h, who } = await setup(t)
+    await h.ctx.core.sessions.assign('writer', 'own-time', { by: BY })
+    await h.ctx.core.sessions.assign('stranger', 'team', { by: BY, team: 'test-team', member: 'member' })
+    assert.equal(h.ctx.core.sessions.projectOf('writer')?.title, '小说')
+    const source = h.ctx.experience.registerSource({ id: 'own-time-test', label: '会话', category: 'dsh' })
+    source.append([
+        entry('own', 'writer', 1, 'assistant', '回复', '样本个人'),
+        entry('hub', 'main', 2, 'user', '用户', '样本中枢'),
+        entry('project', 'editor', 3, 'assistant', '回复', '样本项目'),
+        entry('team', 'stranger', 4, 'assistant', '回复', '样本 team'),
+    ])
+    const personal = who('writer')
+    assert.deepEqual(h.ctx.experience.visibleThreads(personal), ['writer', 'main'])
+    const found = await h.ctx.experience.search({ query: '样本' }, personal)
+    assert.deepEqual(found.items.map(item => item.ref).sort(), ['hub', 'own'])
+    assert.equal((await h.ctx.experience.read({ ref: 'hub' }, personal)).entries[0].text, '样本中枢')
+    await assert.rejects(h.ctx.experience.read({ ref: 'project' }, personal), /没有 project/)
+    await assert.rejects(h.ctx.experience.read({ sessionId: 'stranger' }, personal), /看不到会话 stranger/)
+    await h.ctx.core.sessions.release('main', { by: BY })
+    assert.deepEqual(h.ctx.experience.visibleThreads(personal), ['writer'])
 })
 
 test('读经历：默认文本预算 6000 字，显式传 maxCharacters 照用，上限仍是 32000', async (t) => {

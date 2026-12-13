@@ -6,7 +6,6 @@ import { channelTableSchemas, ChannelRuntimeError, createChannelRuntime } from '
 import { createProvenance } from '../../../framework/core/provenance.js'
 import { defaultReply } from '../../../framework/core/outcome.js'
 import { createReplies } from '../../../framework/core/replies.js'
-import { TURN_ROUTE_RECORD, routeFromEvents } from '../../../framework/core/routes.js'
 import { createQuietHours } from '../../../framework/core/quiet.js'
 import { QQ_DELIVERY } from '../../platforms/qq.js'
 import { WEIXIN_DELIVERY } from '../../platforms/weixin.js'
@@ -157,6 +156,7 @@ function createChatSession(sessionId = SESSION_ID) {
         spliced: new Map(),
         /** development_fake：本轮由核心交出的结果，可与事件里的草稿、控制标记完全不同。 */
         replies: new Map(),
+        routes: new Map(),
         flushResult: true,
         flushCalls: 0,
         capturedThroughSeqOverride: null,
@@ -207,7 +207,7 @@ function createChatSession(sessionId = SESSION_ID) {
         },
         /**
          * 追加一个真实结构回合：spliced → turn/start → user/message → model → turn/end。
-         * `route` 给了就在这一轮开头写一条核心记下的回复去向（和真核心写的插件记录同形）；开启这一轮的那条（`trigger`）
+         * `route` 给了就在这一轮开头存回复去向；开启这一轮的那条（`trigger`）
          * 不给时和真核心一样取这一轮最后一条输入。
          */
         addTurn(options = {}) {
@@ -218,10 +218,7 @@ function createChatSession(sessionId = SESSION_ID) {
             const idOf = input => state.spliced.get(input.rpcId)?.id ?? `desktop-${turn}-${input.rpcId}`
             const trigger = options.trigger !== undefined ? options.trigger : inputs.length === 0 ? null : idOf(inputs.at(-1))
             append('turn/start', { turn })
-            if (route !== undefined) {
-                const seq = state.events.length
-                state.events.push({ type: TURN_ROUTE_RECORD, ignorable: true, seq, time: 1000 + seq, data: { turn, trigger, route } })
-            }
+            if (route !== undefined) state.routes.set(turn, { turn, trigger, route })
             for (const input of inputs) {
                 const spliced = state.spliced.get(input.rpcId)
                 const id = idOf(input)
@@ -320,6 +317,12 @@ function createFakePlatform(name) {
             state.sends.push(request)
             return state.sendImpl(request)
         },
+        ...name === 'qq' ? {
+            async sendGroup(request) {
+                state.sends.push(request)
+                return state.sendImpl(request)
+            },
+        } : {},
         // 只有 chat 支持群、有发送节奏（运行态按有没有 groupList、paceMs 认）。
         ...name === 'chat' ? {
             paceMs: part => (part.partIndex === 0 ? CHAT_PACE.first : CHAT_PACE.next),
@@ -371,11 +374,11 @@ async function seedBinding(tables, credentials, options) {
 
 /**
  * 框架核心的替身：记下入口声明的出处和经 deliver 放进会话的话；去来源标注、一轮的结果、回复去向用核心真的那几份规则，
- * 从假会话的事件里读。核心装上以后每一轮都有去向记录：事件里没有记录的轮按 `defaultRoute`（默认 `{to:'origin'}`；
+ * 从假会话读。核心装上以后每一轮都有去向记录：表里没有记录的轮按 `defaultRoute`（默认 `{to:'origin'}`；
  * 给 `null` 就和核心装上以前的轮一样，没有记录）。
  * @param eventsOf - 取一个假会话的事件。
  */
-function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, deliver, hub = SESSION_ID, timezone = 'Asia/Shanghai', repliesOf = () => undefined } = {}) {
+function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, deliver, hub = SESSION_ID, timezone = 'Asia/Shanghai', repliesOf = () => undefined, routesOf = () => undefined } = {}) {
     const delivered = []
     const reports = []
     const roles = { hub }
@@ -421,7 +424,10 @@ function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, delive
         drain: {
             active: false,
             listeners: new Set(),
+            blocks() { return this.active },
             onEnded(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn) },
+            startupListeners: new Set(),
+            onStartupProgress(fn) { this.startupListeners.add(fn); return () => this.startupListeners.delete(fn) },
             async end(reason = 'manual') {
                 // 照核心的样子：补交完（异步）才放开、通知结束的回调。
                 await Promise.resolve()
@@ -432,7 +438,7 @@ function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, delive
         /** 上游用户入口的包装：排空中不交上游；测试要别的结果就换 `promptImpl`。 */
         async prompt(payload, attribution, signal) {
             core.prompts.push(payload)
-            if (core.drain.active) return { accepted: false, draining: true }
+            if (core.drain.blocks(payload.sessionId, { to: 'exit' })) return { accepted: false, draining: true }
             return core.promptImpl(payload, signal, attribution)
         },
         prompts: [],
@@ -452,7 +458,7 @@ function fakeCore(eventsOf = () => [], { defaultRoute = { to: 'origin' }, delive
             return decisions.decisionOf(sessionId, turn, events)
         },
         async turnRoute(sessionId, turn) {
-            return routeFromEvents(eventsOf(sessionId), turn) ?? (defaultRoute === null ? null : { turn, trigger: null, route: defaultRoute })
+            return routesOf(sessionId)?.get(turn) ?? (defaultRoute === null ? null : { turn, trigger: null, route: defaultRoute })
         },
         report(kind, detail) {
             reports.push({ kind, ...detail })
@@ -600,7 +606,7 @@ async function createHarness(options = {}) {
             fixture.state.readSurfaceCalls += 1
             return {
                 session: { id: fixture.state.header.id },
-                capturedThroughSeq: fixture.state.capturedThroughSeqOverride ?? fixture.cursor(),
+                capturedThroughSeq: fixture.state.capturedThroughSeqOverride ?? (fixture.state.events.length === 0 ? null : fixture.cursor()),
                 events: fixture.state.surfaceEvents.slice(),
             }
         },
@@ -615,7 +621,11 @@ async function createHarness(options = {}) {
         },
     }
     if (options.seed !== undefined) await options.seed({ tables, credentials })
-    const core = options.core ?? fakeCore(id => chats.get(id)?.state.events ?? [], { repliesOf: id => chats.get(id)?.state.replies, ...options.fakeCore })
+    const core = options.core ?? fakeCore(id => chats.get(id)?.state.events ?? [], {
+        repliesOf: id => chats.get(id)?.state.replies,
+        routesOf: id => chats.get(id)?.state.routes,
+        ...options.fakeCore,
+    })
     let clock = 1000
     const runtime = await createChannelRuntime(
         { sessionController, sessionQuery, sessions, credentials, core },
@@ -634,7 +644,7 @@ async function createHarness(options = {}) {
         },
     )
     // 测试平台 chat 只在用例要求时登记，走和外部插件一样的 registerPlatform。
-    const unregister = options.account === true ? runtime.registerPlatform({ id: 'chat', label: CHAT_LABEL, platform: options.accountPlatform ?? account.platform }) : null
+    const unregister = options.account === true ? runtime.registerPlatform({ id: options.accountId ?? 'chat', label: CHAT_LABEL, platform: options.accountPlatform ?? account.platform }) : null
     return {
         /** 推进假时钟，用于合并等待。 */
         advance: milliseconds => {

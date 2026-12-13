@@ -2,7 +2,7 @@
  * 内容库 `core.content`：心智和记忆的文件都经这里写，写入的顺序、留痕和恢复只做一遍。
  *
  * - 根目录是用户自己的内容目录（配置给出），路径都相对它，不许跳出去；框架不写死目录名和文件名。
- * - 一次调用可以改几个文件，提交成一次；`text: null` 是删除。
+ * - 一次调用可以改几个文件，按实际归属在各自的仓库提交；`text: null` 是删除。
  * - 整次写入在一条队列里：核对 `baseHash`、写文件、提交三步都在队列里，基于同一版本的两次写入只有先到的过。
  * - 工具以外的改动（用户手改、会话直接改文件，程序分不出是谁）：写之前，涉及的文件有没提交的改动，先单独提交一次，
  *   写明是工具外改动。工具以外改的、新放进来的文件（比如模板），另由 `sweep` 定时提交，不然它们要等下次工具写才留痕，
@@ -39,6 +39,14 @@ export class ContentConflictError extends Error {
 
 /** 文件字节的 sha256。 */
 export const hashOf = bytes => createHash('sha256').update(bytes).digest('hex')
+
+export function assertNoControlChars(text) {
+    if (typeof text !== 'string') return
+    const match = text.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\r(?!\n)/)
+    if (match === null) return
+    const code = `U+${match[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`
+    throw new Error(`拒绝写入：包含控制字符 ${code}（疑似反斜杠路径被当成转义，路径请改用正斜杠）`)
+}
 
 /** 调用方写进提交说明的样子。 */
 export function callerLabel(by) {
@@ -120,16 +128,16 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
     /* ------------------------------------------------------------------ Git */
 
     /** 跑一条 Git 命令：自己计时，到点结束整棵进程树。 */
-    function runGit(args, { allowFailure = false } = {}) {
+    function runGit(args, { allowFailure = false, exitCodes = [0], root = base } = {}) {
         return new Promise((resolve, reject) => {
             let child
             try {
                 let env = process.env
                 if (args[0] !== 'init') {
                     // Git 按真实路径查找仓库；链接的字面父目录和真实父目录都设 ceiling，自己的 .git 消失时不借用外层仓库。
-                    const ceilings = new Set([dirname(base)])
+                    const ceilings = new Set([dirname(root)])
                     try {
-                        ceilings.add(dirname(realpathSync.native(base)))
+                        ceilings.add(dirname(realpathSync.native(root)))
                     } catch {
                         // 目录尚不存在或无法解析时，仍保留字面父目录这道边界。
                     }
@@ -138,7 +146,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
                         GIT_CEILING_DIRECTORIES: [process.env.GIT_CEILING_DIRECTORIES, ...ceilings].filter(Boolean).join(delimiter),
                     }
                 }
-                child = spawn(gitCommand, ['-C', base, '-c', `user.name=${authorName}`, '-c', 'user.email=assistant@mind-framework.local', ...args], { windowsHide: true, env })
+                child = spawn(gitCommand, ['-C', root, '-c', `user.name=${authorName}`, '-c', 'user.email=assistant@mind-framework.local', ...args], { windowsHide: true, env })
             } catch (error) {
                 reject(error)
                 return
@@ -159,7 +167,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             child.on('close', (code) => {
                 clearTimeout(timer)
                 if (timedOut) reject(new Error(`git ${args[0]} 超过 ${timeoutMs / 1000} 秒没完成，已结束整棵进程树`))
-                else if (code !== 0 && !allowFailure) reject(Object.assign(new Error(`git ${args[0]} 失败：${stderr.trim() || `退出码 ${code}`}`), { stderr }))
+                else if (!exitCodes.includes(code) && !allowFailure) reject(Object.assign(new Error(`git ${args[0]} 失败：${stderr.trim() || `退出码 ${code}`}`), { stderr }))
                 else resolve({ code, stdout, stderr })
             })
         })
@@ -171,18 +179,20 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             return await runGit(args, options)
         } catch (error) {
             if (!/index\.lock/.test(error?.stderr ?? error?.message ?? '')) throw error
-            const lock = join(base, '.git', 'index.lock')
-            if (!existsSync(lock) || await gitRunningHere()) throw error
+            const root = options?.root ?? base
+            const found = await runGit(['rev-parse', '--path-format=absolute', '--git-path', 'index.lock'], { root, allowFailure: true })
+            const lock = found.stdout.trim()
+            if (found.code !== 0 || !existsSync(lock) || await gitRunningHere(root)) throw error
             await unlink(lock).catch(() => {})
-            report('core/content-stale-lock', { text: `内容库的 index.lock 没有 Git 进程拿着，已删掉再试一次（${base}）` })
+            report('core/content-stale-lock', { text: `内容库的 index.lock 没有 Git 进程拿着，已删掉再试一次（${root}）` })
             return runGit(args, options)
         }
     }
 
     /** 有没有命令行里带着这个内容库路径的 Git 进程。 */
-    function gitRunningHere() {
+    function gitRunningHere(root) {
         return new Promise((resolve) => {
-            const done = (output) => resolve(output.toLowerCase().includes(base.toLowerCase()))
+            const done = (output) => resolve(output.toLowerCase().includes(root.toLowerCase()))
             if (process.platform === 'win32') {
                 execFile('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process -Filter \"Name like 'git%'\" | ForEach-Object { $_.CommandLine }"],
                     { windowsHide: true }, (_error, stdout) => done(String(stdout ?? '')))
@@ -197,13 +207,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
         if (repository !== undefined) return repository
         try {
             await mkdir(base, { recursive: true })
-            let ownRepository = false
-            if (existsSync(join(base, '.git'))) {
-                const found = await runGit(['rev-parse', '--show-prefix'], { allowFailure: true })
-                // Git 自己按真实路径判断仓库根：前缀为空就是内容库根，不另算一遍路径来比较。
-                ownRepository = found.code === 0 && found.stdout.trim() === ''
-            }
-            if (!ownRepository) {
+            if (!await isRepositoryRoot(base)) {
                 await runGit(['init', '-q', '-b', 'main'])
                 if (!existsSync(join(base, '.gitignore'))) await writeFile(join(base, '.gitignore'), `${IGNORED.join('\n')}\n`, 'utf8')
                 // 起步模板只在第一次建成仓库时写，已经有的文件不碰。
@@ -232,8 +236,25 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
         return repository
     }
 
-    async function head() {
-        const { code, stdout } = await git(['rev-parse', 'HEAD'], { allowFailure: true })
+    async function isRepositoryRoot(root) {
+        if (!existsSync(join(root, '.git'))) return false
+        const found = await runGit(['rev-parse', '--show-prefix'], { root, allowFailure: true })
+        // Git 按真实路径判断仓库根，前缀为空就是仓库根。
+        return found.code === 0 && found.stdout.trim() === ''
+    }
+
+    async function nestedRepositoryOf(item, repo) {
+        for (let root = dirname(item.full); relative(base, root) !== ''; root = dirname(root)) {
+            if (await isRepositoryRoot(root).catch(error => {
+                if (!repo.ok && error.gitMissing) return false
+                throw error
+            })) return root
+        }
+        return null
+    }
+
+    async function head(root) {
+        const { code, stdout } = await git(['rev-parse', 'HEAD'], { root, allowFailure: true })
         return code === 0 ? stdout.trim() : null
     }
 
@@ -261,11 +282,11 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
     /* ------------------------------------------------------------------ 写入 */
 
     /**
-     * 写入一批文件，提交成一次。
+     * 写入一批文件，按实际归属提交。
      * @param changes - `[{ path, text | null, baseHash }]`；`baseHash` 是读到时的哈希，新文件为 `null`。
      * @param options.message - 提交说明。
      * @param options.by - 调用方。
-     * @returns `{ hashes: { 路径: 哈希 | null }, commit? }`。
+     * @returns `{ hashes, commit?, untracked?, nestedCommits? }`，嵌套提交的 paths 相对于对应仓库根。
      */
     function write(changes, { message, by } = {}) {
         if (!Array.isArray(changes) || changes.length === 0) return Promise.reject(new TypeError('write 至少要改一个文件'))
@@ -274,6 +295,7 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
         try {
             planned = changes.map((change) => {
                 if (change?.text !== null && typeof change?.text !== 'string') throw new TypeError(`${change?.path} 的 text 要是字符串或 null`)
+                if (typeof change.text === 'string') assertNoControlChars(change.text)
                 if (change.baseHash !== null && typeof change.baseHash !== 'string') throw new TypeError(`${change.path} 要写 baseHash（新文件写 null）`)
                 return { ...resolvePath(change.path), text: change.text, baseHash: change.baseHash }
             })
@@ -290,18 +312,40 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             untrackedReported = true
             report('core/content-untracked', { text: `内容库没有留痕，因为${repo.why}；照常写入` })
         }
-        const paths = planned.map(item => item.rel)
+        const groups = new Map()
+        const owners = new Map()
+        const untracked = []
+        for (const item of planned) {
+            const nested = await nestedRepositoryOf(item, repo)
+            if (nested === null && !repo.ok) {
+                untracked.push(item.rel)
+                continue
+            }
+            const root = nested ?? base
+            const path = nested === null ? item.rel : relative(root, item.full).split(sep).join('/')
+            // 已准备的主库若被移除，仍由下方 status 拒绝写入。
+            if (nested !== null || existsSync(join(base, '.git'))) {
+                const ignored = await runGit(['check-ignore', '-q', '--', path], { root, exitCodes: [0, 1] })
+                if (ignored.code === 0) {
+                    untracked.push(item.rel)
+                    continue
+                }
+            }
+            if (!groups.has(root)) groups.set(root, [])
+            groups.get(root).push(path)
+            owners.set(item, root)
+        }
 
-        // 用户手改：先以用户身份提交。
+        // 工具外改动先单独提交。
         // 不解析 status 的输出（中文、带空格的路径会被转义），逐个文件问，有改动的直接拿我们自己的相对路径去提交。
-        if (repo.ok) {
+        for (const [root, paths] of groups) {
             const edited = []
             for (const path of paths) {
-                if ((await git(['status', '--porcelain', '--', path])).stdout.trim() !== '') edited.push(path)
+                if ((await git(['status', '--porcelain', '--', path], { root })).stdout.trim() !== '') edited.push(path)
             }
             if (edited.length > 0) {
-                await git(['add', '-A', '--', ...edited])
-                await git(['commit', '-q', `--author=${OUTSIDE_AUTHOR}`, '-m', `工具外改动：${edited.join('、')}`, '--', ...edited])
+                await git(['add', '-A', '--', ...edited], { root })
+                await git(['commit', '-q', `--author=${OUTSIDE_AUTHOR}`, '-m', `工具外改动：${edited.join('、')}`, '--', ...edited], { root })
             }
         }
 
@@ -334,24 +378,38 @@ export function createContent({ root, git: gitCommand = 'git', authorName = '助
             await restore(originals)
             throw error
         }
-        if (!repo.ok) return { hashes }
-
-        // 提交；没成就用原始字节退回，并退暂存区。
-        const before = await head()
-        try {
-            await git(['add', '-A', '--', ...paths])
-            const staged = await git(['diff', '--cached', '--name-only', '--', ...paths])
-            if (staged.stdout.trim() === '') return { hashes }
-            await git(['commit', '-q', '-m', `${message.trim()}\n\n调用方：${callerLabel(by)}`, '--', ...paths])
-        } catch (error) {
-            const after = await head().catch(() => before)
-            if (after !== before && after !== null) return { hashes, commit: after.slice(0, 12) }
-            await restore(originals)
-            await git(['reset', '-q', '--', ...paths], { allowFailure: true }).catch(() => {})
-            throw new Error(`内容库提交失败，文件已退回写入前的样子（${describeError(error)}）`, { cause: error })
+        const result = { hashes, ...untracked.length ? { untracked } : {} }
+        const nestedCommits = []
+        // 已处理的组从 groups 移除，提交失败时只退回剩余组里的文件。
+        for (const [root, paths] of groups) {
+            let before, after
+            try {
+                before = await head(root)
+                await git(['add', '-A', '--', ...paths], { root })
+                const staged = await git(['diff', '--cached', '--name-only', '--', ...paths], { root })
+                if (staged.stdout.trim() === '') {
+                    groups.delete(root)
+                    continue
+                }
+                await git(['commit', '-q', '-m', `${message.trim()}\n\n调用方：${callerLabel(by)}`, '--', ...paths], { root })
+            } catch (error) {
+                after = before === undefined ? null : await head(root).catch(() => before)
+                if (after === before || after === null) {
+                    await restore(originals.filter(({ item }) => groups.has(owners.get(item))))
+                    if (before !== undefined) await git(['reset', '-q', '--', ...paths], { root, allowFailure: true }).catch(() => {})
+                    throw new Error(`内容库提交失败，文件已退回写入前的样子（${describeError(error)}）`, { cause: error })
+                }
+            }
+            after ??= await head(root)
+            groups.delete(root)
+            if (after !== null && after !== before) {
+                const commit = after.slice(0, 12)
+                if (root === base) result.commit = commit
+                else nestedCommits.push({ root, commit, paths })
+            }
         }
-        const after = await head()
-        return { hashes, ...after !== null && after !== before ? { commit: after.slice(0, 12) } : {} }
+        if (nestedCommits.length) result.nestedCommits = nestedCommits
+        return result
     }
 
     async function restore(originals) {

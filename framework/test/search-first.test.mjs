@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { createProvenance } from '../core/provenance.js'
 import * as ExperienceModule from '../experience/index.js'
@@ -96,6 +97,111 @@ test('接真模块：提示经核心的钩子附在中枢那一轮；执行方�
     assert.equal(h.ctx.searchFirst.isEligibleInput(input(OWNER_SHORT).data), true, '服务交出同一个合格判据，短句也算')
     await writeFile(join(content, 'search-first-words.md'), '# 只剩一个词\n晚饭\n')
     assert.deepEqual(await hook('晚饭这件事我想再问一下你今天的安排是怎样的'), { context: DEFAULT_HINT }, '词表改了下一轮生效')
+})
+
+async function failureHarness(t, searchFirst = {}) {
+    const h = await makeHarness(t, { controller: true })
+    await h.createSession('main')
+    await h.createSession('work')
+    await h.ctx.core.sessions.setHub('main', { by: { kind: 'program', plugin: 'test' } })
+    const reports = []
+    const off = h.ctx.core.onReport(entry => {
+        if (entry.kind === 'search-first/failed') reports.push(entry)
+    })
+    const fiber = await h.ctx.plugin({
+        name: 'search-under-test',
+        inject: SearchModule.inject,
+        apply: ctx => SearchModule.apply(ctx, SearchModule.Config({ file: join(h.root, 'search.sqlite'), searchFirst }), { autoStart: false }),
+    })
+    t.after(async () => {
+        off()
+        await fiber.dispose()
+    })
+    let number = 0
+    const hook = (message = input(OWNER_ASKS).data, sessionId = 'main') => h.ctx.core.hooks.run('turnStart', {
+        sessionId, executor: 'test', prompt: OWNER_ASKS, origin: 'request', turn: ++number, messages: [message],
+    })
+    return { h, hook, reports, stats: h.ctx.searchFirst.stats }
+}
+
+test('词表读取失败：合格轮附提示并上报，真正判完一轮后关闭异常', async (t) => {
+    const { h, hook, reports, stats } = await failureHarness(t)
+    const content = h.ctx.core.content
+    let fail = true
+    t.mock.getter(Object.getPrototypeOf(h.ctx.core), 'content', () => ({
+        ...content,
+        async read(path) {
+            if (fail && path === 'search-first-words.md') throw new Error('development_fake 词表读取失败')
+            return content.read(path)
+        },
+    }))
+    assert.deepEqual(await hook(), { context: DEFAULT_HINT })
+    assert.deepEqual(reports[0].data, { subject: 'search-first' })
+    assert.match(reports[0].text, /已按附提示兜底.*词表读取失败/)
+    assert.equal(stats().failed, 1)
+    assert.equal(stats().consecutiveFailed, 1)
+    assert.equal(stats().judged, 0)
+
+    const external = input(OWNER_ASKS, { source: { kind: 'deliver', speaker: { kind: 'external', name: 'development_fake' } } }).data
+    assert.deepEqual(await hook(external), {})
+    assert.deepEqual(await hook(input(OWNER_ASKS).data, 'work'), {})
+    assert.equal(reports.length, 1)
+    assert.equal(stats().consecutiveFailed, 1)
+
+    fail = false
+    assert.deepEqual(await hook(input(OWNER_CHAT).data), {})
+    assert.deepEqual(reports.map(entry => entry.data), [{ subject: 'search-first' }, { subject: 'search-first', resolved: true }])
+    assert.equal(stats().judged, 1)
+    assert.equal(stats().failed, 1)
+    assert.equal(stats().consecutiveFailed, 0)
+})
+
+test('判定超时：读词表仍在等待时已附提示并上报，晚到的结果不计为判定成功', async (t) => {
+    const { h, hook, reports, stats } = await failureHarness(t, { timeoutMs: 30 })
+    const content = h.ctx.core.content
+    let finished = false
+    t.mock.getter(Object.getPrototypeOf(h.ctx.core), 'content', () => ({
+        ...content,
+        async read(path) {
+            if (path !== 'search-first-words.md') return content.read(path)
+            await delay(150)
+            finished = true
+            return null
+        },
+    }))
+    assert.deepEqual(await hook(), { context: DEFAULT_HINT })
+    assert.equal(finished, false)
+    assert.equal(reports.length, 1)
+    assert.deepEqual(reports[0].data, { subject: 'search-first' })
+    assert.match(reports[0].text, /超过 30 毫秒未完成/)
+    assert.equal(stats().failed, 1)
+    assert.equal(stats().consecutiveFailed, 1)
+    assert.equal(stats().judged, 0)
+    await delay(200)
+    assert.equal(finished, true)
+    assert.equal(stats().judged, 0)
+    assert.equal(stats().consecutiveFailed, 1)
+    assert.equal(reports.length, 1)
+})
+
+test('失败统计保留累计次数和最近错误，成功判定清零连续失败次数', () => {
+    let now = 1
+    const stats = createStats({ now: () => now })
+    assert.deepEqual(stats.stats(), {
+        enabled: true, since: 1, judged: 0, triggered: 0, lastJudgedAt: null, lastTriggeredAt: null,
+        failed: 0, consecutiveFailed: 0, lastFailedAt: null, lastError: null,
+    })
+    now = 2
+    stats.recordFailure(new Error('development_fake 词表读取失败'))
+    now = 3
+    stats.recordFailure(new Error('development_fake 判定超时'))
+    assert.equal(stats.stats().consecutiveFailed, 2)
+    now = 4
+    stats.record({ triggered: true })
+    assert.deepEqual(stats.stats(), {
+        enabled: true, since: 1, judged: 1, triggered: 1, lastJudgedAt: 4, lastTriggeredAt: 4,
+        failed: 2, consecutiveFailed: 0, lastFailedAt: 3, lastError: 'development_fake 判定超时',
+    })
 })
 
 test('插件停用后不再判：登记跟着插件撤', async (t) => {

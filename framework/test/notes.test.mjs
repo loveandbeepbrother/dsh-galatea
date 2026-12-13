@@ -4,12 +4,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import * as MemoryModule from '../memory/index.js'
 import { editNotes, parseNotes } from '../memory/notes.js'
-import { makeHarness, waitFor } from './harness.mjs'
+import { formatMemory } from '../memory/store.js'
+import { makeHarness } from './harness.mjs'
 
 const A = 'note-0AAAAAAAAAAAAAAAAAAAAAAAAA'
 const B = 'note-0BBBBBBBBBBBBBBBBBBBBBBBBB'
@@ -201,43 +202,120 @@ test('便签的时间：创建从编号里解出来；最后修改取它那几�
     assert.equal(again.items.find(entry => entry.noteId !== first.noteId).updatedNote, undefined)
 })
 
-test('篇幅上限：超了照样写入，返回值写明字数和上限；装了后台思考时在它的事实段里交一行，没超时不交', async (t) => {
-    const h = await makeHarness(t)
-    await mkdir(h.coreConfig.contentDirectory, { recursive: true })
-    const contributed = new Map()
-    h.ctx.provide('reflection', { contribute: (name, lines) => { contributed.set(name, lines); return () => contributed.delete(name) } })
-    const fiber = await h.ctx.plugin(MemoryModule, { notesMaxChars: 120 })
+test('便签和记忆写入按核心上限检查最终全文，超限照样写入并返回指引', async (t) => {
+    const body = '😀'.repeat(10)
+    const noteMax = Array.from(editNotes('', { action: 'add', noteId: A, body })).length
+    const memory = { title: '标题', summary: '摘要', body, scope: 'global', sources: ['来源'] }
+    const now = new Date().toISOString()
+    const memoryMax = Array.from(formatMemory({ ...memory, created: now, updated: now })).length
+    const h = await makeHarness(t, { coreConfig: { sizeLimits: { limits: { 'notes.book': noteMax, 'memory.entry': memoryMax } } } })
+    const contribute = t.mock.fn(() => () => {})
+    h.ctx.provide('reflection', { contribute })
+    const fiber = await h.ctx.plugin(MemoryModule, {})
     t.after(() => fiber.dispose())
     const by = { kind: 'program', plugin: 'test' }
-    const short = await h.ctx.notes.add('短的一条', by)
-    assert.equal(short.note, undefined)
-    assert.deepEqual(await contributed.get('便签')(), [], '没超时不交')
-    const long = await h.ctx.notes.add('很长的一条'.repeat(30), by)
-    assert.match(long.note, /^便签 hub 已 \d+ 字，超出上限 120 字；已照样写入/)
-    const stored = await readFile(join(h.coreConfig.contentDirectory, 'notes', 'hub.md'), 'utf8')
-    assert.ok(stored.includes('很长的一条'), '照样写入')
-    const [line] = await contributed.get('便签')()
-    assert.match(line, /超出上限 120 字/)
+    await h.createSession('main')
+    await h.ctx.core.sessions.setHub('main', { by })
+    const endpoint = await h.ctx.core.toolEndpoint.open('main')
+    const call = async (name, args) => {
+        const response = await fetch(endpoint.url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        const result = JSON.parse(await response.text()).result
+        assert.equal(result.isError ?? false, false, result.content[0].text)
+        return JSON.parse(result.content[0].text)
+    }
+    const exactNote = await call('assistant_note_write', { action: 'add', body })
+    assert.equal(exactNote.note, undefined)
+    const exactMemory = await call('assistant_memory_write', memory)
+    assert.doesNotMatch(exactMemory.note ?? '', /超出上限/)
+
+    const longer = `${body}😀`
+    const longNote = await call('assistant_note_write', { action: 'update', noteId: exactNote.noteId, fileHash: exactNote.fileHash, body: longer })
+    const longMemory = await call('assistant_memory_write', { id: exactMemory.id, body: longer, baseHash: exactMemory.hash, sources: memory.sources })
+    const content = h.coreConfig.contentDirectory
+    for (const [categoryId, result, path, max] of [
+        ['notes.book', longNote, join('notes', 'hub.md'), noteMax],
+        ['memory.entry', longMemory, join('memories', `${exactMemory.id}.md`), memoryMax],
+    ]) {
+        const stored = await readFile(join(content, path), 'utf8')
+        assert.ok(stored.endsWith(`${longer}\n`))
+        assert.equal(Array.from(stored).length, max + 1)
+        assert.ok(result.note.includes(`已 ${max + 1} 字，超出上限 ${max} 字`))
+        assert.ok(result.note.includes(h.ctx.core.sizeLimits.limitOf(categoryId).guidance))
+    }
+    assert.match(longMemory.note, /没有向量提供方/)
+    assert.equal(contribute.mock.callCount(), 0)
 })
 
-test('篇幅提醒按本算：每本超了各交一行，写明是哪一本', async (t) => {
-    const h = await makeHarness(t)
-    await mkdir(join(h.coreConfig.contentDirectory, 'notes'), { recursive: true })
-    await writeFile(join(h.coreConfig.contentDirectory, 'notes', 'project-a.md'), `# 便签\n\n## ${A}\n\n${'长'.repeat(200)}\n`)
-    await writeFile(join(h.coreConfig.contentDirectory, 'notes', 'project-b.md'), `# 便签\n\n## ${B}\n\n短\n`)
-    const contributed = new Map()
-    h.ctx.provide('reflection', { contribute: (name, lines) => { contributed.set(name, lines); return () => contributed.delete(name) } })
-    const fiber = await h.ctx.plugin(MemoryModule, { notesMaxChars: 120 })
+test('巡检按便签本和记忆范围解析归属，目录不可枚举时报告暂不可读', async (t) => {
+    const h = await makeHarness(t, { coreConfig: { duty: { enabled: true }, sizeLimits: { limits: { 'notes.book': 20, 'memory.entry': 20 } } } })
+    const notes = join(h.coreConfig.contentDirectory, 'notebooks')
+    const memories = join(h.coreConfig.contentDirectory, 'memo')
+    await mkdir(notes, { recursive: true })
+    await mkdir(memories, { recursive: true })
+    const books = new Map([
+        ['hub', 'main'],
+        ['duty', 'duty-session'],
+        [encodeURIComponent('session-session/例'), 'session/例'],
+        [encodeURIComponent('project-例/123'), 'project-session'],
+        ['team-red-team-lead-dev', 'member-session'],
+        ['team-red-team-missing', null],
+        ['session-%', null],
+    ])
+    for (const book of books.keys()) await writeFile(join(notes, `${book}.md`), SAMPLE)
+    const teamMemory = 'mem-0BBBBBBBBBBBBBBBBBBBBBBBBB'
+    const scopes = [
+        ['mem-0AAAAAAAAAAAAAAAAAAAAAAAAA', 'global', 'main'],
+        [teamMemory, 'team:red-team', 'producer-session'],
+        ['mem-0CCCCCCCCCCCCCCCCCCCCCCCCC', 'team:missing', null],
+        ['mem-0DDDDDDDDDDDDDDDDDDDDDDDDD', 'workspace:例/123', null],
+        ['mem-0EEEEEEEEEEEEEEEEEEEEEEEEE', undefined, 'main'],
+    ]
+    for (const [id, scope] of scopes) await writeFile(join(memories, `${id}.md`), formatMemory({ scope, body: '记忆'.repeat(30), sources: ['来源'] }))
+    const fiber = await h.ctx.plugin(MemoryModule, { notesDirectory: 'notebooks', memoriesDirectory: 'memo' })
     t.after(() => fiber.dispose())
-    await waitForNotes(h, A, 'project-a')
-    const lines = await contributed.get('便签')()
-    assert.equal(lines.length, 1)
-    assert.match(lines[0], /^便签 project-a 已/)
-})
+    const by = { kind: 'program', plugin: 'test' }
+    await h.ctx.core.sessions.setHub('main', { by })
+    await h.ctx.core.sessions.setDuty('duty-session', { by })
+    await h.ctx.core.sessions.assign('archived-project-session', 'worker', { by, label: '项目会话' })
+    await h.ctx.core.sessions.assign('task-session', 'worker', { by, label: '任务会话' })
+    await h.ctx.core.sessions.assign('project-session', 'worker', { by, label: '项目会话' })
+    h.ctx.provide('team', {
+        memberSessionOf: (team, member) => team === 'red-team' && member === 'lead-dev' ? 'member-session' : null,
+        producerSessionOf: team => team === 'red-team' ? 'producer-session' : null,
+    })
+    const workspace = { id: '例/123', sessionIds: ['archived-project-session', 'task-session', 'project-session'] }
+    h.ctx.provide('workspaceRegistry', {
+        archivedSessionIds: ['archived-project-session'],
+        get: id => id === workspace.id ? workspace : undefined,
+        list: () => [workspace],
+    })
 
-/** 等插件起来（`notes` 服务出现）再看。 */
-async function waitForNotes(h, id, book = 'hub') {
-    await waitFor(async () => h.ctx.get('notes') !== undefined, '便签服务')
-    const found = await h.ctx.notes.search(id, { book }, { kind: 'program', plugin: 'test' })
-    assert.equal(found.items.length > 0, true)
-}
+    const sizeLimits = h.ctx.core.sizeLimits
+    const first = await sizeLimits.scan()
+    assert.equal(first.exceeded.length, books.size + scopes.length)
+    const entries = new Map(first.exceeded.map(entry => [entry.path, entry]))
+    for (const [book, owner] of books) {
+        const entry = entries.get(join(notes, `${book}.md`))
+        assert.equal(entry.categoryId, 'notes.book')
+        assert.equal(entry.ownerSessionId, owner, book)
+    }
+    for (const [id, , owner] of scopes) {
+        const entry = entries.get(join(memories, `${id}.md`))
+        assert.equal(entry.categoryId, 'memory.entry')
+        assert.equal(entry.ownerSessionId, owner, id)
+    }
+
+    const hub = entries.get(join(notes, 'hub.md'))
+    const teamMemoryPath = join(memories, `${teamMemory}.md`)
+    await writeFile(teamMemoryPath, (await readFile(teamMemoryPath, 'utf8')).replace('scope: team:red-team', 'scope: global'))
+    await rename(notes, join(h.coreConfig.contentDirectory, 'moved-notebooks'))
+    await writeFile(notes, '')
+    const second = await sizeLimits.scan()
+    assert.equal(second.exceeded.length, scopes.length)
+    assert.equal(second.exceeded.find(entry => entry.path === teamMemoryPath).ownerSessionId, 'main')
+    assert.equal(sizeLimits.statusOfUnseen(hub.path, second, hub.fileKey), 'unreadable')
+})

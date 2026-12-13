@@ -10,6 +10,7 @@ import { createProvenance } from '../../framework/core/provenance.js'
 import { createExecutors } from '../../framework/core/executors.js'
 import { createHooks } from '../../framework/core/hooks.js'
 import { createReplies } from '../../framework/core/replies.js'
+import { createSizeLimits } from '../../framework/core/size-limits.js'
 
 const SERVICE_KEYS = ['core', 'storageDomain', 'agents', 'tools', 'agentSdk']
 const WORK_ROOT = process.platform === 'win32' ? 'D:/demo-work' : '/demo-work'
@@ -35,7 +36,7 @@ function memoryTables() {
 }
 
 /** 替身的 DSH：会话归属、投递、附提醒、额度、上游事件。 */
-function harness({ findingReducer, config = {}, quota = null, quotaState = 'unknown', sessions = {}, events = {}, groups = [], tables: sharedTables, deliverResult = { status: 'delivered' }, install = true, windowsAclGuard = true, prompt: promptImpl, refsService = createRefs() } = {}) {
+function harness({ findingReducer, config = {}, quota = null, quotaState = 'unknown', sessions = {}, events = {}, groups = [], tables: sharedTables, deliverResult = { status: 'delivered' }, install = true, windowsAclGuard = true, prompt: promptImpl, refsService = createRefs(), sizeLimits, readSteamAppId = async () => ({ ok: true, appId: 0 }) } = {}) {
     const quotaBox = { value: quota, state: quotaState }
     const tools = new Map()
     const listeners = new Map()
@@ -82,8 +83,12 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
     /** 部署前排空的替身：测试里改 `active`；`end()` 照核心的样子补交完（异步）才放开、通知结束的回调。 */
     const drain = {
         active: false,
+        blocks: null,
         listeners: new Set(),
+        progressListeners: new Set(),
         onEnded(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn) },
+        onStartupProgress(fn) { this.progressListeners.add(fn); return () => this.progressListeners.delete(fn) },
+        emitStartupProgress() { for (const fn of [...this.progressListeners]) fn() },
         async end(reason = 'manual') {
             await Promise.resolve()
             this.active = false
@@ -95,6 +100,7 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
     const services = {
         provide: (key, value) => { provided[key] = value },
         core: {
+            sizeLimits: createSizeLimits(sizeLimits),
             windowsAclGuard,
             caller: () => caller.who,
             sessionPolicy: { add: (provider) => { policies.push(provider); return () => {} } },
@@ -104,6 +110,11 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
             },
             declareSource: () => () => {},
             report, executors: registry, hooks,
+            settings: { resolve: async (id, name) => {
+                const selection = selections.get(id)
+                if (name !== 'core.model' || !selection?.provider || !selection?.model) throw new Error(`读不到会话 ${id} 的 ${name}`)
+                return { value: `${selection.provider}/${selection.model}`, source: 'session' }
+            } },
             deliver: async (to, message) => {
                 deliveries.push({ to, ...message })
                 if (deliverResult instanceof Error) throw deliverResult
@@ -150,7 +161,7 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
             exits: { servedBy: id => (groups.includes(String(id)) ? [{ sessionId: String(id), as: 'group' }] : []) },
             // 上游用户入口的包装：照核心的规矩，排空中不交上游。
             prompt: async (request, attribution) => {
-                if (drain.active) return { accepted: false, draining: true }
+                if (drain.blocks ? drain.blocks(request.sessionId) : drain.active) return { accepted: false, draining: true }
                 prompts.push({ ...request, attribution })
                 return promptImpl ? promptImpl(request, attribution) : { accepted: true }
             },
@@ -188,7 +199,7 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
         },
     })
     const configured = new Config({ queueCheckSeconds: 3600, ...config })
-    const mount = () => apply(ctx, configured, { now: () => time, handoffDir: join(tmpdir(), `team-handoffs-${process.pid}`) })
+    const mount = () => apply(ctx, configured, { now: () => time, handoffDir: join(tmpdir(), `team-handoffs-${process.pid}`), readSteamAppId })
     if (install) mount()
     const as = (sessionId) => {
         const owner = owners.get(sessionId)
@@ -199,7 +210,7 @@ function harness({ findingReducer, config = {}, quota = null, quotaState = 'unkn
     const status = (sessionId, value, executor) => { if (value === 'idle') activeMembers.delete(sessionId); else activeMembers.set(sessionId, executor); emit('agent/status', { agent: { session: { id: sessionId } }, status: value }) }
     const select = (sessionId, seq, data) => { selections.set(sessionId, data); emit('session/event', { id: sessionId }, { type: 'model/selection', seq, data }) }
     return {
-        ctx, mount, refsService, refRegistrations, registry, hooks, findings, selections, emit, config: configured,
+        ctx, mount, refsService, refRegistrations, registry, hooks, findings, selections, activeMembers, emit, config: configured,
         tools, tables, deliveries, attached, reports, segments, hookProviders, policies, prompts, owners, call, as, status, select, handoffs, routes, refs, drain, efforts, fitted, idleDeclared, provided, waitingRecords, wakeCalls,
         setWakeResult: value => { wakeResult = value },
         admission: () => admissionHandlers, admissionUnregistered: () => admissionUnregistered,

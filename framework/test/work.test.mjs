@@ -162,6 +162,8 @@ test('准入拦截保留待发报告，放行后用正常完成轮的正文发�
     const { h, project, HUB, reportsTo } = await setup(t)
     h.adapter.scripts.push(() => text('初始轮完成'))
     const started = await h.ctx.work.start({ objective: '拦截时保留报告', workspace: String(project.id), key: 'k-admission-report' }, HUB)
+    // 暂停会中止正在运行的轮，先等初始轮完成，让它消耗自己的模型脚本。
+    await waitFor(async () => (await h.turnEnds(started.sessionId))[0]?.data.reason?.kind === 'completed', '初始轮正常完成')
     await stopGoalTurns(h, started.sessionId)
     const agent = h.ctx.agents.get(started.sessionId)
     let verdict = { wait: '等待放行' }

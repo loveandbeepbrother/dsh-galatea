@@ -75,6 +75,8 @@ const ACCOUNT_WORDS = Object.freeze({
 /** 认不出的原因（也可能没有）：按“账号出了问题”说。 */
 const ACCOUNT_FALLBACK = Object.freeze({ why: '账号出了问题', todo: '要你看一下账号' })
 
+const labelOf = label => (typeof label === 'string' && label.trim() !== '' ? label.trim() : '当前模型')
+
 /**
  * 额度用完（或账号用不了）的说明。
  * @param quota - 额度现状（核心 `core.quota.detail` 的形状：`resetsAt`、`window`，账号用不了时 `cause` 是 `'account'`、
@@ -89,8 +91,8 @@ export function quotaNoticeText(quota, { main, groups, desktopOnly = false }, no
             : `${where}里的消息都收着`
     if (quota.cause === 'account') {
         const words = ACCOUNT_WORDS[quota.reason] ?? ACCOUNT_FALLBACK
-        return desktopOnly ? `（Claude 现在用不了：${words.why}，${words.todo}。）`
-            : `（Claude 现在用不了：${words.why}，${words.todo}。${whose}，恢复后按顺序回，不用重发。）`
+        return desktopOnly ? `（${labelOf(quota?.label)} 现在用不了：${words.why}，${words.todo}。）`
+            : `（${labelOf(quota?.label)} 现在用不了：${words.why}，${words.todo}。${whose}，恢复后按顺序回，不用重发。）`
     }
     const what = WINDOW_WORDS[quota.window] ?? '额度'
     const when = typeof quota.resetsAt === 'number' ? `最晚 ${localClock(quota.resetsAt, now, timeZone)} 恢复` : '恢复时间还不知道'
@@ -98,10 +100,10 @@ export function quotaNoticeText(quota, { main, groups, desktopOnly = false }, no
 }
 
 /** 用量提前提醒的说明；重置时间按 `timeZone`（`core.timezone`）写。 */
-export function usageWarningText(type, window, level, now, timeZone) {
+export function usageWarningText(type, window, level, now, timeZone, label = null) {
     const what = WINDOW_WORDS[type] ?? '额度'
     const used = Math.min(100, Math.round(window.utilization * 100))
-    return `（提醒：Claude ${what}已经用了 ${used}%（过了 ${Math.round(level * 100)}% 这一档），${localClock(window.resetsAt, now, timeZone)} 重置。）`
+    return `（提醒：${labelOf(label)} ${what}已经用了 ${used}%（过了 ${Math.round(level * 100)}% 这一档），${localClock(window.resetsAt, now, timeZone)} 重置。）`
 }
 
 /** 用量提醒的去重键：哪个窗口（按重置时间到分钟）、哪一档。 */

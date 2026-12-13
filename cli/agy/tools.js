@@ -32,6 +32,9 @@ export const AGY_TOOL_KINDS = Object.freeze(new Map([
     ['schedule', 'other'],
     ['swarm', 'other'],
     ['call_mcp_tool', 'mcp'],
+    ['list_resources', 'other'],
+    ['read_resource', 'other'],
+    ['update_steps', 'other'],
 ]))
 
 /** 带 `Path` 参数、按路径管的几类。 */

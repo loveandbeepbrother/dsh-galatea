@@ -1,6 +1,6 @@
 {
   "name": "@loveandbeepbrother/dsh-galatea-team",
-  "version": "0.1.0-preview.5",
+  "version": "0.1.0-preview.6",
   "description": "Galatea teams: group messages, board and ledger for role-based project work.",
   "keywords": [
     "dsh-plugin",
@@ -32,9 +32,11 @@
     "index.js",
     "ledger.js",
     "relay.js",
+    "group-sync.js",
     "merge.js",
     "fresh.js",
     "routes.js",
+    "pause.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",
@@ -80,7 +82,7 @@
     "@deepseek-ai/dsh-storage-domain": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0-0",
     "@deepseek-ai/schemastery": ">=3.18.5",
-    "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.5 <0.2.0"
+    "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.6 <0.2.0"
   },
   "publishConfig": {
     "access": "public"

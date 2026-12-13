@@ -10,6 +10,25 @@ export function sampleMemory(directory, values = [600, 1000, 4096]) {
     renameSync(`${file}.tmp`, file)
 }
 
+export function auditFriendlyStartProcess(command, args, options) {
+    const child = spawn(command, args, options)
+    if (!process.env.DSH_TEST_AUDIT_DIR) return child
+    const realKill = child.kill.bind(child)
+    child.kill = (...killArgs) => {
+        // 门闩进程在父方断连后，跑完发版加载审计预加载就会于入口行自行退出；稍等以免预加载未落盘即被强杀。
+        if (!child.connected && child.exitCode === null && child.signalCode === null) {
+            const timer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) realKill(...killArgs)
+            }, 3000)
+            timer.unref?.()
+            child.once('exit', () => clearTimeout(timer))
+            return true
+        }
+        return realKill(...killArgs)
+    }
+    return child
+}
+
 export function fakeMemoryHelper(directory) {
     const name = join(directory, `development_fake-helper-${process.pid}.ps1`)
     const marker = 'static bool MemoryReading(out long free, out long limit, out long physical) {'

@@ -6,7 +6,7 @@
  *   （进程号是自己的才删）。桥每次请求读它。
  * - **桥**是 `bridge.mjs`（stdio MCP），令牌从环境变量读；`bridgeConfig(name)` 交回 Claude Code、Codex 两种写法，
  *   里面只有环境变量名，没有令牌（令牌只在登记那一次的返回里出现）。设置页另有一条主人路由取它。
- * - **给会话发话** `assistant_external_say({ to?, text })`：经 `core.deliver`，说话人是外部调用方的名字，`to` 默认中枢。
+ * - **给会话发话** `assistant_external_say({ to?, text, notice? })`：`to` 默认中枢，发给中枢或值班的知会写进附提醒表。
  *   这是一处策略变化（今天的默认工具里有意不放），所以只有登记时在 `tools` 里写了它的外部调用方能用。
  * - 安全边界按单用户算：令牌用来认出是谁、能用哪些工具，不当安全屏障；不查数据目录权限。
  *
@@ -22,6 +22,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { ROUTE_PREFIX } from '../core/external.js'
+import { DUTY_FALLBACK_PREFIX } from '../core/deliver.js'
 
 export const name = 'mind-framework-external'
 export const inject = ['core']
@@ -120,7 +121,8 @@ export async function apply(ctx, config) {
         description: 'Put a message into a DSH session (the hub session by default), marked as coming from you, not from the user. The session answers in its own turn; the answer is not sent back to you.',
         parameters: {
             text: { type: 'string', required: true, description: 'What to say.' },
-            to: { type: 'string', description: 'Session id; the hub session when omitted.' },
+            to: { type: 'string', description: 'Session id, "hub", or "duty". Defaults to "hub".' },
+            notice: { type: 'boolean', description: 'For a message to hub or duty, attach it as an FYI without starting a turn.' },
         },
         output,
         execute: async (args, exec) => {
@@ -129,10 +131,25 @@ export async function apply(ctx, config) {
             if (body === '') throw new Error('text 不能为空')
             const key = `external-${who.name}-${randomUUID()}`
             const to = String(args?.to ?? 'hub')
+            const speaker = { kind: 'external', name: who.name }
+            if (args?.notice === true) {
+                if (to === 'hub' || to === core.sessions.hub()) {
+                    await core.attach('hub', key, body, { speaker })
+                    return JSON.stringify({ status: 'attached' })
+                }
+                if (to === 'duty') {
+                    if (core.dutyEnabled) {
+                        await core.attach('duty', key, body, { speaker })
+                        return JSON.stringify({ status: 'attached', target: 'duty' })
+                    }
+                    await core.attach('hub', key, DUTY_FALLBACK_PREFIX + body, { speaker })
+                    return JSON.stringify({ status: 'attached', target: 'hub', fallback: true })
+                }
+            }
             // 接群的会话里，外部调用方开的轮回复不进群：开头写明，它要让用户看到就自己发。
-            const group = core.exits.servedBy(to).some(item => item.as === 'group')
+            const group = to !== 'duty' && core.exits.servedBy(to).some(item => item.as === 'group')
             const text = group ? `（这一轮的回复不发到你接的群里；要让用户在群里看到，用 assistant_channel_send。）\n${body}` : body
-            const result = await core.deliver(to, { key, text, source: { kind: SAY_SOURCE, key }, speaker: { kind: 'external', name: who.name }, link: key })
+            const result = await core.deliver(to, { key, text, source: { kind: SAY_SOURCE, key }, speaker, link: key })
             return JSON.stringify({ status: result.status, ...result.reason === undefined ? {} : { reason: result.reason }, link: key }, null, 1)
         },
     }), { effect: 'write', allow: granted })

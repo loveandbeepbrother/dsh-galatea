@@ -7,10 +7,9 @@
  * - 为什么先看转发：agy 的模型请求都经 DSH 的转发（`cli/forward.js`）发出，转发记下了每个请求的状态码和出错时的正文，
  *   比 agy 转述的报错准。所以 `classify` 先看转发这一轮的记录（`lastStatus`、`lastError`、`unrecognized`），
  *   转发没问题才看 agy 自己的退出码、结局和标准错误。
- * - 为什么只认结构化的东西：只按 HTTP 状态码、Google API 错误体里的 `error.status` 和 `details` 认，不按报错文字猜。
- *   报错文字随版本、代理和语言变，照文字猜出来的规则一换版本就错。认不出的归 `CLI_TURN_FAILED`，`recognized` 是 `false`，
- *   执行方据此报一条 `cli/unrecognized-error`，以后照真遇到的补规则。
- * - `NOT_FOUND_PATTERNS` 是唯一按文字认的一类：续接的对话找不到时 agy 不发模型请求，没有状态码可看，只剩它自己的报错文字。
+ * - 转发按 HTTP 状态码、Google API 错误体里的 `error.status` 和 `details` 分类。账号模式不经转发，从 agy 的报错识别
+ *   明确的网络、登录、容量和额度信号。续接的对话找不到时 agy 的标准错误也有对应信号。
+ * - 认不出的归 `CLI_TURN_FAILED`，`recognized` 是 `false`，执行方据此报一条 `cli/unrecognized-error`。
  * - 真 key 不会出现在这里的任何输入里：`lastError.body` 是上游回给转发、转发原样留存的正文，转发自己造的错误只写状态码和说法，
  *   所以这个模块不用脱敏。
  *
@@ -22,6 +21,7 @@
  */
 
 import { describeError, ACCOUNT_UNAVAILABLE, USAGE_LIMIT } from '@loveandbeepbrother/dsh-galatea/executor'
+import { AGY_ACCOUNT_MODELS } from '../config.js'
 
 /**
  * 一轮失败的类别。前三类由 DSH 等一会儿整轮重试；额度用完和账号不能用交给额度闸门，恢复后唤醒会话；
@@ -53,7 +53,7 @@ export const ACCOUNT_REASONS = Object.freeze(new Set([
 ]))
 
 /**
- * 认“续接的对话找不到”的报错文字。这是唯一按文字认的一类：没有状态码可看。
+ * 认“续接的对话找不到”的报错文字。
  * agy 1.5.8 实测：`--conversation` 给的对话不在时它不报错，在标准错误里写一句 `warning: conversation "<编号>" not found`，
  * 然后开一段新对话照常跑（`init` 里是新编号，结局 SUCCESS）。所以执行方主要靠“`init` 的编号和要续接的不一样”当场认出来、
  * 停掉这一轮；这里的文字只是兜底（比如 `init` 之前就退了）。
@@ -61,6 +61,56 @@ export const ACCOUNT_REASONS = Object.freeze(new Set([
 export const NOT_FOUND_PATTERNS = Object.freeze([
     /warning: conversation "[^"\n]*" not found/i,
 ])
+
+/** 个人账号登录模式（不经转发）下从 agy 报错文字识别出的几类明确错误。 */
+export const ACCOUNT_AUTH_PATTERN = /\bUNAUTHENTICATED\b|needs authentication|not logged in|login required|authentication required|invalid_grant/i
+const ACCOUNT_AUTH_TIMEOUT_PATTERN = /authentication failed or timed out|auth timed out|keyringAuth:\s*timed out/i
+const ACCOUNT_CAPACITY_PATTERN = /\b(?:MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|overloaded)\b|(?<!\.)\b503\b/i
+const ACCOUNT_HARD_QUOTA_PATTERN = /\b(?:MODEL_QUOTA_EXHAUSTED|ERROR_REASON_QUOTA_EXHAUSTED|STOP_REASON_QUOTA_EXHAUSTED|GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|QUOTA_EXHAUSTED)\b|\bquota exhausted\b|\bquota reached\b|\bout of quota\b|\byou have exhausted your capacity\b|\bquota will reset\b/i
+const ACCOUNT_TRANSIENT_RATE_PATTERN = /rate[- ]?limit|too many requests|per[- ]?minute|\b(?:rpm|tpm)\b/i
+const ACCOUNT_QUOTA_PATTERN = /\bRESOURCE_EXHAUSTED\b/i
+const ACCOUNT_RATE_PATTERN = /rate[- ]?limit|too many requests|quota exceeded|\b429\b/i
+const ACCOUNT_SERVER_PATTERN = /\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|backend error|bad gateway|service unavailable|gateway timeout|\b50[024]\b/i
+const ACCOUNT_TRANSPORT_PATTERN = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|dial tcp|proxyconnect|unexpected EOF|connection reset|connection refused|tls:|x509:|TLS handshake timeout|i\/o timeout|context deadline exceeded/i
+const QUOTA_RESET_ISO_PATTERN = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})\b/i
+const QUOTA_RESET_DELAY_PATTERN = /\bresets?\s+(?:in|after)\s+((?:\d+\s*[hms]\s*)+)\b/i
+const RESET_UNIT_MS = { h: 3_600_000, m: 60_000, s: 1_000 }
+
+/** 账号额度的重置时间用 epoch 毫秒表示。 */
+function accountQuotaResetsAt(text, now) {
+    const absolute = QUOTA_RESET_ISO_PATTERN.exec(text)
+    const timestamp = absolute === null ? NaN : Date.parse(absolute[0])
+    if (Number.isFinite(timestamp)) return timestamp
+
+    const relative = QUOTA_RESET_DELAY_PATTERN.exec(text)
+    if (relative === null) return null
+    let delay = 0
+    for (const [, quantity, unit] of relative[1].matchAll(/(\d+)\s*([hms])/gi)) {
+        delay += Number(quantity) * RESET_UNIT_MS[unit.toLowerCase()]
+    }
+    const resetsAt = now() + delay
+    return Number.isFinite(resetsAt) ? resetsAt : null
+}
+
+/**
+ * 账号模式下，agy 启动拉取模型列表遇到短暂网络/TLS 超时时，会把有效模型误报为
+ * `invalid model selection (...): model <id> is not recognized as a known model or custom model in settings`。
+ * 只有捕获到的 `<id>` 属于已知模型表（或其档位后缀）时，才归类为可重试的 `TRANSPORT`；真正拼错的模型名仍归 `CLI_TURN_FAILED`。
+ */
+const ACCOUNT_MODEL_NOT_RECOGNIZED_PATTERN = /invalid model selection[\s\S]*?model\s+["']?([a-z0-9._-]+)["']?\s+is not recognized as a known model or custom model in settings/i
+
+function knownModelSlugs(models) {
+    const slugs = new Set()
+    for (const entry of Array.isArray(models) && models.length > 0 ? models : AGY_ACCOUNT_MODELS) {
+        if (typeof entry?.id !== 'string' || entry.id === '') continue
+        const id = entry.id.toLowerCase()
+        slugs.add(id)
+        for (const effort of Array.isArray(entry.efforts) ? entry.efforts : []) {
+            if (typeof effort === 'string' && effort !== '') slugs.add(`${id}-${effort.toLowerCase()}`)
+        }
+    }
+    return slugs
+}
 
 /** 普通对象：不是数组、不是 null。 */
 function isPlainObject(value) {
@@ -205,20 +255,28 @@ function baseDetail({ forward, exitCode, result, stderr } = {}) {
  * @param input.exitCode - 进程退出码（被结束时可能是 `null`）。
  * @param input.result - 事件流的 `result` 对象，没有为 `null`。
  * @param input.stderr - 标准错误的最后一段，可能是空字符串。
- * @param input.timedOut - 超过 `turnMinutes` 被结束。
+ * @param input.timedOut - 超时标识，支持 `false`、`true`、`idle` 和 `wall`。
+ * @param input.idleMinutes - 无进展时限（分钟）。
+ * @param input.turnMinutes - 墙钟时限（分钟）。
  * @param input.version - agy 版本（写进理由）。
  * @param input.answered - 这一次运行主对话以写完的文字收尾：最后一段文字在所有工具步、子智能体步、出错步之后
  *   （事件读取器 `snapshot().answered`）。
+ * @param input.now - 读取当前 epoch 毫秒的函数，用于换算账号额度的相对重置时间。
  * @returns 失败时 `{ code, reason, gate, recognized, detail }`；这一轮没失败时 `null`。
  */
 export function classify(input = {}) {
-    const { forward, exitCode = null, result = null, stderr = '', timedOut = false, version = '', answered = false } = input ?? {}
+    const {
+        forward, exitCode = null, result = null, stderr = '', timedOut = false,
+        idleMinutes = 30, turnMinutes = 480, version = '', answered = false, account = false, knownModels, now = Date.now,
+    } = input ?? {}
     const detail = baseDetail(input ?? {})
     const lastError = forward?.lastError ?? null
 
     // 1. 被结束的一轮：别的都往后排。
-    if (timedOut === true) {
-        return { code: CODES.CLI_TIMEOUT, reason: 'agy 这一轮超过了时限，已结束', gate: null, recognized: true, detail }
+    if (timedOut === 'idle' || timedOut === 'wall' || timedOut === true) {
+        const reason = timedOut === 'idle' ? `agy 连续 ${idleMinutes} 分钟无进展，判定挂死，已结束这一轮`
+            : `agy 这一轮超过了时限（${turnMinutes} 分钟墙钟上限），已结束`
+        return { code: CODES.CLI_TIMEOUT, reason, gate: null, recognized: true, detail }
     }
 
     // 2. 转发认不出 agy 的模型请求：这一轮根本没跑，先核对版本和请求格式。
@@ -280,11 +338,57 @@ export function classify(input = {}) {
         }
     }
 
-    // 4. 转发没问题：看 agy 自己。
+    // 4. 转发没问题（或账号模式不经转发）：看 agy 自己。
     const stderrText = typeof stderr === 'string' ? stderr : ''
     const reported = errorText(result?.error) || stderrText
     if (NOT_FOUND_PATTERNS.some(pattern => pattern.test(stderrText) || pattern.test(reported))) {
         return { code: CODES.CLI_NOT_FOUND, reason: 'agy 找不到要续接的对话', gate: null, recognized: true, detail }
+    }
+    if (account === true) {
+        const combined = [reported, stderrText].filter(text => text !== '').join('\n')
+        const brief = (reported || stderrText).slice(-200)
+        if (ACCOUNT_TRANSPORT_PATTERN.test(combined) || ACCOUNT_AUTH_TIMEOUT_PATTERN.test(combined)) {
+            return { code: CODES.TRANSPORT, reason: `agy 网络连接失败或登录超时：${brief}`, gate: null, recognized: true, detail }
+        }
+        if (ACCOUNT_AUTH_PATTERN.test(combined)) {
+            return {
+                code: ACCOUNT_UNAVAILABLE,
+                reason: `agy 账号登录失效或未登录：${brief}`,
+                gate: { cause: 'account', reason: brief || 'agy 需要重新登录', resetsAt: null },
+                recognized: true,
+                detail,
+            }
+        }
+        if (ACCOUNT_CAPACITY_PATTERN.test(combined)) {
+            return { code: CODES.SERVER, reason: `agy 上游容量不足：${brief}`, gate: null, recognized: true, detail }
+        }
+        const isHardQuota = ACCOUNT_HARD_QUOTA_PATTERN.test(combined)
+            || (ACCOUNT_QUOTA_PATTERN.test(combined) && !ACCOUNT_TRANSIENT_RATE_PATTERN.test(combined))
+        if (isHardQuota) {
+            return {
+                code: USAGE_LIMIT,
+                reason: `agy 模型额度用完：${brief}`,
+                gate: { cause: 'usage', reason: brief || 'agy 模型额度用完', resetsAt: accountQuotaResetsAt(combined, now) },
+                recognized: true,
+                detail,
+            }
+        }
+        if (ACCOUNT_RATE_PATTERN.test(combined)) {
+            return { code: CODES.RATE_LIMIT, reason: `agy 限流或额度紧张：${brief}`, gate: null, recognized: true, detail }
+        }
+        if (ACCOUNT_SERVER_PATTERN.test(combined)) {
+            return { code: CODES.SERVER, reason: `agy 上游服务端出错：${brief}`, gate: null, recognized: true, detail }
+        }
+        const modelMiss = ACCOUNT_MODEL_NOT_RECOGNIZED_PATTERN.exec(combined)
+        if (modelMiss !== null && knownModelSlugs(knownModels).has(modelMiss[1].toLowerCase())) {
+            return {
+                code: CODES.TRANSPORT,
+                reason: `agy 启动拉取模型列表疑似网络超时，已知模型 ${modelMiss[1]} 暂时未被识别，将自动重试：${brief}`,
+                gate: null,
+                recognized: true,
+                detail,
+            }
+        }
     }
     return {
         code: CODES.CLI_TURN_FAILED,

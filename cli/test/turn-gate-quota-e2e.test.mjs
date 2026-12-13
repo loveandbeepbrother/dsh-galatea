@@ -51,7 +51,7 @@ test('CLI：真实插件额度恢复被 team 拦下，交接/续唤醒/无失败
         jobs, verify: async () => ({ ok: true, version: '1.5.8', reason: null }),
         apiKey: async () => 'development_fake-key', startupDelayMs: 0,
     }) }, Config({ node: process.execPath, dataRoot: join(h.root, 'cli-data'), defaultCwd: h.workDirectory, minCommitMB: 0,
-        drivers: { agy: { path: 'fake-agy', upstream: `http://127.0.0.1:${port}` } },
+        drivers: { agy: { path: 'fake-agy', upstream: `http://127.0.0.1:${port}`, models: [{ id: 'claude-sonnet-5-5', name: 'Claude', efforts: ['low', 'medium', 'high'] }] } },
     })), '装真实 CLI 插件')
     h.defer('CLI 插件', () => fiber.dispose())
     const adapter = h.ctx.llm.adapters.get('cli-agy').adapter
@@ -59,7 +59,8 @@ test('CLI：真实插件额度恢复被 team 拦下，交接/续唤醒/无失败
     await bounded(adapter.deps.ready(), 'CLI 真实存储就绪')
     await bounded(adapter.quota.load(), 'CLI 插件自有额度闸门加载')
     h.defer('CLI 额度计时器', () => adapter.quota.stop())
-    const members = await teamAndWork(h, 'cli', 'cli-agy', 'gemini-3.8-flash')
+    // 模型名以 claude- 开头，team 才把它算作占名额的 Claude 成员。
+    const members = await teamAndWork(h, 'cli', 'cli-agy', 'claude-sonnet-5-5')
     assert.equal((await bounded(h.ctx.core.executors.executorOf(members.id), '确认真实 CLI 执行方')).id, 'cli')
     const processed = async token => {
         let lines

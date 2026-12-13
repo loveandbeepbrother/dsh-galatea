@@ -12,7 +12,7 @@ import * as WorkspaceControllerModule from '@deepseek-ai/dsh-api-workspace-contr
 import * as TasksModule from '../index.js'
 import * as MemoryModule from '../../framework/memory/index.js'
 import { TASK_SOURCE, taskIdOf } from '../tasks.js'
-import { ROUTE, createUserMessage, makeHarness as makeFrameworkHarness, waitFor } from '../../framework/test/harness.mjs'
+import { ROUTE, SessionId, createUserMessage, makeHarness as makeFrameworkHarness, memoryPressure, waitFor, withTimeout } from '../../framework/test/harness.mjs'
 
 async function makeHarness(t, options) {
     const h = await makeFrameworkHarness(t, options)
@@ -44,7 +44,10 @@ test('记忆模块后装和重装时，worker 开头按当前便签服务补约�
     const tasks = await h.ctx.plugin(TasksModule, { defaultModel: `${ROUTE.provider}/${ROUTE.model}`, reconcileDelayMs: 3_600_000 })
     t.after(() => tasks.dispose())
     const opening = async () => (await h.ctx.core.segments.open('sample-opening', 'sample-worker')).find(entry => entry.name === 'project-tasks').text
-    const original = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回中枢验收。报告完整写在最后一段，不要写“见上”，过程里的发现要用的也写进去。交回时写明自己开过、还没收的工作树。'
+    const original = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回发起会话验收。'
+        + '报告完整写在最后一段，不要写“见上”；报告是给验收者做判断用的，先写结论，再写撑起结论的几步论证，每步给最关键的一处依据；不改变结论的细节不写，过程、全量数据和证据写进文件并在报告里给路径。'
+        + '要当判断依据的报告，执行方不是 GPT 的，交回前照《复核与探索模板》第五节“报告复核兼反审”派独立 GPT 复核兼反审，按意见改一轮再交，报告末尾附一句审核结论。'
+        + '交回时写明自己开过、还没收的工作树。'
     assert.equal(await opening(), original, '没有便签服务时只交代任务回报')
     let memory = await h.ctx.plugin(MemoryModule, {})
     t.after(() => memory.dispose())
@@ -99,6 +102,200 @@ function* toolCall(id, name, args) {
     yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) } }
     yield { type: 'finish', reason: { kind: 'tool-calls' } }
 }
+
+async function memoryTaskHarness(t) {
+    const pressure = memoryPressure()
+    const h = await makeHarness(t, { controller: true, coreDeps: pressure.deps, coreConfig: { memoryGuard: { reportOnly: false } } })
+    const titles = await h.ctx.plugin(SessionTitleService, { fallbackMaxWords: 12, fallbackMaxBytes: 120, maxTitleBytes: 200 })
+    t.after(() => titles.dispose())
+    const project = await h.ctx.workspaceRegistry.create(h.workDirectory, '样本项目')
+    const hub = await h.createSession('main')
+    await h.ctx.core.sessions.setHub('main', { by: BY })
+    const tasks = await h.ctx.plugin(TasksModule, { defaultModel: `${ROUTE.provider}/${ROUTE.model}`, reconcileDelayMs: 3_600_000 })
+    t.after(() => tasks.dispose())
+    let calls = 0
+    const call = async (name, args) => JSON.parse(await h.ctx.tools.get(name).execute(args, {
+        agent: hub, callId: `memory-task-${++calls}`, signal: new AbortController().signal,
+    }))
+
+    async function stopTask(title) {
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        t.after(release.resolve)
+        h.adapter.scripts.push(async function* () {
+            entered.resolve()
+            await release.promise
+            yield* text('原轮完成')
+        })
+        const task = await call('assistant_task_dispatch', { workspaceId: String(project.id), title, instructions: '处理样本任务' })
+        await withTimeout(entered.promise, '原轮开轮')
+        await pressure.tick()
+        release.resolve()
+        await waitFor(async () => (await h.turnEnds(task.sessionId)).at(-1)?.data.reason.kind === 'aborted', '任务轮被守护中止')
+        await h.ctx.agents.get(SessionId(task.sessionId)).whenIdle()
+        return task
+    }
+
+    return { h, pressure, call, stopTask }
+}
+
+async function memoryGuardNotices(h) {
+    return (await h.events('main'))
+        .flatMap(event => event.type === 'agent/inbox/spliced' ? event.data.inserted : [])
+        .map(message => message.content[0].text)
+        .filter(text => text?.startsWith('【内存守护】'))
+}
+
+test('守护认可高水位时人工开过的项目任务接续轮，继续接上下一项', async t => {
+    const { h, pressure, call, stopTask } = await memoryTaskHarness(t)
+    const first = await stopTask('先停的任务')
+    const second = await stopTask('后停的任务')
+    await call('assistant_task_review', { taskId: second.taskId, decision: 'revise', feedback: '人工接续当前任务' })
+    await waitFor(async () => (await h.turnEnds(second.sessionId)).length === 2, '人工接续轮在降回前结束')
+    assert.equal((await h.turnEnds(first.sessionId)).length, 1)
+
+    await pressure.cool()
+    await pressure.tick()
+    await waitFor(async () => (await h.turnEnds(first.sessionId)).length === 2, '守护接上名单里的下一项')
+    assert.equal((await h.turnEnds(second.sessionId)).length, 2, '人工接过的任务没有再开一轮')
+    assert.match((await h.inputMessages(first.sessionId)).at(-1).content[0].text, /从断处接着做/)
+})
+
+test('守护投递遭拒后，水位重新降回才用原请求号开轮', async t => {
+    const { h, pressure, stopTask } = await memoryTaskHarness(t)
+    const task = await stopTask('试接任务')
+    const agent = h.ctx.agents.get(SessionId(task.sessionId))
+    const followup = agent.followup.bind(agent)
+    const requests = []
+    t.mock.method(agent, 'followup', message => {
+        requests.push(message.id)
+        if (requests.length === 1) throw new Error('样本拒收一次')
+        return followup(message)
+    })
+    await pressure.cool()
+    assert.equal(requests.length, 1)
+    pressure.free = 100
+    await pressure.tick()
+    await pressure.tick(60_000)
+    assert.equal(requests.length, 1, '水位回升后继续暂缓')
+    assert.equal((await h.turnEnds(task.sessionId)).length, 1)
+
+    await pressure.cool()
+    await waitFor(async () => (await h.turnEnds(task.sessionId)).length === 2, '任务完成接续轮')
+    assert.deepEqual(requests, [requests[0], requests[0]])
+    await pressure.tick()
+    await pressure.tick()
+    assert.deepEqual(await memoryGuardNotices(h), [], '中枢没有收到人工接续求助')
+})
+
+test('守护遇到三次会话拒收后继续接下一项，接完只向中枢报告失败项', async t => {
+    const { h, pressure, stopTask } = await memoryTaskHarness(t)
+    const next = await stopTask('排在后面接续的任务')
+    const refused = await stopTask('持续拒收的任务')
+    let attempts = 0
+    t.mock.method(h.ctx.agents.get(SessionId(refused.sessionId)), 'followup', () => {
+        attempts += 1
+        throw new Error('样本会话持续拒收')
+    })
+
+    await pressure.cool()
+    assert.equal(attempts, 1)
+    await h.ctx.core.drain.begin({ by: '测试', maxMs: 60_000 })
+    for (let index = 0; index < 3; index += 1) await pressure.tick()
+    assert.equal(attempts, 1, '排空期间没有尝试入箱')
+    await h.ctx.core.drain.end()
+    await pressure.tick()
+    assert.equal(attempts, 2)
+    assert.equal((await h.turnEnds(next.sessionId)).length, 1)
+    await pressure.tick()
+    assert.equal(attempts, 3)
+    assert.deepEqual(await memoryGuardNotices(h), [], '接完名单前中枢没有收到汇总')
+
+    await pressure.tick()
+    await waitFor(async () => (await h.turnEnds(next.sessionId)).length === 2, '守护接上下一项')
+    assert.match((await h.inputMessages(next.sessionId)).at(-1).content[0].text, /从断处接着做/)
+    await pressure.tick()
+    await pressure.tick()
+    await pressure.tick()
+    assert.equal(attempts, 3, '失败项退出名单')
+    assert.equal((await h.turnEnds(refused.sessionId)).length, 1)
+    const notices = await memoryGuardNotices(h)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], new RegExp(`${refused.taskId}，停于 .*接续出错.*样本会话持续拒收`))
+    assert.ok(!notices[0].includes(next.taskId))
+})
+
+test('等待投递的任务被人工取消或改派后，守护接上下一项且不报中枢', async t => {
+    for (const decision of ['cancel', 'revise']) {
+        await t.test(decision, async t => {
+            const { h, pressure, call, stopTask } = await memoryTaskHarness(t)
+            const next = await stopTask('排在后面接续的任务')
+            const pending = await stopTask('等待接续投递的任务')
+            const agent = h.ctx.agents.get(SessionId(pending.sessionId))
+            const followup = agent.followup.bind(agent)
+            let attempts = 0
+            t.mock.method(agent, 'followup', message => {
+                if (!message.content[0].text.includes('从断处接着做')) return followup(message)
+                attempts += 1
+                throw new Error('样本会话暂时拒收')
+            })
+            await pressure.cool()
+            assert.equal(attempts, 1, '守护的接续还没入箱')
+
+            const result = await call('assistant_task_review', { taskId: pending.taskId, decision, feedback: '按人工的新要求继续' })
+            if (decision === 'revise') {
+                await waitFor(async () => (await h.turnEnds(pending.sessionId)).length === 2, '人工改派正常开轮')
+                assert.match((await h.inputMessages(pending.sessionId)).at(-1).content[0].text, /按人工的新要求继续/)
+            } else {
+                assert.equal(result.state, 'canceled')
+            }
+
+            await pressure.tick()
+            await pressure.tick()
+            await waitFor(async () => (await h.turnEnds(next.sessionId)).length === 2, '守护接上下一项')
+            assert.match((await h.inputMessages(next.sessionId)).at(-1).content[0].text, /从断处接着做/)
+            await pressure.tick()
+            await pressure.tick()
+            await pressure.tick()
+            assert.equal(attempts, 1, '守护结束旧项')
+            assert.deepEqual(await memoryGuardNotices(h), [], '中枢没有收到守护求助')
+        })
+    }
+})
+
+test('接续已入箱且还未进模型的任务被人工取消或改派后，守护接上下一项且不报中枢', async t => {
+    for (const decision of ['cancel', 'revise']) {
+        await t.test(decision, async t => {
+            const reached = Promise.withResolvers()
+            const release = Promise.withResolvers()
+            t.after(release.resolve)
+            const { h, pressure, call, stopTask } = await memoryTaskHarness(t)
+            const next = await stopTask('排在后面接续的任务')
+            const pending = await stopTask('接续已入箱的任务')
+            t.after(h.ctx.on('agent/pre-step', async (payload, proceed) => {
+                if (String(payload.agent.session.id) === pending.sessionId && payload.messages.some(message =>
+                    message.content.some(block => block.text?.includes('从断处接着做')))) {
+                    reached.resolve()
+                    await release.promise
+                }
+                return proceed()
+            }, { prepend: true }))
+
+            await pressure.cool()
+            await withTimeout(reached.promise, '接续请求已到首步前')
+            const result = await call('assistant_task_review', { taskId: pending.taskId, decision, feedback: '按人工的新要求继续' })
+            assert.equal(result.state, decision === 'cancel' ? 'canceled' : 'running')
+            await pressure.tick()
+            await pressure.tick()
+            await waitFor(async () => (await h.turnEnds(next.sessionId)).length === 2, '守护接上下一项')
+            assert.match((await h.inputMessages(next.sessionId)).at(-1).content[0].text, /从断处接着做/)
+            await pressure.tick()
+            await pressure.tick()
+            await pressure.tick()
+            assert.deepEqual(await memoryGuardNotices(h), [], '中枢没有收到守护求助')
+        })
+    }
+})
 
 test('中枢派任务：任务会话建在项目里、登记成 worker；委派是本插件说的、回复不外发；做完的回报放回中枢；写的工具只交给中枢', async (t) => {
     const h = await makeHarness(t, { controller: true })
@@ -214,7 +411,7 @@ test('怎么派、怎么做任务由本插件经会话开头段落交代：中�
     assert.ok(hub.includes(TasksModule.HUB_GUIDANCE))
     assert.match(TasksModule.HUB_GUIDANCE, /验收过的项目任务产出[^。]*present/, '验收过的产出用 present 交给用户')
     assert.ok((await textOf('work')).includes(TasksModule.WORKER_GUIDANCE))
-    assert.ok((await textOf('work')).includes('报告完整写在最后一段，不要写“见上”，过程里的发现要用的也写进去。'))
+    assert.ok((await textOf('work')).includes('报告完整写在最后一段，不要写“见上”；报告是给验收者做判断用的，先写结论，再写撑起结论的几步论证，每步给最关键的一处依据；不改变结论的细节不写，过程、全量数据和证据写进文件并在报告里给路径。'))
     const other = await textOf('other')
     assert.ok(!other.includes(TasksModule.HUB_GUIDANCE) && !other.includes(TasksModule.WORKER_GUIDANCE))
 })

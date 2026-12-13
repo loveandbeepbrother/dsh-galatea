@@ -2,7 +2,7 @@
  * agy 的钩子命令：把事件原样转给 DSH 本机的端点，再把端点交回的原样写到标准输出。
  *
  * agy 调钩子时把事件 JSON 从标准输入交来，从标准输出读结果。这个脚本不解析 agy 的格式、不判断任何东西：
- * 转发、核对、拒绝都在 DSH 的端点里，这里只做一次 HTTP 往返。所以 agy 换了版本、事件里多了字段，这里
+ * 转发、核对、拒绝都在 DSH 的端点里。附有轮中插话时，写完标准输出后再向端点确认。所以 agy 换了版本、事件里多了字段，这里
  * 不用跟着改，也不用为各家 CLI 各写一份。
  *
  * 跑法：`node hook.mjs <driver> <event>`，命令由 `agy/home.js` 的 `hookCommand` 拼出来。地址、令牌和
@@ -72,7 +72,20 @@ async function forward({ driver, event, input }) {
     if (!response.ok) throw new Error(`DSH 端点回了 ${response.status}`)
     const result = await response.json()
     if (typeof result?.stdout !== 'string') throw new Error('DSH 端点交回的不是 { stdout }')
-    return result.stdout
+    return result
+}
+
+async function acknowledge(ackId) {
+    try {
+        await fetch(process.env[URL_ENV], {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${process.env[TOKEN_ENV]}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ event: 'SteerAck', ackId }),
+            signal: AbortSignal.timeout(2_000),
+        })
+    } catch {
+        // 确认失败时，收件箱会在下一轮交付这条消息。
+    }
 }
 
 const driver = process.argv[2] ?? ''
@@ -83,7 +96,13 @@ process.exitCode = 0
 
 try {
     const input = parseInput(await readStdin())
-    process.stdout.write(await forward({ driver, event, input }))
+    const payload = await forward({ driver, event, input })
+    if (typeof payload.steerAck === 'string' && payload.steerAck !== '') {
+        const written = await new Promise(resolve => process.stdout.write(payload.stdout, error => resolve(!error)))
+        if (written) await acknowledge(payload.steerAck)
+    } else {
+        process.stdout.write(payload.stdout)
+    }
 } catch (error) {
     const token = process.env[TOKEN_ENV]
     console.error(`hook: ${reasonOf(error, token)}`)

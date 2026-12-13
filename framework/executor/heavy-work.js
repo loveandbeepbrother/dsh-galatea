@@ -15,8 +15,8 @@ const positiveMB = n => Number.isSafeInteger(n) && n > 0 && n <= 0x7fffffff
 const label = row => row.subject ? `${row.name} · ${row.subject}` : row.name
 const helperEnvironment = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => ['PATH', 'SYSTEMROOT', 'TEMP', 'TMP'].includes(key.toUpperCase())))
 
-export function describeHeavyWait({ needMB, commitShortMB, physicalShortMB, occupants, stop }) {
-    const gaps = [commitShortMB && `提交量差 ${commitShortMB} MB`, physicalShortMB && `物理内存差 ${physicalShortMB} MB`].filter(Boolean)
+export function describeHeavyWait({ needMB, commitShortMB, occupants, stop }) {
+    const gaps = commitShortMB ? [`提交量差 ${commitShortMB} MB`] : []
     const owners = occupants.map(row => `${label(row)}（声明 ${row.declaredMB} MB，当前提交 ${row.commitMB === null ? '未知' : `${row.commitMB} MB`}，已运行 ${Math.max(0, Math.floor((Date.now() - row.admittedAt) / 1000))} 秒${row.unverified ? '，待核实' : ''}）`)
     const stopping = stop && occupants.find(row => row.id === stop.id)
     if (stop) gaps.push(`等待停单确认：${stopping ? label(stopping) : stop.id}（${stop.reason}）`)
@@ -24,8 +24,8 @@ export function describeHeavyWait({ needMB, commitShortMB, physicalShortMB, occu
 }
 
 // 时间不用于判断原因改变；提交量变化只有影响缺口时才重复通知。
-const waitKey = ({ needMB, commitShortMB, physicalShortMB, occupants, stop }) => JSON.stringify([
-    needMB, commitShortMB, physicalShortMB, occupants.map(row => [row.id, row.declaredMB, row.unverified]).sort(), stop,
+const waitKey = ({ needMB, commitShortMB, occupants, stop }) => JSON.stringify([
+    needMB, commitShortMB, occupants.map(row => [row.id, row.declaredMB, row.unverified]).sort(), stop,
 ])
 
 export function createHeavyWork({ home, helperDirectory, helperEnv, pollMs = 3000, timeoutMs = 30_000,
@@ -144,8 +144,8 @@ export function createHeavyWork({ home, helperDirectory, helperEnv, pollMs = 300
                 const response = await state.request('admit', { id, name, subject, mb, defaultMB, pid: child.pid, directory: state.directory })
                 insideRequest = false
                 if (response.admitted === true) { admitted = true; break }
-                const { needMB, commitShortMB, physicalShortMB, occupants, stop } = response
-                latest = { needMB, commitShortMB, physicalShortMB, stop, occupants: occupants.map(({ id, name, subject, declaredMB, commitMB, admittedAt, unverified }) =>
+                const { needMB, commitShortMB, occupants, stop } = response
+                latest = { needMB, commitShortMB, stop, occupants: occupants.map(({ id, name, subject, declaredMB, commitMB, admittedAt, unverified }) =>
                     ({ id, name, subject, declaredMB, commitMB, admittedAt, unverified })), text: describeHeavyWait(response) }
                 if (!waitMs) return { kind: 'not-started', wait: latest, failure: latest.text }
                 const key = waitKey(response)

@@ -31,8 +31,8 @@ function fakeEmbedder(calls) {
     }
 }
 
-async function setup(t, { embedder = true, memoryConfig = {} } = {}) {
-    const h = await makeHarness(t, { controller: true })
+async function setup(t, { embedder = true, memoryConfig = {}, coreConfig } = {}) {
+    const h = await makeHarness(t, { controller: true, coreConfig })
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
     const embedCalls = []
@@ -96,6 +96,60 @@ test('谁能写、能查什么：中枢写全局，工作会话默认写本项�
     const index = (await h.ctx.core.segments.open('cc', 'writer')).find(entry => entry.name === MemoryModule.INDEX_SEGMENT).text
     assert.match(index, /共 2 条/)
     assert.match(index, /［小说］线索甲：钥匙在甲处/)
+})
+
+test('值班能读取全局和项目记忆以及其他便签本，只能写值班便签本', async (t) => {
+    const { h, content, book, call } = await setup(t, { embedder: false, coreConfig: { duty: { enabled: true } } })
+    await h.createSession('duty-operator', { cwd: content })
+    await h.ctx.core.sessions.setDuty('duty-operator', { by: BY })
+    const duty = (name, args) => call('duty-operator', name, args)
+    const global = await call('main', 'assistant_memory_write', { title: '全局样本', summary: '摘要', body: '正文' })
+    const project = await call('writer', 'assistant_memory_write', { title: '项目样本', summary: '摘要', body: '正文' })
+    assert.equal((await duty('assistant_memory_read', { id: global.id })).scope, 'global')
+    assert.equal((await duty('assistant_memory_read', { id: project.id })).scope, `workspace:${book.id}`)
+    const tools = await duty(null)
+    assert.ok(!tools.includes('assistant_memory_write'))
+    assert.ok(!tools.includes('assistant_memory_forget'))
+
+    const note = await call('main', 'assistant_note_write', { action: 'add', body: '中枢便签样本' })
+    const matches = await duty('assistant_notes_search', { query: '样本', book: 'hub' })
+    const read = await duty('assistant_notes_read', { noteId: note.noteId, fileHash: matches.fileHash, book: 'hub' })
+    assert.equal(read.book, 'hub')
+    const ownNote = await duty('assistant_note_write', { action: 'add', body: '值班便签样本' })
+    assert.equal(ownNote.book, 'duty')
+    assert.match(await readFile(join(content, 'notes', 'duty.md'), 'utf8'), /值班便签样本/)
+    assert.match((await duty('assistant_note_write', { action: 'add', book: 'hub', body: '写错本子' })).error, /只有中枢能写别的本子/)
+})
+
+test('自己的时间只读写和列出全局记忆，项目目录里的便签也不加载', async (t) => {
+    const { h, book, call } = await setup(t, { embedder: false })
+    const projectMemory = await call('writer', 'assistant_memory_write', { title: '样本项目', summary: '样本进度', body: '样本钥匙在甲处。' })
+    const note = await call('writer', 'assistant_note_write', { action: 'add', body: '样本项目待办。' })
+    assert.match(note.noteId, /^note-/)
+    const previous = await h.ctx.core.segments.open('worker-opening', 'writer')
+    assert.match(previous.find(entry => entry.name === 'project-notes').text, /样本项目待办/)
+    await h.ctx.core.sessions.assign('writer', 'own-time', { by: BY })
+    assert.equal(h.ctx.core.sessions.projectOf('writer')?.id, String(book.id))
+    const own = { kind: 'session', sessionId: 'writer', role: 'own-time' }
+
+    const input = { title: '样本全局', summary: '样本事实', body: '样本猫叫甲。' }
+    const shared = await call('writer', 'assistant_memory_write', input)
+    assert.equal((await call('writer', 'assistant_memory_read', { id: shared.id })).scope, 'global')
+    assert.match((await call('writer', 'assistant_memory_read', { id: projectMemory.id })).error, /没有记忆/)
+    assert.match((await call('writer', 'assistant_memory_write', { ...input, scope: `workspace:${book.id}` })).error, /不能写范围/)
+    assert.deepEqual((await call('writer', 'assistant_memory_search', { query: '样本' })).hits.map(hit => hit.id), [shared.id])
+    assert.deepEqual(await h.ctx.memory.scopesFor(own), ['memory:global'])
+
+    const opening = await h.ctx.core.segments.open('own-time-opening', 'writer')
+    const index = opening.find(entry => entry.name === MemoryModule.INDEX_SEGMENT).text
+    assert.match(index, /样本全局/)
+    assert.doesNotMatch(index, /样本项目/)
+    assert.ok(!opening.some(entry => entry.name === 'project-notes'))
+    const tools = await call('writer', null)
+    for (const name of ['assistant_notes_search', 'assistant_notes_read', 'assistant_note_write']) assert.ok(!tools.includes(name), name)
+    assert.deepEqual(h.ctx.notes.scopesFor(own), [])
+    await assert.rejects(h.ctx.notes.search('样本', {}, own), /自己的时间会话不使用便签/)
+    await assert.rejects(h.ctx.notes.add('样本新便签。', own), /自己的时间会话不使用便签/)
 })
 
 test('检索：语义加关键词；没有关键词命中也能按意思查到；没有向量提供方只按关键词并写明', async (t) => {
@@ -384,6 +438,47 @@ test('改已有记忆交 edits：只改那一句，title、summary 不变，不�
     const file = await readFile(join(content, 'memories', `${written.id}.md`), 'utf8')
     assert.match(file, /第二句（改）/)
     assert.doesNotMatch(file, /第二句。/)
+})
+
+test('便签拒收正文和替换片段中的非法控制字符，CRLF 本子照常编辑', async (t) => {
+    const { call, content } = await setup(t)
+    const added = await call('main', 'assistant_note_write', { action: 'add', body: '原句。\n第二行。' })
+    const path = join(content, 'notes', 'hub.md')
+    const before = (await readFile(path, 'utf8')).replace(/\r?\n/g, '\r\n')
+    await writeFile(path, before)
+    for (const [bad, code] of [['\u0082', '0082'], ['\v', '000B'], ['\r路径', '000D']]) {
+        for (const args of [
+            { action: 'add', body: bad + '新增' },
+            { action: 'edit', noteId: added.noteId, edits: [{ old: '原句。', new: bad + '改句。' }] },
+        ]) {
+            const rejected = await call('main', 'assistant_note_write', args)
+            assert.ok(rejected.error?.includes('U+' + code + '（疑似反斜杠路径被当成转义，路径请改用正斜杠）'), rejected.error)
+            assert.equal(await readFile(path, 'utf8'), before)
+        }
+    }
+    const edited = await call('main', 'assistant_note_write', {
+        action: 'edit', noteId: added.noteId, edits: [{ old: '原句。\n第二行。', new: '改句。\r\n第二行。' }],
+    })
+    assert.equal(edited.noteId, added.noteId)
+    assert.equal(await readFile(path, 'utf8'), before.replace('原句。', '改句。'))
+})
+
+test('记忆拒收标题、摘要、正文和替换片段中的非法控制字符', async (t) => {
+    const { call, content } = await setup(t)
+    const written = await call('main', 'assistant_memory_write', { title: '样本', summary: '摘要', body: '正文' })
+    const path = join(content, 'memories', written.id + '.md')
+    const before = await readFile(path, 'utf8')
+    for (const [args, code] of [
+        [{ title: '\v标题', body: '重写正文' }, '000B'],
+        [{ summary: '摘要\v', body: '重写正文' }, '000B'],
+        [{ summary: '单行\f摘要', body: '重写正文' }, '000C'],
+        [{ body: '重写正文\v' }, '000B'],
+        [{ edits: [{ old: '正文', new: '路径\u0082' }] }, '0082'],
+    ]) {
+        const rejected = await call('main', 'assistant_memory_write', { id: written.id, baseHash: written.hash, ...args })
+        assert.ok(rejected.error?.includes('U+' + code + '（疑似反斜杠路径被当成转义，路径请改用正斜杠）'), rejected.error)
+        assert.equal(await readFile(path, 'utf8'), before)
+    }
 })
 
 test('改已有记忆交 edits 有一条对不上：整批拒、文件不变；新建交 edits 报错；改已有交 body 不给 baseHash 照旧被拒', async (t) => {

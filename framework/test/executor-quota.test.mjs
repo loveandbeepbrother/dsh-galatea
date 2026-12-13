@@ -145,6 +145,105 @@ test('报告的类别跟着执行方编号：账号用不了报 cli/account-unav
     assert.match(unanswered[0].text, /到现在还没回过一轮：唤醒的话交不出去/)
 })
 
+test('账号停用时新用户输入异步探测，恢复后按序各唤醒一次，并沿用原来的存储记录', async () => {
+    const probes = []
+    const { quota, time, saved, woken } = gate({
+        probe: async request => {
+            probes.push(request)
+            return { status: 'allowed', via: 'model' }
+        },
+    })
+    quota.close({ cause: 'account', model: 'opus' })
+    quota.reject('first', { delivered: 1, userInputIds: ['u1'] })
+    await time.advance(1)
+    assert.equal(probes.length, 0)
+    quota.reject('first', { pending: 2, userInputIds: ['u1', 'u2', 'u3'] })
+    quota.reject('main', { pending: 1, userInputIds: ['u4'] })
+    quota.reject('last', { pending: 1, userInputIds: ['u5'] })
+    assert.equal(probes.length, 0, '先返回预拦结果，再执行探测')
+    await time.advance(0)
+    await quota.waking
+    await quota.writes
+
+    assert.deepEqual(probes, [{ model: 'opus', rateLimitType: null, cause: 'account' }])
+    assert.equal(quota.limited(), false)
+    assert.equal(quota.record.last.via, 'probe')
+    assert.deepEqual(woken.map(wake => wake.sessionId), ['main', 'first', 'last'])
+    const sessions = quota.record.last.sessions
+    assert.deepEqual([sessions.first.delivered, sessions.first.pending], [1, 2])
+    assert.ok(Object.values(sessions).every(ledger => ledger.wake === 'answered' && ledger.attempts === 1))
+    assert.ok(saved.length > 0)
+    for (const record of saved) {
+        assert.equal(gateRecordSchema.safeParse(record).success, true)
+        assert.equal(Object.hasOwn(record, 'seenUserInputs'), false)
+        assert.equal(Object.hasOwn(record, 'userProbePending'), false)
+    }
+
+    await time.advance(1)
+    quota.close({ cause: 'account' })
+    quota.reject('main', { pending: 1, userInputIds: ['u4'] })
+    assert.equal(quota.userProbePending, true, '新一轮停用重新登记输入')
+    quota.stop()
+    assert.equal(quota.seenUserInputs.size, 0)
+    assert.equal(quota.userProbePending, false)
+    await time.advance(0)
+    assert.equal(probes.length, 1)
+})
+
+test('账号探测已排队或正在执行时合并触发，60 秒后只接受新用户输入', async () => {
+    const probe = pausable(() => ({ status: 'unknown', via: null }))
+    const { quota, time } = gate({ probe: probe.fn })
+    quota.close({ cause: 'account' })
+    quota.reject('s', { delivered: 1, userInputIds: ['failed'] })
+    quota.reject('s', { pending: 1, userInputIds: ['failed', ''] })
+    await time.advance(0)
+    assert.equal(probe.calls.length, 0, '首轮失败已登记，随后带出旧消息也不触发')
+
+    quota.reject('s', { pending: 2, userInputIds: ['queued'] })
+    const timer = [...time.timers][0]
+    quota.reject('s', { pending: 3, userInputIds: ['queued-again'] })
+    assert.equal([...time.timers][0], timer, '同一计时器执行排队中的探测')
+    assert.equal(timer.at, time.now())
+    const running = time.advance(0)
+    await probe.hung()
+    quota.reject('s', { pending: 4, userInputIds: ['in-flight'] })
+    assert.equal(quota.userProbePending, false)
+    assert.equal(probe.calls.length, 1)
+    assert.equal(time.timers.size, 0)
+    probe.release()
+    await running
+
+    const [regular] = time.timers
+    assert.equal(regular.at, time.now() + 600_000)
+    await time.advance(59_999)
+    quota.reject('s', { pending: 5, userInputIds: ['cooldown'] })
+    assert.equal([...time.timers][0], regular, '节流时保留常规探测')
+    await time.advance(1)
+    quota.reject('s', { pending: 6, sources: ['reflection'], userInputIds: ['queued', 'queued-again', 'in-flight', 'cooldown'] })
+    assert.equal([...time.timers][0], regular, '后台新消息顺带旧用户消息时不触发')
+    quota.reject('s', { pending: 7, userInputIds: ['fresh'] })
+    assert.equal([...time.timers][0].at, time.now())
+    const next = time.advance(0)
+    await probe.hung()
+    assert.equal(probe.calls.length, 2)
+    probe.release()
+    await next
+    quota.stop()
+})
+
+test('用量停用有无重置时间都保留原定时器，即使有新用户输入', async () => {
+    for (const resetDelay of [null, 60_000]) {
+        const { quota, time } = gate()
+        quota.close({ cause: 'usage', resetsAt: resetDelay === null ? null : time.now() + resetDelay })
+        const timers = [...time.timers]
+        quota.reject('s', { pending: 1, userInput: true, userInputIds: ['u1'] })
+        await time.advance(0)
+        assert.deepEqual([...time.timers], timers)
+        assert.equal(quota.record.lastProbeAt, null)
+        quota.stop()
+    }
+})
+
 test('通用额度信号：rejected 关上闸门并记下恢复时间与限额类型，allowed 恢复', async () => {
     const { quota } = gate()
     await quota.load()

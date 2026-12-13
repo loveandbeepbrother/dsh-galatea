@@ -1,40 +1,45 @@
 /**
  * CLI 执行方插件（`@loveandbeepbrother/dsh-galatea-cli`）：经命令行编码代理跑 DSH 会话，现在是 Google 的 agy。
  *
- * 这里只做登记：配置、存储域、端点上的两条路径（`/gemini` 模型转发、`/cli-hooks` 钩子命令）、模型提供方（`cli-agy` 路由）、
- * 框架核心的执行方能力，以及三件后台的事：启动时核对钉住的 agy 版本、每天看一次用户自己那份 agy 有没有新版本、
- * 启动时补报上次重启打断的一轮。一轮怎么跑在 `adapter.js`。
+ * 登记存储、模型提供方、工具端点、排队快照和执行方能力。启动时核对 agy 版本、补报中断轮并恢复等待队列。
+ * 一轮怎么跑见 `adapter.js`。
  *
  * 合同：`docs/specs/dsh-cli-executor.md`；决定：ADR-0009。
  *
  * @module @loveandbeepbrother/dsh-galatea-cli
  */
 
+import { openStorageDomain, sqliteDomainPath } from '@loveandbeepbrother/dsh-galatea/storage'
 import { execFileSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { freemem, homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { describeError, GATE_CODES, createMemoryJobs, sessionAfter } from '@loveandbeepbrother/dsh-galatea/executor'
 
-import { CliAdapter, DRIVER, EXECUTOR, ROUTE } from './adapter.js'
+import { CliAdapter, DRIVER, EXECUTOR, ROUTE, TIMEOUT_RESUME_SOURCE } from './adapter.js'
+import { queryAgyQuota } from './agy/quota-watch.js'
 import { createCapacity } from './capacity.js'
 import { Config } from './config.js'
 import { createForwarder } from './forward.js'
+import { registerQueueRoute } from './routes.js'
 import { cliDomainSpec, createStore } from './store.js'
-import { agyVersion, verifyPinned, watchUpdate } from './version.js'
+import { agyVersion, probeAgyAccount, verifyPinned, watchUpdate } from './version.js'
 
 export const name = 'cli-executor'
 export const inject = ['llm', 'agents', 'storageDomain', 'core']
-export { Config }
+export { Config, TIMEOUT_RESUME_SOURCE }
 
 /** 钩子命令跑的脚本：随包带的 `hook.mjs`。 */
 export const HOOK_SCRIPT = fileURLToPath(new URL('./hook.mjs', import.meta.url))
 
 /** 额度恢复后唤醒会话的那条消息的来源。 */
 export const QUOTA_SOURCE = 'galatea-cli-quota'
+export const MODEL_FALLBACK_SOURCE = 'galatea-cli-fallback'
+export const QUOTA_ALERT_SOURCE = 'galatea-cli-quota-alert'
 
 /** 执行方自己放进会话的消息署名。 */
 const SPEAKER = Object.freeze({ kind: 'program', plugin: name })
@@ -132,7 +137,7 @@ export function wire(ctx, config, overrides = {}) {
     let domain
     let ready
     const ensureReady = () => {
-        ready ??= ctx.storageDomain.open(cliDomainSpec).then((opened) => {
+        ready ??= openStorageDomain(ctx, cliDomainSpec, sqliteDomainPath(ctx, cliDomainSpec)).then((opened) => {
             domain = opened
             store = createStore(opened)
         }).catch((error) => {
@@ -182,6 +187,7 @@ export function wire(ctx, config, overrides = {}) {
         return pinned
     })
 
+    const isAccount = config.drivers.agy.auth === 'account'
     let adapter
     const forwarder = createForwarder({
         // 真 key 只在 DSH 进程里过一下：从凭据服务读，交给转发换进请求头。
@@ -204,8 +210,41 @@ export function wire(ctx, config, overrides = {}) {
     const capacity = overrides.capacity ?? createCapacity({
         maxProcesses: () => config.maxProcesses,
         minFreeMB: () => config.minCommitMB,
+        slotAlertMinutes: () => config.slotAlertMinutes,
         freeMB: async () => (await jobs.memory?.())?.commitFreeMB ?? Math.floor(freemem() / 1048576),
+        bypassSlotsOf: sessionId => ctx.core.sessions.roleOf(sessionId) === 'hub',
+        pendingInput: sessionId => ctx.core.turnGate.pendingInput(sessionId),
+        titleOf: sessionId => {
+            const session = ctx.agents.get(sessionId)?.session
+            if (session !== undefined) return ctx.get('sessionTitle')?.get(session)?.title
+        },
+        onWake: (sessionId, { key }) => ctx.core.wake(sessionId, { key, by: name }),
+        store: {
+            waiters: async () => {
+                await ensureReady()
+                return store.waiters()
+            },
+            putWaiter: async (sessionId, record) => {
+                await ensureReady()
+                return store.putWaiter(sessionId, record)
+            },
+            deleteWaiter: async sessionId => {
+                await ensureReady()
+                return store.deleteWaiter(sessionId)
+            },
+        },
         report,
+    })
+    const restoreWaiters = () => capacity.restoreWaiters?.().catch(error => {
+        ctx.logger?.warn?.(`galatea-cli: 恢复 CLI 排队时出错（${describeError(error)}）`)
+    })
+    ctx.core.drain.onEnded(restoreWaiters)
+    ctx.on('session/event', (session, event) => {
+        if (event.type === 'turn/end') capacity.releaseTurn?.(String(session.id), event.data.turn)
+    })
+    ctx.on('agent/disposed', ({ agent }) => capacity.disposeSession?.(String(agent.session.id)))
+    ctx.inject(['connection'], sub => {
+        sub.effect(() => registerQueueRoute(sub.get('connection'), () => capacity.snapshot()), 'cli-executor: queue route')
     })
 
     const hooks = {
@@ -235,22 +274,52 @@ export function wire(ctx, config, overrides = {}) {
             changes: (conversation, sessionId, options) => ctx.core.segments.changes(conversation, sessionId, options),
         },
         classify: message => ctx.core.classify(message),
+        preview: (sessionId, message) => ctx.core.preview(sessionId, message),
         sourceAudience: message => ctx.core.sourceAudience(message),
         attachments: async (sessionId) => {
             await ctx.core.refreshAttachments?.(sessionId)
             return ctx.core.attachments(sessionId, { delivering: true })
         },
-        imagePath: ref => ctx.get('attachments')?.imageHostPath?.(ref),
+        imagePath: ref => {
+            if (!ref) return undefined
+            try {
+                return ctx.get('attachments')?.imageHostPath?.(ref)
+            } catch {
+                return undefined
+            }
+        },
         handoffOpening: async (sessionId, path, options) => (await ctx.get('context')?.handoffOpening?.(sessionId, path, options)) ?? null,
         readText: path => readFile(path, 'utf8'),
         effortOf: sessionId => ctx.core.effort.of(sessionId),
         cwdOf: sessionId => ctx.agents.get(sessionId)?.session?.header?.cwd,
         defaultCwd: config.defaultCwd !== '' ? config.defaultCwd : homedir(),
         policyOf: sessionId => ctx.core.sessionPolicy.of(sessionId),
+        sessionMcpServers: sessionId => ({ ...(ctx.core.sessionMcpServers?.(sessionId) ?? {}), ...(config.mcpServers ?? {}) }),
         platform,
         jobs,
         capacity,
         verify,
+        probeAccount: overrides.probeAccount ?? (() => probeAgyAccount({
+            path: config.drivers.agy.path,
+            driverEnv: config.drivers.agy.env ?? {},
+            env: baseEnvOf(),
+            platform,
+        })),
+        queryQuota: overrides.queryQuota ?? (() => queryAgyQuota({
+            path: config.drivers.agy.path,
+            driverEnv: config.drivers.agy.env ?? {},
+            env: baseEnvOf(),
+            platform,
+        })),
+        alertQuota: overrides.alertQuota ?? (async ({ key, text, entry }) => {
+            report('cli/quota-low', { text, data: entry })
+            return await ctx.core.deliver('hub', {
+                key,
+                text,
+                source: { kind: QUOTA_ALERT_SOURCE, key },
+                speaker: SPEAKER,
+            })
+        }),
         dataRoot,
         node: shortPath(node),
         hookScript: shortPath(HOOK_SCRIPT),
@@ -258,13 +327,30 @@ export function wire(ctx, config, overrides = {}) {
         gitConfig: join(homedir(), '.gitconfig'),
         baseEnv: () => baseEnvOf(),
         quotaStore: {
-            load: () => store?.gate(DRIVER).load(),
-            save: record => store?.gate(DRIVER).save(record),
+            load: () => store?.gate(isAccount ? `${DRIVER}:account` : DRIVER).load(),
+            save: record => store?.gate(isAccount ? `${DRIVER}:account` : DRIVER).save(record),
         },
         mainSessionId: () => ctx.core.sessions.hub() ?? undefined,
         timezone: () => ctx.core.timezone,
         roleOf: sessionId => ctx.core.sessions.roleOf(sessionId),
+        routeOf: async (sessionId, turn) => (await ctx.core.turnRoute?.(sessionId, turn))?.route ?? null,
+        agentOf: sessionId => ctx.agents.get(sessionId),
+        deliver: (sessionId, message) => ctx.core.deliver(sessionId, message),
+        speaker: SPEAKER,
         wake: (sessionId, { key, text }) => ctx.core.deliver(sessionId, { key, text, source: { kind: QUOTA_SOURCE, key }, speaker: SPEAKER }),
+        noteSwitch: async (sessionId, { key, text }) => {
+            const agent = ctx.agents.get(sessionId)
+            if (!agent?.session?.append) return { status: 'unavailable', reason: `会话 ${sessionId} 当前未加载` }
+            const message = createUserMessage({
+                content: [{ type: 'text', text }],
+                source: { kind: MODEL_FALLBACK_SOURCE, form: 'notice', intent: 'context', deliveryKey: key, speaker: SPEAKER },
+            })
+            agent.session.append('user/message', message, { surfaceOp: 'append' })
+            if (typeof agent.session.flush === 'function') await agent.session.flush()
+            return { status: 'delivered', messageId: String(message.id) }
+        },
+        simulateQuotaExhausted: overrides.simulateQuotaExhausted,
+        now: overrides.now,
         sessionState: async (sessionId, { since, marker }) => {
             const query = ctx.get('sessionQuery')
             if (typeof query?.observeSession !== 'function') return null
@@ -287,9 +373,12 @@ export function wire(ctx, config, overrides = {}) {
     })
 
     ctx.effect(() => ctx.core.declareSource(QUOTA_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'cli-executor: quota source')
+    ctx.effect(() => ctx.core.declareSource(MODEL_FALLBACK_SOURCE, { intent: 'context', form: 'notice', annotate: false, audience: 'native-only', speaker: SPEAKER }), 'cli-executor: model fallback source')
+    ctx.effect(() => ctx.core.declareSource(QUOTA_ALERT_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'cli-executor: quota alert source')
+    ctx.effect(() => ctx.core.declareSource(TIMEOUT_RESUME_SOURCE, { intent: 'prompt', form: 'notice', annotate: true, speaker: SPEAKER }), 'cli-executor: timeout resume source')
 
-    // 端点上的两条路径：令牌和用途由端点核对，到这里时已经认出是哪个会话。
-    ctx.core.toolEndpoint.route('gemini', (req, res, context) => forwarder.handle(req, res, context))
+    // 端点上的两条路径：令牌和用途由端点核对，到这里时已经认出是哪个会话。账号登录模式不经模型转发，不挂 /gemini。
+    if (!isAccount) ctx.core.toolEndpoint.route('gemini', (req, res, context) => forwarder.handle(req, res, context))
     ctx.core.toolEndpoint.route('cli-hooks', async (req, res, { sessionId, token }) => {
         let body = null
         let unreadable = null
@@ -305,9 +394,18 @@ export function wire(ctx, config, overrides = {}) {
             res.end(JSON.stringify({ stdout: JSON.stringify({ decision: 'deny', reason: verdict.deny }) }))
             return
         }
+        if (body.event === 'SteerAck') {
+            adapter.ackSteer(token, body.ackId)
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end('{}')
+            return
+        }
         let result
+        let steerAck
         try {
-            result = await adapter.hookEvent(token, { event: body.event, input: body.input })
+            const hook = await adapter.hookEvent(token, { event: body.event, input: body.input })
+            steerAck = hook.steerAck
+            result = steerAck === undefined ? hook : hook.result
         } catch (error) {
             // 和别的执行方一样经核心报、由核心定拒绝理由；agy 的事件名换成核心的时机。
             const event = { PreToolUse: 'toolBefore', PostToolUse: 'toolAfter', PreInvocation: 'turnStart', Stop: 'turnEnd' }[body.event] ?? String(body.event)
@@ -315,7 +413,15 @@ export function wire(ctx, config, overrides = {}) {
             result = event === 'toolBefore' ? { decision: 'deny', reason: verdict.deny } : {}
         }
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ stdout: JSON.stringify(result ?? {}) }))
+        res.end(JSON.stringify({ stdout: JSON.stringify(result ?? {}), steerAck }))
+    })
+
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        if (!agent?.inbox?.nextStep?.some(item => item.id === message?.id)) return
+        if (message.role !== 'user') return
+        const intent = ctx.core.classify(message)
+        if (intent !== 'prompt') return
+        adapter.noteSteer(String(agent.session.id), { ...message, source: { ...message.source, intent } })
     })
 
     ctx.core.executors.register({
@@ -329,23 +435,32 @@ export function wire(ctx, config, overrides = {}) {
         optional: {
             resourceGuard: sessionId => adapter.resourceGuard(String(sessionId)),
             resume: true,
-            // 开头上下文每次请求都由转发接在系统提示里，压缩不会丢。
-            resendAfterCompaction: true,
+            ...config.skillsDir.trim() === '' ? {} : { skills: true, skillFilter: true },
+            steer: (sessionId, { messageId } = {}) => adapter.steerState(String(sessionId), messageId),
+            steerSeen: sessionId => adapter.steerSeen(sessionId),
+            // API key 模式下开头上下文每次请求都由转发接在系统提示里，压缩不会丢；账号模式只在首轮和变更时附。
+            ...isAccount ? {} : { resendAfterCompaction: true },
             hooks: ['turnStart', 'toolBefore', 'toolAfter', 'turnEnd', 'turnSettled'],
             finalDisplay: true,
             quotaGate: {
                 state: () => (adapter.quota.limited() ? 'limited' : 'ok'),
                 codes: [...GATE_CODES],
-                detail: () => quotaDetailOf(adapter.quota.snapshot()),
+                detail: () => ({ ...quotaDetailOf(adapter.quota.snapshot()), label: DRIVER }),
                 // 被唤醒的那一轮被准入拦下时，核心调它：闸门记成 handed-over，不再等那一轮、接着唤醒下一个。
                 handedOver: sessionId => adapter.quota.handedOver(String(sessionId)),
             },
             boundary: { landed: (sessionId, info) => adapter.boundaryLanded(String(sessionId), info) },
             activity: sessionId => adapter.activity(String(sessionId)),
+            queueState: sessionId => adapter.queueState(String(sessionId)),
+            ...capacity.tryReserveForTurn === undefined ? {} : { slotGate: {
+                acquire: (sessionId, options) => capacity.tryReserveForTurn(sessionId, options),
+                enqueue: (sessionId, options) => capacity.enqueueWaiter(sessionId, options),
+                releaseTurn: (sessionId, turn) => capacity.releaseTurn(sessionId, turn),
+            } },
         },
     })
 
-    // 启动后的三件事：核对版本、补报上次重启打断的一轮、看用户那份 agy 有没有新版本（之后每天一次）。
+    // 启动后核对版本、处理重启中断和排队等待项，再每天查一次 agy 更新。
     const startedAt = Date.now()
     let watchTimer
     const watchOnce = async () => {
@@ -382,6 +497,7 @@ export function wire(ctx, config, overrides = {}) {
         } catch (error) {
             report('cli/interrupted-check-failed', { text: `查重启打断的轮时出错（${describeError(error)}）` })
         }
+        await restoreWaiters()
         await watchOnce()
         watchTimer = setInterval(watchOnce, WATCH_INTERVAL_MS)
         watchTimer.unref?.()
@@ -395,6 +511,7 @@ export function wire(ctx, config, overrides = {}) {
             clearInterval(watchTimer)
             registration()
             adapter.close()
+            capacity.close?.()
             domain?.close?.()
         }
     }, 'cli-executor: adapter')

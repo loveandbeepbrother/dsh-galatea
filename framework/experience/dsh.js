@@ -20,6 +20,7 @@ import { BUILTIN_SOURCES, withoutAnnotation } from '../core/classify.js'
 import { describeOp, textOfBlocks } from './parse.js'
 
 const PARTY_LABEL = speaker => `${speaker.name ?? '渠道上的别人'}（${speaker.exit}）`
+const PROVENANCE_PREFIX = 'dsh-source-v1:'
 export const eventTimeOf = event => Number.isFinite(event.data?.source?.arrivedAt) ? event.data.source.arrivedAt : event.time
 
 /** 一条用户消息的角色、类别、对方、关联编号。 */
@@ -36,6 +37,21 @@ export function meaningOf(source) {
         case 'unknown': return { role: 'system', kind: '来处不明', ...link, unknown: true }
         default: return { role: 'system', kind: '来处不明', ...link, legacy: true }
     }
+}
+
+// 复用 entries.turn 保存原轮号和输入出处。关联 link 仍存末条序号，供已有的串联查询使用。
+function turnWithProvenance(turn, source) {
+    if (typeof source?.kind !== 'string') return turn
+    const { kind: sourceKind, speaker } = source
+    const teamSeqs = sourceKind === 'team-message' && Array.isArray(source.teamSeqs)
+        && source.teamSeqs.length > 0 && source.teamSeqs.every(seq => Number.isSafeInteger(seq) && seq > 0)
+        ? source.teamSeqs : undefined
+    return PROVENANCE_PREFIX + JSON.stringify({ turn, sourceKind, speaker, teamSeqs })
+}
+
+/** 旧条目只保存轮号；读取时仍还原原来的值。 */
+export function dshEntryProvenance(turn) {
+    return turn?.startsWith(PROVENANCE_PREFIX) ? JSON.parse(turn.slice(PROVENANCE_PREFIX.length)) : { turn: turn ?? undefined }
 }
 
 /**
@@ -104,7 +120,11 @@ export function createDshParser(sessionId, { replyOf, piecesOf } = {}) {
                     if ((data.role ?? 'user') !== 'user' || BUILTIN_SOURCES[data.source?.kind]?.intent === 'context') break
                     const text = textOfBlocks(withoutAnnotation(data))
                     if (text) {
-                        entries.push({ ...base(event), at: eventTimeOf(event), ...meaningOf(data.source), text })
+                        const entry = base(event)
+                        entries.push({
+                            ...entry, at: eventTimeOf(event), ...meaningOf(data.source), text,
+                            turn: turnWithProvenance(entry.turn, data.source),
+                        })
                     }
                     break
                 }

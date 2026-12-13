@@ -83,6 +83,19 @@ export function redirectText(task, round, feedback, hasNotes = false) {
     ].join('\n')
 }
 
+/** 内存守护暂停后，在原会话接续一轮。 */
+export function resumeText(task, round, feedback, hasNotes = false) {
+    return [
+        `【返修要求】接续任务 ${task.taskId}，第 ${round - 1} 轮被内存守护暂停（系统转交，不是用户发言）`,
+        '',
+        '请根据会话历史和工作区现状接着做。',
+        '',
+        feedback,
+        '',
+        `完成后同样以执行报告回复。${completionText(hasNotes)}`,
+    ].join('\n')
+}
+
 /** 会话最近一个回合是否还没结束。 */
 export function turnOpen(events) {
     let open = null
@@ -139,7 +152,7 @@ const OUTCOME_WORDS = Object.freeze({
  * 发到项目接的群的任务进度：固定的一句话，不经模型；完整回报与验收仍在发起会话。
  * @param task - 任务记录（用 title）。
  * @param round - 这一轮（用 round、report.outcome、report.replyKind）。
- * @param event - `start`、`revise`、`redirect`、`done`、`no-report`、`failed`、`accepted`、`canceled`。
+ * @param event - `start`、`revise`、`redirect`、`resume`、`done`、`no-report`、`failed`、`accepted`、`canceled`。
  * @returns 一句话。
  */
 export function progressText(task, round, event) {
@@ -149,6 +162,7 @@ export function progressText(task, round, event) {
         case 'start': return `【任务】开始做${title}。`
         case 'revise': return `【任务】${title}按验收意见返修（第 ${round.round} 轮）。`
         case 'redirect': return `【任务】${title}要求改了，重新开始（第 ${round.round} 轮）。`
+        case 'resume': return `【任务】${title}在内存守护暂停后接着做（第 ${round.round} 轮）。`
         case 'done': return `【任务】${title}做完了，等中枢验收。`
         case 'no-report': return `【任务】${title}跑完了，但没交出报告，中枢会看。`
         case 'failed': {

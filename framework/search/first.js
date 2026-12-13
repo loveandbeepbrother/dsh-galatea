@@ -20,8 +20,11 @@
  * @module @loveandbeepbrother/dsh-galatea/search/first
  */
 
-/** 默认的提示：两句是实验里写定的，中间那句是后来加的（要说某件事没有之前，把这句话本身也搜一次）。 */
 import { describeError } from '../executor/errors.js'
+
+export const SEARCH_FIRST_ID = 'search-first'
+
+/** 默认的提示：两句是实验里写定的，中间那句是后来加的（要说某件事没有之前，把这句话本身也搜一次）。 */
 export const DEFAULT_HINT = '（DSH 提示，不是用户发言：回答这条消息之前，先写 1 到 3 个搜索词，用 assistant_search 各查一次，再回答。'
     + '如果要说某件事还没做、没定过、不存在，把这句话本身也搜一次。查到的东西用不用由你判断。\n'
     + '搜到的都是旧记录，每条都带着日期。它们说的状态可能已经变了：写进回复之前，先确认它在当前上下文里仍然成立；'
@@ -97,15 +100,25 @@ export function recentText(events, { original, rounds = 5, turn } = {}) {
 
 /** 自启动以来判了几次、附了几次（所有会话共用一份；Watchdog 看钩子在不在跑用）。 */
 export function createStats({ enabled = true, now = Date.now } = {}) {
-    const stats = { enabled, since: now(), judged: 0, triggered: 0, lastJudgedAt: null, lastTriggeredAt: null }
+    const stats = {
+        enabled, since: now(), judged: 0, triggered: 0, lastJudgedAt: null, lastTriggeredAt: null,
+        failed: 0, consecutiveFailed: 0, lastFailedAt: null, lastError: null,
+    }
     return {
         record({ triggered }) {
             stats.judged += 1
+            stats.consecutiveFailed = 0
             stats.lastJudgedAt = now()
             if (triggered) {
                 stats.triggered += 1
                 stats.lastTriggeredAt = now()
             }
+        },
+        recordFailure(error) {
+            stats.failed += 1
+            stats.consecutiveFailed += 1
+            stats.lastFailedAt = now()
+            stats.lastError = describeError(error)
         },
         stats: () => ({ ...stats }),
     }
@@ -129,13 +142,14 @@ export function createSearchFirst({ isHub, readEvents, original, resolve, gate, 
     let judged
     let reported = false
     /** 执行方在本轮开始或插话时交来的轮号和消息，不从日志回补本轮输入。 */
-    return async function searchFirst({ turn, messages } = {}) {
+    return async function searchFirst({ turn, messages, signal } = {}) {
         if (!isHub() || turn === undefined || turn === null || turn === judged || !Array.isArray(messages)) return undefined
         const asked = messages.filter(message => isEligibleInput(message, resolve))
             .map(message => ({ text: textOf(original(message)), fromOwner: resolve(message).speaker.kind === 'user' }))
         if (asked.length === 0) return undefined
         judged = turn
         const rules = await gate()
+        if (signal?.aborted) return undefined
         let recentTerms
         for (const input of asked) {
             let novelty
@@ -150,10 +164,12 @@ export function createSearchFirst({ isHub, readEvents, original, resolve, gate, 
                 }
             }
             if (rules.passes({ ...input, novelty })) {
+                if (signal?.aborted) return undefined
                 onJudged({ triggered: true })
                 return hint
             }
         }
+        if (signal?.aborted) return undefined
         onJudged({ triggered: false })
         return undefined
     }

@@ -30,6 +30,7 @@
  * @module @loveandbeepbrother/dsh-galatea/reflection
  */
 
+import { openStorageDomain, sqliteDomainPath } from '../core/open-storage-domain.js'
 import { describeError } from '../executor/errors.js'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -39,11 +40,12 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
-import { STARTER_TEMPLATE, TIDY_TEMPLATE, clampMinutes, factsText, turnOutcome } from './rhythm.js'
+import { STARTER_TEMPLATE, TIDY_TEMPLATE, clampMinutes, factsText, ownTimeFactsText, turnOutcome } from './rhythm.js'
 
 export const name = 'mind-framework-reflection'
 export const inject = ['core', 'storageDomain', 'agents', 'sessionQuery']
 export const REFLECTION_SOURCE = 'reflection'
+export const OWN_TIME_SOURCE = 'own-time'
 export const CONTACT_SOURCE = 'contact'
 export const TIDY_SOURCE = 'handoff-tidy'
 export const CONTACT_SEGMENT = 'contact-pending'
@@ -54,6 +56,7 @@ const UNHANDLED_TEXT_CHARS = 200
 const HISTORY_RUNS = 5
 /** 每次醒来开新对话时交的文档：任务在随后的那条消息里。 */
 const FRESH_BACKGROUND_TEXT = '这个会话专门做后台思考：每次醒来开一段新对话，接续靠模板、便签和任务开头的事实段，任务在下一条消息里。\n'
+const FRESH_OWN_TIME_TEXT = '这是你自己的时间：每次醒来开一段新对话，接续靠书桌和开头给你的事实，提示在下一条消息里。\n'
 
 const runningSchema = z.object({
     messageId: z.string(),
@@ -73,6 +76,7 @@ export const reflectionDomainSpec = defineDomain({
                 last: z.object({ at: z.number(), outcome: z.string(), summary: z.string() }).strict().nullable(),
                 /** 最近几次的结果（新的在前，含 `last`），交给事实段：新对话里看得出“连着几次”。 */
                 history: z.array(z.object({ at: z.number(), outcome: z.string(), summary: z.string() }).strict()).optional(),
+                proactiveSends: z.array(z.number()).optional(),
             }).strict(),
         },
         contact: { valueSchema: z.object({ enabled: z.boolean(), updatedAt: z.number() }).strict() },
@@ -89,7 +93,22 @@ export const reflectionDomainSpec = defineDomain({
     },
 })
 
+const OwnTimeConfig = Schema.object({
+    enabled: Schema.boolean().default(false).description('是否启用「自己的时间」定时会话'),
+    provider: Schema.string().default('').description('新建会话时用的模型提供方；空就跟随中枢或默认模型'),
+    model: Schema.string().default('').description('新建会话时用的模型'),
+    effort: Schema.string().default('').description('推理强度档位（low/medium/high/xhigh）；空就跟随中枢'),
+    sessionTitle: Schema.string().default('助手·自己的时间'),
+    templateFile: Schema.string().default('自己的时间.md').description('模板路径（相对内容库）'),
+    firstDelayMinutes: Schema.natural().default(60),
+    minMinutes: Schema.natural().default(180),
+    defaultMinutes: Schema.natural().default(300),
+    maxMinutes: Schema.natural().default(480),
+    lostAfterMinutes: Schema.natural().default(180),
+}).default({})
+
 export const Config = Schema.object({
+    ownTime: OwnTimeConfig,
     provider: Schema.string().default('').description('新建后台思考会话时用的模型提供方；空就不选，用 DSH 设的默认模型'),
     model: Schema.string().default(''),
     sessionTitle: Schema.string().default('后台思考'),
@@ -132,7 +151,7 @@ export function continuesLast(last, history) {
 export async function apply(ctx, config, deps = {}) {
     const core = ctx.core
     const now = deps.now ?? Date.now
-    const domain = await ctx.storageDomain.open(reflectionDomainSpec)
+    const domain = await openStorageDomain(ctx, reflectionDomainSpec, sqliteDomainPath(ctx, reflectionDomainSpec))
     let closed = false
     ctx.effect(() => () => {
         closed = true
@@ -158,16 +177,54 @@ export async function apply(ctx, config, deps = {}) {
         maxMinutes: config.maxMinutes, lostAfterMinutes: config.lostAfterMinutes,
     })
     const range = { min: config.minMinutes, max: config.maxMinutes }
+    const ownTime = OwnTimeConfig(config.ownTime ?? {})
+    ctx.inject(['ruleReview'], sub => {
+        sub.effect(() => sub.ruleReview.registerRules('reflection-templates', () => [
+            { id: 'reflection-template', paths: [config.templateFile],
+                audience: '后台思考会话每次唤醒开新对话时作为任务模板加载；约束后台思考的范围与行为。' },
+            { id: 'reflection-own-time-template', paths: [ownTime.templateFile],
+                audience: '「自己的时间」定时独立会话每次唤醒开新对话时作为模板加载；约束该会话的节奏与边界。' },
+            { id: 'reflection-tidy-template', paths: [config.tidyTemplateFile],
+                audience: '交接整理会话每次主动交接开新对话时作为方法模板加载；约束整理和沉淀规则。' },
+        ].filter(rule => rule.paths[0])), 'mind-framework-reflection: rule-review templates')
+    })
+    const ownRange = { min: ownTime.minMinutes, max: ownTime.maxMinutes }
+    const ownDate = new Intl.DateTimeFormat('sv-SE', { timeZone: core.timezone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    const ownSessionId = () => core.sessions.withRole('own-time')[0] ?? null
+    const ownState = () => table('state').get('own-time') ?? { nextAt: started + minutes(ownTime.firstDelayMinutes), running: null, last: null }
+
+    ctx.effect(() => core.effort.declare(async sessionId => {
+        if (core.sessions.roleOf(String(sessionId)) !== 'own-time') return undefined
+        const hub = core.sessions.hub()
+        return ownTime.effort || (hub ? await core.effort.of(hub) : 'xhigh')
+    }), 'mind-framework-reflection: own-time effort')
 
     const state = () => table('state').get('state') ?? { nextAt: started + minutes(config.firstDelayMinutes), running: null, last: null }
     /** 写状态；`last` 换了一次就记进最近几次（`HISTORY_RUNS` 条），别处只写 nextAt/running/last 也不会丢掉历史。 */
-    const saveState = (value) => {
-        const current = table('state').get('state')
+    const saveState = (value, key = 'state') => {
+        const current = table('state').get(key)
         const kept = current?.history ?? (current?.last ? [current.last] : [])
         const history = value.last !== null && value.last !== undefined && value.last.at !== current?.last?.at
             ? [value.last, ...kept].slice(0, HISTORY_RUNS)
             : kept
-        return table('state').put('state', { ...value, ...history.length > 0 ? { history } : {} })
+        return table('state').put(key, { ...value, ...history.length > 0 ? { history } : {} })
+    }
+    const saveOwnState = value => {
+        const cutoff = now() - minutes(72 * 60)
+        const sorted = [...(value.proactiveSends ?? [])].filter(Number.isFinite).sort((a, b) => a - b)
+        const recent = sorted.filter(at => at >= cutoff)
+        const proactiveSends = recent.length > 0 ? recent : sorted.slice(-1)
+        return saveState({ ...value, proactiveSends }, 'own-time')
+    }
+    const todaySends = (current, at) => {
+        const today = ownDate.format(at)
+        return (current.proactiveSends ?? []).filter(sentAt => ownDate.format(sentAt) === today).sort((a, b) => a - b)
+    }
+    let ownChain = Promise.resolve()
+    const serialOwn = job => {
+        const next = ownChain.then(job)
+        ownChain = next.catch(() => {})
+        return next
     }
     const contactSettings = () => table('contact').get('settings') ?? { enabled: false, updatedAt: 0 }
     const messages = () => [...table('messages').entries()]
@@ -362,6 +419,148 @@ export async function apply(ctx, config, deps = {}) {
             return finish(config.defaultMinutes, 'completed', '')
         }
         return finish(config.minMinutes, result.outcome, '')
+    }
+
+    /* ------------------------------------------------------------------ 自己的时间 */
+
+    async function ensureOwnTime() {
+        const existing = ownSessionId()
+        if (existing !== null) return existing
+        const hub = core.sessions.hub()
+        const controller = ctx.get('sessionController')
+        if (hub === null || controller === undefined) throw new Error('需要中枢会话和 sessionController 才能创建自己的时间会话')
+        const hubAgent = ctx.agents.get(SessionId(hub))
+        const cwd = hubAgent?.session?.header?.cwd
+        const created = await controller.create({ ...cwd === undefined ? {} : { cwd } })
+        const sessionId = String(created?.sessionId ?? created?.session?.id ?? created?.id)
+        await core.sessions.assign(sessionId, 'own-time', { by: SPEAKER })
+        const hubCurrent = hubAgent?.model?.current?.()
+        const selection = ownTime.provider !== ''
+            ? { provider: ownTime.provider, model: ownTime.model }
+            : hubCurrent ? { provider: hubCurrent.provider, model: hubCurrent.model } : null
+        if (selection) {
+            const reasoningEffort = typeof core.effort?.pick === 'function'
+                ? await core.effort.pick(sessionId, selection).catch(() => undefined)
+                : undefined
+            ;(await resolveAgent(sessionId)).model?.select?.({
+                ...selection,
+                ...reasoningEffort === undefined ? {} : { reasoningEffort },
+            })
+        }
+        try {
+            await controller.rename?.({ sessionId, title: ownTime.sessionTitle })
+        } catch (error) {
+            reportOnce('reflection/own-time-rename-failed', sessionId, { sessionId, text: `自己的时间会话没能起名（${describeError(error)}），照样用` })
+        }
+        return sessionId
+    }
+
+    async function ownTimeTemplate() {
+        const read = await core.content.read(ownTime.templateFile).catch(() => null)
+        if (read !== null && read.text.trim() !== '') return read.text.trim()
+        reportOnce('reflection/own-time-template-missing', ownTime.templateFile, { text: `自己的时间模板 ${ownTime.templateFile} 不在用户内容目录里，用的是框架自带的起步模板` })
+        return '这是你可以自由安排的一段时间。可以接着做自己的事，或留下一点记录。'
+    }
+
+    /** 上一次本会话主动给他发私聊之后，他在主会话里紧接着回复的原话（最多摘前 2 条）。 */
+    async function hubRepliesAfterLastSend(hub, lastSendAt) {
+        if (hub === null || lastSendAt === null) return null
+        const events = await readEvents(hub)
+        const replies = []
+        for (const event of events) {
+            if (event?.type !== 'user/message' || !(event.time > lastSendAt)) continue
+            const data = event.data
+            if (data?.source?.intent === 'context') continue
+            if (core.provenance.resolve?.(data)?.speaker?.kind !== 'user') continue
+            const blocks = typeof core.provenance.original === 'function' ? core.provenance.original(data) : (Array.isArray(data?.content) ? data.content : [])
+            const text = blocks.filter(block => block?.type === 'text').map(block => block.text).join(' ').replace(/\s+/g, ' ').trim()
+            const excerpt = text === '' ? '（发了图片或附件）' : Array.from(text).slice(0, 100).join('')
+            replies.push(excerpt)
+        }
+        return { items: replies.slice(0, 2), more: Math.max(0, replies.length - 2) }
+    }
+
+    async function startOwnTime() {
+        const sessionId = await ensureOwnTime()
+        const current = ownState()
+        const hub = core.sessions.hub()
+        const hubUser = hub === null ? null : (await core.provenance.latestFromUser(hub)).own?.time ?? null
+        const hubRunning = hub !== null && ctx.agents.get(SessionId(hub))?.status === 'running'
+        const sortedSends = [...(current.proactiveSends ?? [])].filter(Number.isFinite).sort((a, b) => a - b)
+        const lastSendAt = sortedSends.length > 0 ? sortedSends.at(-1) : null
+        const repliesAfterLastSend = await hubRepliesAfterLastSend(hub, lastSendAt)
+        const continued = continuesLast(current.last, current.history ?? [])
+        const at = now()
+        const facts = ownTimeFactsText({
+            now: at, last: current.last, continued, history: current.history, hubUser, hubRunning,
+            todaySends: todaySends(current, at), lastSendAt, repliesAfterLastSend, range: ownRange, timezone: core.timezone,
+        })
+        const text = `${facts}\n\n${await ownTimeTemplate()}`
+        if (current.last !== null && !continued) {
+            try {
+                await freshConversation(sessionId, FRESH_OWN_TIME_TEXT, dshHomePath('galatea', 'own-time-session.md'))
+            } catch (error) {
+                core.report('reflection/own-time-fresh-failed', { sessionId, text: `自己的时间没能开新对话（${describeError(error)}），照旧投进原来的对话`, data: { subject: sessionId } })
+            }
+        }
+        if (core.drain.active) return { started: false, reason: 'DRAINING' }
+        const messageId = `own-time-${now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+        await saveOwnState({ ...ownState(), running: { messageId, startedAt: now(), yielding: false, declared: null } })
+        const result = await core.deliver(sessionId, {
+            key: messageId, id: messageId, text,
+            source: { kind: OWN_TIME_SOURCE, intent: 'prompt', key: messageId },
+            speaker: SPEAKER,
+            reply: { to: 'none' },
+        })
+        if (result.status === 'unavailable') {
+            await saveOwnState({ ...ownState(), running: null, nextAt: now() + minutes(ownTime.minMinutes) })
+            core.report('reflection/own-time-deliver-failed', { sessionId, text: `自己的时间没能开始：${result.reason}` })
+            return { started: false, reason: result.reason }
+        }
+        return { started: true, sessionId, messageId }
+    }
+
+    async function collectOwnTime(sessionId) {
+        const current = ownState()
+        const running = current.running
+        if (running === null) return
+        const agent = ctx.agents.get(SessionId(sessionId))
+        if (agent?.status === 'running') return
+        const events = await readEvents(sessionId)
+        const result = turnOutcome(events, running.messageId)
+        const at = now()
+        const finish = (delay, outcome, summary = '') => saveOwnState({
+            ...current, nextAt: at + minutes(delay), running: null, last: { at, outcome, summary },
+        })
+        if (!result.found || !result.ended) {
+            const waiting = agent?.inbox?.nextTurn?.some(message => String(message.id) === running.messageId)
+                || agent?.inbox?.nextStep?.some(message => String(message.id) === running.messageId)
+            if (!result.found && !waiting && agent !== undefined && !core.drain.active) return finish(0, 'interrupted')
+            if (at - running.startedAt > minutes(ownTime.lostAfterMinutes)) {
+                core.report('reflection/own-time-lost', { sessionId, text: `自己的时间 ${running.messageId} 过了 ${ownTime.lostAfterMinutes} 分钟还没有结果，当作丢失，重新安排` })
+                return finish(0, 'lost')
+            }
+            return
+        }
+        if (result.outcome !== 'completed') return finish(ownTime.minMinutes, result.outcome)
+        if (running.declared !== null) return finish(clampMinutes(running.declared.nextMinutes, ownRange), 'completed', running.declared.summary)
+        reportOnce('reflection/own-time-no-done', running.messageId, { sessionId, text: '自己的时间结束时没有调 assistant_own_time_done，按默认间隔' })
+        const reply = await core.replyOf(sessionId, result.turn, events)
+        const summary = reply.kind === 'reply' ? Array.from(reply.text).slice(0, 300).join('') : ''
+        return finish(ownTime.defaultMinutes, 'completed', summary)
+    }
+
+    async function tickOwnTime() {
+        if (closed) return
+        const current = ownState()
+        const sessionId = ownSessionId()
+        if (current.running !== null) {
+            if (sessionId !== null) await collectOwnTime(sessionId)
+            return
+        }
+        if (now() < current.nextAt || core.drain.active) return
+        const quota = sessionId === null ? 'unknown' : await core.quota.state(sessionId)
+        if (quota !== 'limited') await startOwnTime()
     }
 
     /* ------------------------------------------------------------------ 交接整理 */
@@ -622,14 +821,23 @@ export async function apply(ctx, config, deps = {}) {
             if (event?.type === 'turn/end') setTimeout(() => serial(() => collect(sessionId)).catch(() => {}), 200).unref?.()
             return
         }
+        if (ownTime.enabled && event?.type === 'turn/end' && sessionId === ownSessionId() && ownState().running !== null) {
+            setTimeout(() => serialOwn(() => collectOwnTime(sessionId)).catch(() => {}), 200).unref?.()
+        }
     }, { global: true })
 
     ctx.effect(() => core.provenance.onUserSpoke(({ at }) => {
         if (now() - at <= minutes(config.quietMinutes)) return serial(yieldNow).catch(() => {})
     }), 'mind-framework-reflection: user spoke')
 
+    const tickBoth = () => {
+        const background = serial(tick)
+        if (!ownTime.enabled) return background
+        const own = serialOwn(tickOwnTime).catch(error => reportOnce('reflection/own-time-tick-failed', String(error?.message ?? error), { text: `自己的时间检查出错（${describeError(error)}）` }))
+        return Promise.all([background, own]).then(() => undefined)
+    }
     const timer = setInterval(() => {
-        serial(tick).catch(error => reportOnce('reflection/tick-failed', String(error?.message ?? error), { text: `后台思考的检查出错（${describeError(error)}）` }))
+        tickBoth().catch(error => reportOnce('reflection/tick-failed', String(error?.message ?? error), { text: `后台思考的检查出错（${describeError(error)}）` }))
     }, config.tickSeconds * 1000)
     timer.unref?.()
     ctx.effect(() => () => clearInterval(timer), 'mind-framework-reflection: timer')
@@ -644,7 +852,22 @@ export async function apply(ctx, config, deps = {}) {
         },
         contribute,
         policy,
-        tick: () => serial(tick),
+        tick: tickBoth,
+        recordOwnTimeSend: (at = now()) => serialOwn(() => {
+            const current = ownState()
+            return saveOwnState({ ...current, proactiveSends: [...(current.proactiveSends ?? []), at] })
+        }),
+        ownTimeStatus: () => {
+            const current = ownState()
+            return { enabled: ownTime.enabled, sessionId: ownSessionId(), nextAt: current.nextAt, running: current.running, last: current.last, todaySends: todaySends(current, now()) }
+        },
+        triggerOwnTime: () => serialOwn(async () => {
+            if (!ownTime.enabled) return { started: false, reason: 'DISABLED' }
+            const { running } = ownState()
+            if (running !== null) return { started: false, reason: 'ALREADY_RUNNING', running }
+            if (core.drain.active) return { started: false, reason: 'DRAINING' }
+            return startOwnTime()
+        }),
     })
 
     /* ------------------------------------------------------------------ 主动联系 */
@@ -749,6 +972,7 @@ export async function apply(ctx, config, deps = {}) {
     })
 
     ctx.effect(() => core.declareSource(REFLECTION_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-reflection: reflection source')
+    ctx.effect(() => core.declareSource(OWN_TIME_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-reflection: own-time source')
     ctx.effect(() => core.declareSource(TIDY_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-reflection: tidy source')
     ctx.effect(() => core.declareSource(CONTACT_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'mind-framework-reflection: contact source')
 
@@ -775,6 +999,21 @@ export async function apply(ctx, config, deps = {}) {
             return { recorded: true, nextMinutes, note: '这一轮正常结束时作数' }
         }),
     }, { effect: 'write', allow: role('background') })
+    tool({
+        name: 'assistant_own_time_done',
+        description: 'Finish this own-time turn: say in one or two sentences what you did and set when to return. Counts only if the turn completes normally.',
+        parameters: {
+            summary: { type: 'string', required: true, description: 'What this turn did.' },
+            nextMinutes: { type: 'number', required: true, description: `Minutes until the next own-time turn, ${ownRange.min}-${ownRange.max}.` },
+        },
+        execute: args => serialOwn(async () => {
+            const current = ownState()
+            if (current.running === null) return { recorded: false, reason: '现在没有进行中的自己的时间' }
+            const nextMinutes = clampMinutes(args.nextMinutes, ownRange)
+            await saveOwnState({ ...current, running: { ...current.running, declared: { nextMinutes, summary: args.summary.trim() } } })
+            return { recorded: true, nextMinutes, note: '这一轮正常结束时作数' }
+        }),
+    }, { effect: 'write', allow: role('own-time') })
     tool({
         name: 'assistant_tidy_done',
         description: 'Finish this handoff tidy: say in one or two sentences what you changed, and what the handoff document gained or the hub should know.',

@@ -24,7 +24,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { clockSecondsText, parseTimeText, timeFields } from '../core/time.js'
 import { cosine } from '../embedder/index.js'
 import { openStore } from './store.js'
-import { DEFAULT_HINT, DEFAULT_WORDS, createGate, createSearchFirst, createStats, isEligibleInput, parseWords } from './first.js'
+import { DEFAULT_HINT, DEFAULT_WORDS, SEARCH_FIRST_ID, createGate, createSearchFirst, createStats, isEligibleInput, parseWords } from './first.js'
 import { DEFAULT_CHECK_HINT, DEFAULT_CHECK_WORDS, REPLY_CHECK_ID, checkWords, createCheckStats, inputSource, midTurnSends, summarize } from './check.js'
 import { matchAny, queryTerms, stripSecrets, tokenize } from './tokens.js'
 
@@ -112,6 +112,7 @@ export const Config = Schema.object({
     embedTimeoutMs: Schema.natural().default(5_000).description('查询向量最多等多久'),
     searchFirst: Schema.object({
         roles: Schema.array(Schema.string()).default(['hub']).description('启用先搜再答的会话角色'),
+        timeoutMs: Schema.natural().default(6_000).description('单次判定最多等多久（毫秒），小于核心钩子超时以便及时报错并兜底；0 不另设超时'),
         enabled: Schema.boolean().default(true).description('中枢的一轮里有该查的输入时，附一段提示要它先用 assistant_search 查再答（见 first.js；登记在框架核心 core.hooks 的 turnStart，调了它的执行方上生效）'),
         wordsFile: Schema.string().default('search-first-words.md').description('问题类型词的文件（相对内容库，一行一个，# 开头是注释）；模型能改，下一轮生效。没有这个文件时用 words'),
         words: Schema.array(Schema.string()).default([...DEFAULT_WORDS]).description('默认的问题类型词（中文，来自我们自己的数据；别的语言自己配）'),
@@ -437,7 +438,7 @@ export async function apply(ctx, config, deps = {}) {
 
     /** 这个调用方在各来源看得到的范围：`null` 是全部，否则是范围列表。 */
     async function scopesFor(who) {
-        const seesAll = who?.kind === 'external' || (who?.kind === 'session' && ['hub', 'background', 'tidy'].includes(who.role))
+        const seesAll = who?.kind === 'external' || (who?.kind === 'session' && ['hub', 'background', 'tidy', 'duty'].includes(who.role))
         const threads = ctx.get('experience')?.visibleThreads?.(who)
         const threadScopes = threads === undefined || threads === null ? (seesAll ? null : []) : threads.map(thread => `thread:${thread}`)
         const projectDirectory = who?.kind === 'session' ? core.sessions.projectOf(who.sessionId)?.path : undefined
@@ -512,6 +513,7 @@ export async function apply(ctx, config, deps = {}) {
      * @returns `{ query, groups: [{ source, label, items }], searched, note? }`。
      */
     async function search(text, { who, sources = SOURCES, perSource = config.perSource, favorites = false } = {}) {
+        who = ctx.get('ruleReview')?.readerOf(who?.sessionId) ?? who
         const query = String(text ?? '').trim()
         if (query === '') throw new Error('query 不能为空')
         // 只看收藏：收藏的是经历，别的来源不查；关键词一路在 SQL 里按编号筛，语义一路逐条筛。
@@ -610,11 +612,12 @@ export async function apply(ctx, config, deps = {}) {
 
     const first = config.searchFirst
     const firstStats = createStats({ enabled: first.enabled })
+    let firstFailureOpen = false
     ctx.provide('searchFirst', { stats: firstStats.stats, isEligibleInput: message => isEligibleInput(message, core.provenance.resolve) })
     let gateCache = { hash: undefined, gate: null }
     /** 现在的门控：词表文件改了就换（模型能改，下一轮生效）。 */
     async function currentGate() {
-        const stored = await core.content.read(first.wordsFile).catch(() => null)
+        const stored = await core.content.read(first.wordsFile)
         const hash = stored?.hash ?? null
         if (gateCache.gate === null || gateCache.hash !== hash) {
             const words = stored === null ? first.words : parseWords(stored.text)
@@ -646,6 +649,19 @@ export async function apply(ctx, config, deps = {}) {
             + `看一眼词表 ${first.wordsFile}（内容库里；没有这个文件时用的是配置里的默认词表，要改就照它建一份）要不要更新：常被问到、却没触发的说法加进去，触发了却多半用不上的去掉。改完下一轮生效；不改也行。`)
     }
     if (first.enabled) {
+        function shouldFallback(input) {
+            try {
+                if (!first.roles.includes(core.sessions.roleOf(input.sessionId))) return false
+            } catch {
+                return false
+            }
+            if (!Array.isArray(input.messages) || input.messages.length === 0) return false
+            try {
+                return input.messages.some(message => isEligibleInput(message, core.provenance.resolve))
+            } catch {
+                return true
+            }
+        }
         /** 每个会话一个判定（闭包里记着判到哪一轮）：按需建，建了复用。 */
         const firsts = new Map()
         const searchFirstOf = (sessionId) => {
@@ -674,14 +690,38 @@ export async function apply(ctx, config, deps = {}) {
         core.hooks.on('turnStart', async (input) => {
             // 执行方自己开的一轮（后台任务结束的通知）不判；子代理的轮核心不触发这个时机。
             if (input.origin === 'self') return undefined
+            const judgedBefore = firstStats.stats().judged
+            const controller = new AbortController()
+            let timer
             try {
-                const hint = await searchFirstOf(input.sessionId)({ turn: input.turn, messages: input.messages })
+                const attempt = searchFirstOf(input.sessionId)({ turn: input.turn, messages: input.messages, signal: controller.signal })
+                attempt.catch(() => {})
+                const hint = await (first.timeoutMs > 0 ? Promise.race([attempt, new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        controller.abort()
+                        reject(Object.assign(new Error(`超过 ${first.timeoutMs} 毫秒未完成`), { timeout: true }))
+                    }, first.timeoutMs)
+                    timer.unref?.()
+                })]) : attempt)
+                if (firstFailureOpen && firstStats.stats().judged > judgedBefore) {
+                    firstFailureOpen = false
+                    core.report('search-first/failed', { text: '先搜再答判定已恢复正常', data: { subject: SEARCH_FIRST_ID, resolved: true } })
+                }
                 return hint === undefined ? undefined : { context: hint }
             } catch (error) {
-                reportOnce('search-first/failed', String(error?.message ?? error), `先搜再答的判定出错，这一轮没附提示（${describeError(error)}）`)
-                return undefined
+                firstStats.recordFailure(error)
+                const fallback = shouldFallback(input)
+                firstFailureOpen = true
+                core.report('search-first/failed', {
+                    sessionId: input.sessionId,
+                    text: fallback ? `先搜再答判定失败，本轮已按附提示兜底（${describeError(error)}）` : `先搜再答判定失败（${describeError(error)}）`,
+                    data: { subject: SEARCH_FIRST_ID },
+                })
+                return fallback ? { context: first.hint } : undefined
+            } finally {
+                clearTimeout(timer)
             }
-        })
+        }, { id: SEARCH_FIRST_ID })
     }
 
     /* ------------------------------------------------------------------ 回复前核对断言 */

@@ -30,7 +30,8 @@ import Schema from '@deepseek-ai/schemastery'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
-import { callerLabel } from '../core/content.js'
+import { assertNoControlChars, callerLabel } from '../core/content.js'
+import { readSizeLimitDirectory } from '../core/size-limits.js'
 import { agoText, clockText } from '../core/time.js'
 import { applyEdits, describeEditError } from '../core/text-edits.js'
 import { cosine, decodeVector, encodeVector } from '../embedder/index.js'
@@ -46,11 +47,11 @@ const WRITES = Object.freeze([INDEX_SEGMENT])
 
 /** 中枢那一本。 */
 export const HUB_BOOK = 'hub'
+const DUTY_BOOK = 'duty'
 
 export const Config = Schema.object({
     memoriesDirectory: Schema.string().default('memories').description('具体记忆的目录（相对内容库）'),
     notesDirectory: Schema.string().default('notes').description('便签的目录（相对内容库），一个会话一本'),
-    notesMaxChars: Schema.natural().default(8000).description('便签的篇幅上限（字），超了照样写、返回值里写明，并交给后台思考整理；0 不限'),
     projectNotesChars: Schema.natural().default(6000).description('项目会话开头所带本项目便签正文的篇幅上限（Unicode 字符），超出时截断并提示检索'),
     indexChars: Schema.natural().default(4000).description('记忆目录的篇幅上限（字）'),
     keywordWeight: Schema.number().default(0.3).description('检索时关键词命中率的权重'),
@@ -92,6 +93,8 @@ export function memoryAccess(who, project, team = null) {
     }
     switch (who.role) {
         case 'hub': return { readAll: true, readable: () => true, writable: scope => scope === 'global' || /^workspace:\S+$/.test(scope) }
+        case 'duty': return { readAll: true, readable: () => true, writable: () => false }
+        case 'own-time': return { readAll: false, readable: scope => scope === 'global', writable: scope => scope === 'global' }
         case 'background':
         case 'tidy': return { readAll: true, readable: () => true, writable: scope => scope === 'global' }
         default: return ownOnly
@@ -172,7 +175,8 @@ export async function apply(ctx, config) {
 
     /* ------------------------------------------------------------------ 权限 */
 
-    const projectOfCaller = who => (who?.kind === 'session' ? core.sessions.projectOf(who.sessionId) : null)
+    const readerOf = who => ctx.get('ruleReview')?.readerOf(who?.sessionId) ?? who
+    const projectOfCaller = who => (who?.kind === 'session' && who.role !== 'own-time' ? core.sessions.projectOf(who.sessionId) : null)
     const accessOf = who => memoryAccess(who, projectOfCaller(who), who?.kind === 'session' && who.role === 'team' ? core.sessions.teamOf(who.sessionId) : null)
 
     function titleOfProject(id) {
@@ -223,7 +227,16 @@ export async function apply(ctx, config) {
 
     /* ------------------------------------------------------------------ 服务 */
 
+    function sizeHint(categoryId, text, label) {
+        const { exceeded, chars, maxChars, guidance } = core.sizeLimits.checkText(categoryId, text)
+        if (exceeded) return `${label} 已 ${chars} 字，超出上限 ${maxChars} 字；已照样写入。${guidance}`
+    }
+
     async function write(args, who) {
+        assertNoControlChars(args.title)
+        assertNoControlChars(args.summary)
+        assertNoControlChars(args.body)
+        if (Array.isArray(args.edits)) for (const edit of args.edits) assertNoControlChars(edit?.new)
         await load()
         const existing = args.id === undefined || args.id === null || args.id === '' ? undefined : requireVisible(String(args.id), who)
         const hasEdits = args.edits !== undefined && args.edits !== null
@@ -272,6 +285,7 @@ export async function apply(ctx, config) {
             title, summary, scope, project, created: existing?.created ?? now, updated: now,
             sources: sources.length > 0 ? sources : [callerLabel(who)], body,
         })
+        const sizeNote = sizeHint('memory.entry', text, `记忆 ${id}`)
         const written = await core.content.write([{ path: pathOf(id), text, baseHash: existing?.hash ?? null }], { message: `${existing === undefined ? '新增' : '修改'}记忆：${title}`, by: who })
         ctx.get('search')?.touch?.('memory')
         const memories = await load()
@@ -285,12 +299,13 @@ export async function apply(ctx, config) {
                 note = `向量没算出来（${describeError(error)}），下次检索时再算`
             }
         }
-        return { id, hash: written.hashes[pathOf(id)] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
+        note = [sizeNote, note].filter(Boolean).join('\n')
+        return { id, hash: written.hashes[pathOf(id)] ?? null, commit: written.commit ?? null, ...note === '' ? {} : { note } }
     }
 
     async function read(id, who) {
         await load()
-        const memory = requireVisible(String(id), who)
+        const memory = requireVisible(String(id), readerOf(who))
         const { ok: _ok, ...rest } = memory
         return rest
     }
@@ -312,7 +327,7 @@ export async function apply(ctx, config) {
         const words = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean)
         if (words.length === 0) throw new MemoryError('query 不能为空')
         const count = Math.min(Math.max(Math.trunc(Number(limit) || 10), 1), 30)
-        const access = accessOf(who)
+        const access = accessOf(readerOf(who))
         const candidates = [...(await load()).values()].filter(memory => access.readable(memory.scope ?? 'global'))
         let similarity = new Map()
         let note
@@ -374,6 +389,7 @@ export async function apply(ctx, config) {
 
     /** 这个调用方看得到的范围；`null` 是全部。 */
     async function scopesFor(who) {
+        who = readerOf(who)
         const access = accessOf(who)
         if (who?.kind === 'session' && who.role === 'team') {
             const team = core.sessions.teamOf(who.sessionId)
@@ -386,7 +402,7 @@ export async function apply(ctx, config) {
 
     /** 向量最近的记忆编号（检索底座的向量一路）。 */
     async function nearest(target, { who, limit = 15 } = {}) {
-        const access = accessOf(who)
+        const access = accessOf(readerOf(who))
         const embedder = ctx.get('embedder')
         const model = embedder === undefined ? null : vectorModel(embedder)
         const scored = []
@@ -406,19 +422,23 @@ export async function apply(ctx, config) {
 
     const pathOfBook = book => `${config.notesDirectory}/${book}.md`
     const projectBook = projectId => encodeURIComponent(`project-${projectId}`)
-    const readsEveryBook = who => who?.kind !== 'session' || who.role === 'hub' || who.role === 'background' || who.role === 'tidy'
+    const teamBook = (team, member) => encodeURIComponent(`team-${team}-${member}`)
+    const allowNotes = who => who?.kind !== 'session' || who.role !== 'own-time'
+    const readsEveryBook = who => who?.kind !== 'session' || ['hub', 'background', 'tidy', 'duty'].includes(who.role)
     /** 调用方自己的那本。不是某个会话调的（外部调用方、程序）算中枢那本。 */
     function ownBook(who) {
+        if (!allowNotes(who)) throw new NotesError('INVALID_ARGUMENT', '自己的时间会话不使用便签')
+        if (who?.kind === 'session' && who.role === 'duty') return DUTY_BOOK
         if (readsEveryBook(who)) return HUB_BOOK
         if (who.role === 'team') {
             const team = core.sessions.teamOf(who.sessionId)
             if (team === null) throw new NotesError('INVALID_ARGUMENT', '这个 team 会话没有登记所属的 team，用不了便签')
-            return encodeURIComponent(`team-${team.team}-${team.member}`)
+            return teamBook(team.team, team.member)
         }
         const project = core.sessions.projectOf(who.sessionId)
         return project === null ? encodeURIComponent(`session-${who.sessionId}`) : projectBook(project.id)
     }
-    /** 这次要看的本子：不写就是自己的；只有中枢、后台思考、外部调用方能看别的本子。 */
+    /** 这次要看的本子：不写就是自己的；有跨本阅读权限时可指定别的本子。 */
     function bookFor(book, who) {
         const own = ownBook(who)
         const wanted = book === undefined || book === null || book === '' ? own : String(book)
@@ -511,6 +531,7 @@ export async function apply(ctx, config) {
     }
 
     async function notesSearch(query, { limit, book } = {}, who) {
+        who = readerOf(who)
         const literal = String(query ?? '').trim()
         if (literal === '') throw new NotesError('INVALID_ARGUMENT', 'query 不能为空')
         const target = bookFor(book, who)
@@ -550,7 +571,7 @@ export async function apply(ctx, config) {
     }
 
     async function notesRead(noteId, { fileHash, offset, maxCharacters, book } = {}, who) {
-        const target = bookFor(book, who)
+        const target = bookFor(book, readerOf(who))
         const parsed = await currentNotes(target)
         if (parsed.fileHash !== fileHash) throw new NotesError('REFERENCE_ERROR', `${pathOfBook(target)} 的当前版本 ${parsed.fileHash} 和引用的版本 ${fileHash} 不同；请重新搜索`)
         const note = parsed.notes.find(entry => entry.id === noteId)
@@ -570,6 +591,8 @@ export async function apply(ctx, config) {
 
     async function notesEdit(action, { noteId, body, fileHash, edits } = {}, who, target) {
         if (!['add', 'update', 'remove', 'edit'].includes(action)) throw new NotesError('INVALID_ARGUMENT', 'action 只能是 add、update、remove 或 edit')
+        assertNoControlChars(body)
+        if (Array.isArray(edits)) for (const edit of edits) assertNoControlChars(edit?.new)
         if ((action === 'add' || action === 'update') && String(body ?? '').trim() === '') throw new NotesError('INVALID_ARGUMENT', 'body 不能为空')
         const book = target ?? ownBook(who)
         const path = pathOfBook(book)
@@ -596,27 +619,91 @@ export async function apply(ctx, config) {
         } else {
             text = editNotes(parsed.text, { action, noteId: id, body })
         }
+        const note = sizeHint('notes.book', text, `便签 ${book}`)
         const label = { add: '新增', update: '修改', remove: '删除', edit: '修改' }[action]
         const written = await core.content.write([{ path, text, baseHash: parsed.fileHash }], { message: `${label}便签 ${id}`, by: who })
         ctx.get('search')?.touch?.('notes')
-        const note = notesOverLimit(text, book)
         return { noteId: id, book, fileHash: written.hashes[path] ?? null, commit: written.commit ?? null, ...note === undefined ? {} : { note } }
     }
 
-    /** 便签超出篇幅上限时的一句（写入照样做）；没超或不限时为 undefined。 */
-    function notesOverLimit(text, book) {
-        if (config.notesMaxChars === 0 || text.length <= config.notesMaxChars) return undefined
-        return `便签 ${book} 已 ${text.length} 字，超出上限 ${config.notesMaxChars} 字；已照样写入，整理时做完的删掉，长期有效的挪进记忆或项目文档`
+    function noteOwner(book) {
+        const unknown = { ownerSessionId: null, ownerLabel: `便签本 ${book} 的所属会话` }
+        if (book === HUB_BOOK) return { ownerSessionId: core.sessions.hub(), ownerLabel: '中枢' }
+        if (book === DUTY_BOOK) return { ownerSessionId: core.sessions.duty(), ownerLabel: '值班' }
+        let decoded
+        try {
+            decoded = decodeURIComponent(book)
+        } catch {
+            return unknown
+        }
+        if (encodeURIComponent(decoded) !== book) return unknown
+        if (decoded.startsWith('session-')) {
+            const id = decoded.slice('session-'.length)
+            return id === '' ? unknown : { ownerSessionId: id, ownerLabel: `会话 ${id}` }
+        }
+        if (decoded.startsWith('project-')) {
+            const id = decoded.slice('project-'.length)
+            const registry = ctx.get('workspaceRegistry')
+            const archived = new Set((registry?.archivedSessionIds ?? []).map(String))
+            const sessionIds = registry?.get(id)?.sessionIds ?? []
+            const ownerSessionId = sessionIds.map(String).find(sessionId => !archived.has(sessionId)
+                && core.sessions.roleOf(sessionId) === 'worker' && core.sessions.labelOf(sessionId) === '项目会话') ?? null
+            return { ownerSessionId, ownerLabel: `项目 ${id} 的长期项目会话` }
+        }
+        if (!decoded.startsWith('team-')) return unknown
+        const teamService = ctx.get('team')
+        if (typeof teamService?.memberSessionOf !== 'function') return unknown
+        const suffix = decoded.slice('team-'.length)
+        let owner = null
+        // 队名和成员名都可能含连字符，逐一核对已登记的成员会话。
+        for (let split = suffix.indexOf('-'); split !== -1; split = suffix.indexOf('-', split + 1)) {
+            const team = suffix.slice(0, split)
+            const member = suffix.slice(split + 1)
+            if (team === '' || member === '') continue
+            const ownerSessionId = teamService.memberSessionOf(team, member)
+            if (ownerSessionId === null) continue
+            if (owner !== null) return unknown
+            owner = { ownerSessionId, ownerLabel: `${team} 的 ${member}` }
+        }
+        return owner ?? unknown
     }
 
-    // 装了后台思考时：便签超出上限，就在它的事实段里交一行，由它去整理（写便签的会话只在返回值里看到一次）。
-    ctx.inject(['reflection'], (sub) => {
-        const off = sub.reflection.contribute('便签', async () => {
-            const lines = await Promise.all((await listBooks()).map(async book => notesOverLimit((await currentNotes(book)).text, book)))
-            return lines.filter(line => line !== undefined)
-        })
-        sub.effect(() => off, 'mind-framework-memory: notes length')
-    })
+    function memoryOwner(text) {
+        const unknown = { ownerSessionId: null, ownerLabel: '记忆所属会话' }
+        const memory = parseMemory(text)
+        if (!memory.ok) return unknown
+        const scope = memory.scope ?? 'global'
+        if (scope === 'global') return { ownerSessionId: core.sessions.hub(), ownerLabel: '中枢' }
+        const team = /^team:([a-z0-9-]+)$/.exec(scope)?.[1]
+        if (team === undefined) return unknown
+        const ownerSessionId = ctx.get('team')?.producerSessionOf?.(team) ?? null
+        return { ownerSessionId, ownerLabel: `${team} 制作人` }
+    }
+
+    ctx.effect(() => core.sizeLimits.registerScanner('memory', async () => {
+        const root = core.content.root
+        const candidates = []
+        const unreadableRoots = []
+        if (root === null) return { candidates, unreadableRoots }
+        const notesRoot = join(root, config.notesDirectory)
+        const memoriesRoot = join(root, directory)
+        const notes = await readSizeLimitDirectory(notesRoot)
+        const memories = await readSizeLimitDirectory(memoriesRoot)
+        if (notes.status === 'unreadable') unreadableRoots.push(notesRoot)
+        if (memories.status === 'unreadable') unreadableRoots.push(memoriesRoot)
+        for (const entry of notes.entries) {
+            if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+            const book = entry.name.slice(0, -3)
+            candidates.push({ categoryId: 'notes.book', path: join(notesRoot, entry.name), label: `便签 ${book}`, ...noteOwner(book) })
+        }
+        for (const entry of memories.entries) {
+            if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+            const path = join(memoriesRoot, entry.name)
+            const id = entry.name.slice(0, -3)
+            candidates.push({ categoryId: 'memory.entry', path, label: `记忆 ${id}`, ownerOfText: memoryOwner })
+        }
+        return { candidates, unreadableRoots }
+    }), 'mind-framework-memory: size limit scanner')
 
     ctx.provide('notes', {
         search: notesSearch,
@@ -648,7 +735,11 @@ export async function apply(ctx, config) {
             return rows
         },
         /** 这个调用方看得到的本子；`null` 是全部。 */
-        scopesFor: who => (readsEveryBook(who) ? null : [`notes:${ownBook(who)}`]),
+        scopesFor(who) {
+            who = readerOf(who)
+            if (!allowNotes(who)) return []
+            return readsEveryBook(who) ? null : [`notes:${ownBook(who)}`]
+        },
         sample: async (book = HUB_BOOK) => {
             const first = (await currentNotes(book)).notes[0]
             if (first === undefined) return null
@@ -671,7 +762,10 @@ export async function apply(ctx, config) {
         onChange: 'notice',
         noticeText: '本项目的便签本已由别处更新，需要时用 assistant_notes_search 看最新。',
         text: async ({ sessionId, role }) => {
-            const book = ownBook({ kind: 'session', sessionId, role })
+            if (ctx.get('ruleReview')?.isReviewer(sessionId)) return ''
+            const who = { kind: 'session', sessionId, role }
+            if (!allowNotes(who)) return ''
+            const book = ownBook(who)
             if (!book.startsWith('project-')) return ''
             const parsed = await currentNotes(book)
             if (parsed.text.trim() === '' || parsed.notes.length === 0) return ''
@@ -688,14 +782,15 @@ export async function apply(ctx, config) {
         order: 9400,
         audience: 'opening',
         nativeTarget: 'context',
-        text: async ({ sessionId }) => {
+        text: async ({ sessionId, role }) => {
+            if (ctx.get('ruleReview')?.isReviewer(sessionId)) return ''
             // team 角色只列自己 team 的记忆，不列全局的（全局里有中枢的事）。
             const team = core.sessions.teamOf(sessionId)
             if (team !== null) {
                 const teamScope = `team:${team.team}`
                 return indexText([...(await load()).values()].filter(memory => memory.scope === teamScope), config.indexChars)
             }
-            const project = core.sessions.projectOf(sessionId)
+            const project = projectOfCaller({ kind: 'session', sessionId, role })
             const own = project === null ? null : `workspace:${project.id}`
             const memories = [...(await load()).values()].filter(memory => (memory.scope ?? 'global') === 'global' || memory.scope === own)
             return indexText(memories, config.indexChars)
@@ -785,7 +880,7 @@ export async function apply(ctx, config) {
     }, { effect: 'read', team: true })
     tool({
         name: 'assistant_notes_search',
-        description: 'Search your notes book literally (case-insensitive, short Chinese terms work; words separated by spaces match separately, notes with more of them first). Each session has its own book: the hub and background reflection share one, a project has one. The hub, background reflection and outside callers can search another book with book, and the result lists the books. Returns the current file version hash plus note ids and line numbers for assistant_notes_read and assistant_note_write.',
+        description: 'Search your notes book literally (case-insensitive, short Chinese terms work; words separated by spaces match separately, notes with more of them first). The hub and background reflection share the hub book, duty uses the duty book, and each project has its own book. The hub, duty, background reflection, tidying sessions and outside callers can search another book with book, and the result lists the books. Returns the current file version hash plus note ids and line numbers for assistant_notes_read and assistant_note_write.',
         parameters: {
             query: { type: 'string', required: true, description: 'Literal text to find.' },
             limit: { type: 'integer', description: '1-20, default 10.' },
@@ -796,7 +891,7 @@ export async function apply(ctx, config) {
             noteUsage(who, 'notes', found.items.map(item => `${found.book}/${item.noteId}`), 'shown')
             return found
         },
-    }, { effect: 'read', team: true })
+    }, { effect: 'read', team: true, allow: allowNotes })
     tool({
         name: 'assistant_notes_read',
         description: 'Read one note from the file version returned by assistant_notes_search. A changed file fails with REFERENCE_ERROR; search again then.',
@@ -812,7 +907,7 @@ export async function apply(ctx, config) {
             noteUsage(who, 'notes', [`${note.book}/${note.noteId}`], 'opened')
             return note
         },
-    }, { effect: 'read', team: true })
+    }, { effect: 'read', team: true, allow: allowNotes })
     tool({
         name: 'assistant_note_write',
         description: 'Add, update, remove or edit one note in your own book (recent leads and to-dos). A project\'s progress belongs in the project\'s book, and the hub keeps only a pointer to it. The hub can use book to write a project\'s book, named "project-" plus the URI-encoded project id from assistant_project_list, to keep project matters in that project\'s own book; other callers can only write their own book. update and remove need the fileHash from assistant_notes_search. To change one note locally, use action "edit" with noteId and edits (fileHash optional); "update" replaces the whole note body. The body must not contain level-1 or level-2 headings, and code fences must be closed.',
@@ -825,7 +920,7 @@ export async function apply(ctx, config) {
             edits: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { old: { type: 'string', required: true }, new: { type: 'string', required: true } } }, description: 'Local changes to one note: each old must appear exactly once in that note\'s current body.' },
         },
         execute: async (args, who) => notesEdit(String(args.action ?? ''), args, who, args.book === undefined ? undefined : await writableBook(args.book, who)),
-    }, { effect: 'write', alwaysLoad: true, writesSegments: [PROJECT_NOTES_SEGMENT], team: true })
+    }, { effect: 'write', alwaysLoad: true, writesSegments: [PROJECT_NOTES_SEGMENT], team: true, allow: allowNotes })
     tool({
         name: 'assistant_memory_forget',
         description: 'Delete a specific memory that is wrong or no longer worth keeping. The deletion stays in the history.',

@@ -579,6 +579,7 @@ test('一轮出错：领走的输入记成未得到回应，附给下一轮，�
     const failed = await runTurn(h, agent, '帮我看看昨天的记录', failingReply)
     const key = `turn-failed:${failed.data.turn}`
     await waitFor(() => h.ctx.core.pending('main', key), '附给下一轮')
+    await waitFor(() => reports.some(entry => entry.kind === 'turn-failed'), '报 turn-failed')
 
     const [notice] = h.ctx.core.attachments('main').filter(item => item.key === key)
     const code = failed.data.reason.error.code

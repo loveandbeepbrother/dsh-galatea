@@ -2,7 +2,7 @@
  * team 的分支和合流（第 4 步）。
  *
  * - 每个成员一个长期工作树和分支 `role/<成员>`，放在仓库旁边的 `<仓库名>-worktrees/<成员>`。任务级的分支由成员自己管。
- * - 主线受保护：仓库装一个 `reference-transaction` 钩子，主线分支的更新一律拒绝，除非带着合流工具设的环境变量。
+ * - 主线受保护：仓库的 `reference-transaction` 钩子放行保持主线指向的事务，改动主线须持有合流工具的一次性口令。
  *   这是程序卡住，不靠自觉。成员能用命令行删掉钩子，这条记进文件层隔离。
  * - 合流一次一个：成员把分支提交到看板的“待合流”（`fields.branch`，可选 `fields.task` 关联任务）。
  *   - 审核先 `prepare`：在临时工作树里把分支 rebase 到主线上，跑测试命令，交回 diff；
@@ -17,8 +17,9 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { accessSync, constants, statSync } from 'node:fs'
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { ACL_PATH_ENV, worktreeAclCommand, worktreeWriters } from '@loveandbeepbrother/dsh-galatea/executor'
 import { LedgerError } from './ledger.js'
 
@@ -40,15 +41,33 @@ const TEST_OUTPUT_CHARS = 4_000
 
 /** 保护主线的钩子脚本。 */
 export function hookScript(main, tokenPath) {
+    const shQuote = s => "'" + String(s).replace(/'/g, "'\\''") + "'"
     const token = tokenPath.replace(/\\/g, '/')
+    const common = dirname(tokenPath).replace(/\\/g, '/')
+    const ref = `refs/heads/${main}`
+    const looseRef = `${common}/${ref}`
+    const packedRefs = `${common}/packed-refs`
+    const packedLock = `${common}/packed-refs.lock`
     return [
         '#!/bin/sh',
         HOOK_MARK,
-        '# 主线只能由合流审核经 team_merge_apply 合入；这个钩子由 team 包装上。',
+        '# 主线由 team_merge_apply 合入；这个钩子由 team 包装上。',
         '[ "$1" = "prepared" ] || exit 0',
-        `if [ -n "$${MERGE_ENV}" ] && [ -f "${token}" ] && [ "$${MERGE_ENV}" = "$(cat "${token}")" ]; then exit 0; fi`,
+        `if [ -n "$${MERGE_ENV}" ] && [ -f ${shQuote(token)} ] && [ "$${MERGE_ENV}" = "$(cat ${shQuote(token)})" ]; then exit 0; fi`,
+        `is_zero() { case "$1" in ''|*[!0]*) return 1 ;; *) return 0 ;; esac; }`,
         'while read old new ref; do',
-        `  if [ "$ref" = "refs/heads/${main}" ]; then echo "${main} 受保护：只能由合流审核用 team_merge_apply 合入" >&2; exit 1; fi`,
+        `  [ "$ref" = ${shQuote(ref)} ] || continue`,
+        '  if [ "$old" = "$new" ] && ! is_zero "$new"; then continue; fi',
+        '  if ! is_zero "$new"; then',
+        `    cur=$(git --git-dir=${shQuote(common)} rev-parse --verify --quiet ${shQuote(ref)} 2>/dev/null || true)`,
+        '    if [ -n "$cur" ] && [ "$new" = "$cur" ]; then continue; fi',
+        `  elif ! is_zero "$old" && [ -f ${shQuote(looseRef)} ] && [ ! -f ${shQuote(packedLock)} ] && [ -f ${shQuote(packedRefs)} ]; then`,
+        '    while read poid pref _; do',
+        '      if [ "$pref" = "$ref" ] && [ "$poid" = "$old" ]; then continue 2; fi',
+        `    done < ${shQuote(packedRefs)}`,
+        '  fi',
+        `  echo ${shQuote(`${main} 受保护：请用 team_merge_apply 合入`)} >&2`,
+        '  exit 1',
         'done',
         'exit 0',
         '',
@@ -64,10 +83,45 @@ export function defaultRun(command, args, { cwd, env, shell = false, timeout = 6
     })
 }
 
+function findGit() {
+    // 成员能在工作树里放同名程序，Host 只从 PATH 的绝对目录选 git。
+    const name = process.platform === 'win32' ? 'git.exe' : 'git'
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+        if (!isAbsolute(dir) || relative(process.cwd(), dir) === '') continue
+        const file = resolve(dir, name)
+        try {
+            if (!statSync(file).isFile()) continue
+            accessSync(file, constants.X_OK)
+            return file
+        } catch { continue }
+    }
+    return null
+}
+
+async function checkWorktreeLinks(dir) {
+    const rejectLink = path => { throw new LedgerError(`链接指向工作树外：${path}`) }
+    if ((await lstat(dir)).isSymbolicLink()) rejectLink(dir)
+    const root = await realpath(dir)
+    async function walk(path) {
+        for (const entry of await readdir(path, { withFileTypes: true })) {
+            if (path === dir && entry.name === '.git' && entry.isFile()) continue
+            const child = join(path, entry.name)
+            if (entry.isSymbolicLink()) {
+                const target = await realpath(child).catch(error => { if (error.code === 'ENOENT') return null; throw error })
+                if (target === null) continue
+                const rel = relative(root, target)
+                if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) rejectLink(child)
+            } else if (entry.isDirectory()) await walk(child)
+        }
+    }
+    await walk(dir)
+}
+
 export function createMerge({ ledger, run = defaultRun, now = Date.now, platform = process.platform, writers = worktreeWriters(ledger) }) {
+    const gitPath = findGit()
     const git = async (cwd, args, env) => {
-        const result = await run('git', args, { cwd, env })
-        return result
+        if (gitPath === null) throw new LedgerError('PATH 的绝对目录里找不到 git')
+        return run(gitPath, args, { cwd, env })
     }
     const must = async (cwd, args, env) => {
         const result = await git(cwd, args, env)
@@ -105,7 +159,7 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
      * 设仓库：核对是 git 仓库、主线检出在这里；装保护钩子；给名册里每个成员建工作树和分支（已有的不动）。
      * @returns 设好的仓库和每个成员工作树的情况。
      */
-    async function setup(team, { path, main = 'main', test = null }, by) {
+    async function setup(team, { path, main = 'main', test = null, reviewPaths }, by) {
         if (!isAbsolute(String(path ?? ''))) throw new LedgerError('path 要是绝对路径')
         const root = resolve(path)
         const top = await must(root, ['rev-parse', '--show-toplevel'])
@@ -128,7 +182,10 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
         if (existing !== null && !existing.includes(HOOK_MARK)) throw new LedgerError(`${hookPath} 已经有别的钩子，没覆盖；请先合并或挪走`)
         await mkdir(dirname(hookPath), { recursive: true })
         await writeFile(hookPath, hookScript(main, join(common, TOKEN_FILE)), { encoding: 'utf8', mode: 0o755 })
-        const record = await ledger.setRepo(team, { path: root, main, test: test === '' ? null : test, worktrees }, by)
+        const paths = reviewPaths == null ? reviewPaths : [...new Set(reviewPaths
+            .map(path => path.trim().replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, ''))
+            .filter(Boolean))]
+        const record = await ledger.setRepo(team, { path: root, main, test: test === '' ? null : test, worktrees, reviewPaths: paths }, by)
         const members = {}
         for (const member of Object.keys(record.members)) {
             const dir = join(worktrees, member)
@@ -143,6 +200,39 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
             members[member] = { dir, branch, created: true }
         }
         return { repo: record.repo, members, warnings }
+    }
+
+    async function commit(team, member, message) {
+        const repo = repoOf(team)
+        const dir = join(repo.worktrees, member)
+        const branch = `role/${member}`
+        const common = resolve(repo.path, await must(repo.path, ['rev-parse', '--git-common-dir']))
+        const registrations = join(common, 'worktrees')
+        const dotGit = join(dir, '.git')
+        // 工作树里的 .git 由成员控制，只信共享目录里的回指。
+        const missing = () => new LedgerError(`找不到 ${dir} 在 team 仓库里的工作树登记`)
+        const entries = await readdir(registrations, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') throw missing(); throw error })
+        let gitDir
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue
+            const registered = join(registrations, entry.name)
+            const back = await readFile(join(registered, 'gitdir'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error })
+            if (back.trim() && relative(dotGit, resolve(registered, back.trim())) === '') { gitDir = registered; break }
+        }
+        if (gitDir === undefined) throw missing()
+        const options = [`--git-dir=${gitDir}`, `--work-tree=${dir}`, '-c', `core.hooksPath=${join(common, 'hooks')}`]
+        const head = await git(dir, [...options, 'symbolic-ref', '--quiet', 'HEAD'])
+        if (head.code !== 0 || head.stdout.trim() !== `refs/heads/${branch}`) {
+            throw new LedgerError(`只能提交到 ${branch}，当前 HEAD 是 ${head.stdout.trim() || head.stderr.trim() || 'detached HEAD'}`)
+        }
+        await checkWorktreeLinks(dir)
+        await must(dir, [...options, 'add', '-A'])
+        const staged = await must(dir, [...options, 'diff', '--cached', '--name-only', '-z'])
+        if (staged === '') return { committed: false, branch, note: '没有改动' }
+        await must(dir, [...options, 'commit', '-m', message])
+        const sha = await must(dir, [...options, 'rev-parse', 'HEAD'])
+        const stat = await must(dir, [...options, 'show', '--stat', '--format=', sha])
+        return { committed: true, sha, branch, stat }
     }
 
     /** 合流前的卡口：批准门、只能一个在准备。 */
@@ -165,8 +255,36 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
         if (id !== undefined) await git(repo.path, ['branch', '-D', scratchBranch(id)])
     }
 
+    async function checkSelfMerge(repo, refName) {
+        const range = `${repo.main}...${refName}`
+        const changed = await git(repo.path, ['-c', 'core.quotepath=false', 'diff', '--name-only', '--no-renames', '-z', range])
+        const fail = reason => new LedgerError(`作者自合流失败：${reason}。须交由合流审核处理`)
+        if (changed.code !== 0) throw fail(`读取改动路径失败：${(changed.stderr || changed.stdout).trim()}`)
+        const paths = changed.stdout.split('\0').filter(Boolean)
+        const reviewPaths = repo.reviewPaths.map(path => path.toLowerCase())
+        const matches = paths.filter(path => {
+            const relativePath = path.toLowerCase()
+            return reviewPaths.some(rule => rule.endsWith('/') ? relativePath.startsWith(rule) : (relativePath === rule || relativePath.startsWith(`${rule}/`)))
+        })
+        if (matches.length > 0) throw fail(`命中审核路径：${matches.join('、')}`)
+        const checked = await git(repo.path, ['diff', '--check', range])
+        if (checked.code !== 0) throw fail(`git diff --check 失败：${(checked.stderr || checked.stdout).trim()}`)
+        for (const path of paths) {
+            if (!path.toLowerCase().endsWith('.json')) continue
+            const object = `${refName}:${path}`
+            if ((await git(repo.path, ['cat-file', '-e', object])).code !== 0) continue
+            const contents = await git(repo.path, ['show', object])
+            if (contents.code !== 0) throw fail(`读取 JSON 文件 ${path} 失败：${(contents.stderr || contents.stdout).trim()}`)
+            try {
+                JSON.parse(contents.stdout)
+            } catch (error) {
+                throw fail(`JSON 文件 ${path} 无法解析：${error.message}`)
+            }
+        }
+    }
+
     /** 准备：rebase 到主线、跑测试、交回 diff。结果记进这一项的 fields。 */
-    async function prepare(team, id, by) {
+    async function prepare(team, id, by, { selfMerge = false } = {}) {
         const repo = repoOf(team)
         const item = ledger.item(team, id)
         gateItem(team, item)
@@ -187,6 +305,14 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
             await ledger.update(team, id, latest.revision, { fields: { preparedSha: '', preparedMain: '', lastPrepare: `rebase 到 ${repo.main} 有冲突，没准备好` } }, by, { internal: true })
             return { ok: false, conflict: true, detail: (rebased.stderr || rebased.stdout).trim().split('\n').slice(-12).join('\n') }
         }
+        if (selfMerge) {
+            try {
+                await checkSelfMerge(repo, scratchBranch(id))
+            } catch (error) {
+                await clearScratch(repo, id)
+                throw error
+            }
+        }
         const sha = await must(dir, ['rev-parse', 'HEAD'])
         // 没配测试命令时写明“没配测试”，不记成通过（看的人会以为测过了）。
         let test = { ran: false, passed: null, output: '', note: '没配测试' }
@@ -204,11 +330,11 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
         await ledger.update(team, id, latest.revision, {
             fields: { preparedSha: sha, preparedMain: mainSha, testPassed: test.ran ? String(test.passed) : NO_TEST, lastPrepare: `${new Date(now()).toISOString()} 由 ${by} 准备` },
         }, by, { internal: true })
-        return { ok: true, branch, rebasedSha: sha, main: mainSha, test, stat, diff: diff.length > DIFF_CHARS ? `${diff.slice(0, DIFF_CHARS)}\n…（diff 太长，截到 ${DIFF_CHARS} 字；完整的在 ${dir} 里看）` : diff }
+        return { ok: true, ...(selfMerge ? { selfMerge } : {}), branch, rebasedSha: sha, main: mainSha, test, stat, diff: diff.length > DIFF_CHARS ? `${diff.slice(0, DIFF_CHARS)}\n…（diff 太长，截到 ${DIFF_CHARS} 字；完整的在 ${dir} 里看）` : diff }
     }
 
     /** 合入或退回。合入时主线快进到准备好的那一版。 */
-    async function apply(team, id, { decision, reason = '' }, by) {
+    async function apply(team, id, { decision, reason = '' }, by, { selfMerge = false } = {}) {
         const repo = repoOf(team)
         const item = ledger.item(team, id)
         gateItem(team, item)
@@ -229,6 +355,7 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
         if (head !== repo.main) throw new LedgerError(`${repo.path} 现在检出的不是 ${repo.main}`)
         const dirty = await must(repo.path, ['status', '--porcelain', '--untracked-files=no'])
         if (dirty !== '') throw new LedgerError(`${repo.path} 有没提交的改动，合不进去`)
+        if (selfMerge) await checkSelfMerge(repo, scratchBranch(id))
         const common = resolve(repo.path, await must(repo.path, ['rev-parse', '--git-common-dir']))
         const tokenPath = join(common, TOKEN_FILE)
         const token = randomUUID()
@@ -252,5 +379,5 @@ export function createMerge({ ledger, run = defaultRun, now = Date.now, platform
             return await operation(team, id, ...args)
         } finally { releaseRepo?.(); releaseScratch() }
     }
-    return { setup, prepare: inScratch(prepare), apply: inScratch(apply) }
+    return { setup, commit, prepare: inScratch(prepare), apply: inScratch(apply) }
 }

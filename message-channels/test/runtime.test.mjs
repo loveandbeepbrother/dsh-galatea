@@ -9,14 +9,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { GROUP_NOTICES, BUSY_NOTICE, heldSentEntryOf, downNoticeOf, channelTableSchemas, NUDGE_ID_PREFIX, pushEntryOf, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, sendingPushText } from '../runtime.js'
+import { GROUP_NOTICES, BUSY_NOTICE, heldSentEntryOf, downNoticeOf, channelTableSchemas, NUDGE_ID_PREFIX, pushEntryOf, pushedText, QUEUED_PUSH_TEXT, QUEUED_VOICE_DETAIL, sendingPushText, RECEIVE } from '../runtime.js'
 import { quotaNoticeText } from '../quota-notices.js'
 import { NO_TEXT_NOTE, extractReplyBatches as extractCoreReplyBatches, incomingFingerprintOf, splitReplyText } from '../replies.js'
-import { createMainTextIngress } from '../channel-ingress.js'
+import { IngressError, computeRequestId, createMainTextIngress } from '../channel-ingress.js'
 import { withoutAnnotation as original } from '../../framework/core/classify.js'
 import { defaultReply } from '../../framework/core/outcome.js'
 import { createReplies } from '../../framework/core/replies.js'
@@ -273,7 +273,10 @@ test('按 binding 精确回话：多输入合批各发一份，锚点取该批�
 
 test('unknown 用同一平台身份再核对且不重发，accepted 后停止准入', async (t) => {
     let attempts = 0
+    // 收件落库和发言记录落定各唤醒一次；给合并留个安静期，第一次准入由下面推进时钟后的唤醒发起。
+    const time = { now: Date.parse('2026-03-14T15:00:00+08:00') }
     const harness = await createHarness({
+        runtime: { now: () => time.now, mergeTextMs: 2000 },
         seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
         admit: async (message, binding, spliceOne) => {
             attempts += 1
@@ -299,6 +302,10 @@ test('unknown 用同一平台身份再核对且不重发，accepted 后停止准
         { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-u', text: '未知一次' },
         anchorOf('m-u'),
     )
+    await settle(harness.runtime)
+    assert.equal(harness.ingressLog.admits.length, 0)
+    time.now += 2500
+    await harness.runtime.wake()
     await flush()
     let row = incomingRows(harness)[0][1]
     assert.equal(row.state, 'unknown')
@@ -743,6 +750,43 @@ test('入站图片：随消息交给准入，准入后与正文一起清空', as
     assert.equal(row.images, null)
 })
 
+for (const withText of [true, false]) {
+    test(`入站图片拒收：${withText ? '合并正文与图' : '纯图'}终止整批、通知原渠道，后续原件继续准入`, async t => {
+        const harness = await createHarness({
+            seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+            runtime: { mergeTextMs: 2000, mergeImageMs: 30000 },
+            async admit(message, binding, splice) {
+                if (message.images?.length > 0) throw new IngressError('ATTACHMENT_INVALID', '图片损坏')
+                const original = splice(message.messageId, message.text)
+                return { status: 'accepted', sessionId: binding.sessionId, requestId: `req-${message.messageId}`, messageId: original.id, seq: original.seq }
+            },
+        })
+        t.after(() => harness.runtime.close())
+        await settle(harness.runtime)
+        const send = (messageId, text, images) => listenOptions(harness.qq.state).onMessage(
+            { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId, text, images },
+            anchorOf(messageId),
+        )
+        if (withText) await send('input-text', '请看这张图')
+        await send('input-image', '', [{ mediaType: 'image/png', data: 'AAAA' }])
+        harness.advance(31_000)
+        await settle(harness.runtime)
+        await waitFor(() => harness.qq.state.sends.length === 1, '原渠道收到图片拒收提示')
+        const [notice] = harness.qq.state.sends
+        assert.equal(notice.anchor.messageId, 'input-image')
+        assert.match(notice.text, withText ? /含文字和图片.*图片损坏.*连同文字一起重发/ : /图片未能送达.*图片损坏.*检查图片或分批重发/)
+        const rows = () => incomingRows(harness).map(([, row]) => row)
+        assert.deepEqual(rows().map(row => row.state), withText ? ['conflict', 'conflict'] : ['conflict'])
+
+        await send('later', '后面的消息')
+        harness.advance(31_000)
+        await settle(harness.runtime)
+        assert.deepEqual(harness.ingressLog.admits.map(({ message }) => message.messageId), [withText ? 'input-text' : 'input-image', 'later'])
+        assert.equal(rows().find(row => row.platformMessageId === 'later').state, 'accepted')
+        assert.equal(harness.qq.state.sends.length, 1)
+    })
+}
+
 test('合并准入配置：用户按平台配的 > 用户全局配置 > 适配器声明', async (t) => {
     for (const [overrides, waitMs] of [
         [{}, 6000],
@@ -1054,6 +1098,8 @@ test('结果不明后重试的准入（已经记着请求号）不插进这一�
         { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-unknown', text: '结果不明的那条' },
         anchorOf('m-unknown'),
     )
+    // 发言记录在锁外落定后才唤醒对账；先让这次唤醒在合并安静期内跑完。
+    await settle(harness.runtime)
     time.now += 2500
     await harness.runtime.wake(SESSION_ID)
     await flush()
@@ -1853,6 +1899,99 @@ test('拼图：一条回复里相邻的几张图拼成一张无损大图，按�
     assert.deepEqual(again, [composite])
     const tight = await (await import('../compose.js')).composeImages(pictures, join(dir, 'tight'), { maxBytes: 1 })
     assert.deepEqual(tight, pictures, '放不下时拆开，拆到单张原样发')
+})
+
+async function outboundPictures(t, count) {
+    const { default: sharp } = await import('sharp')
+    const dir = await mkdtemp(join(tmpdir(), 'channel-images-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const pictures = []
+    for (let index = 0; index < count; index += 1) {
+        const path = join(dir, `image-${index}.png`)
+        await sharp({ create: { width: 48, height: 48, channels: 3, background: { r: 40 * index, g: 90, b: 160 } } }).png().toFile(path)
+        pictures.push(path)
+    }
+    return { pictures, compositeDir: join(dir, 'composites') }
+}
+
+async function qqAccountPrivateImageHarness(t, compositeDir) {
+    const harness = await createHarness({
+        account: true,
+        accountId: 'qq-account',
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {
+            platform: 'qq-account', accountId: 'account-qa', senderId: 'owner-qa',
+        }),
+        runtime: { compositeDir },
+    })
+    t.after(() => harness.runtime.close())
+    await settle(harness.runtime)
+    await listenOptions(harness.account.state).onMessage(
+        { kind: 'private', platform: 'qq-account', accountId: 'account-qa', conversationId: 'owner-qa', senderId: 'owner-qa', messageId: 'm-images', text: '发我看看' },
+        anchorOf('m-images', { userId: 'owner-qa' }),
+    )
+    await settle(harness.runtime)
+    return harness
+}
+
+test('QQ 小号私聊回复逐张发送三张原图，编号附上具体说明', async (t) => {
+    const { pictures: [first, second, third], compositeDir } = await outboundPictures(t, 3)
+    const harness = await qqAccountPrivateImageHarness(t, compositeDir)
+    const text = `三张都处理好了。![立绘对比](${first})\n![](${second})\n![图](${third})`
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-images' }], assistants: [{ text }] })
+    await settle(harness.runtime)
+
+    assert.deepEqual(harness.account.state.sends.map(send => send.image?.path ?? send.text), [
+        '三张都处理好了。', '图 1/3：立绘对比', first, '图 2/3', second, '图 3/3', third,
+    ])
+    await assert.rejects(readdir(compositeDir), { code: 'ENOENT' })
+})
+
+test('QQ 小号私聊回复单张原图时只发送正文和图片', async (t) => {
+    const { pictures: [first], compositeDir } = await outboundPictures(t, 1)
+    const harness = await qqAccountPrivateImageHarness(t, compositeDir)
+    const text = `这张处理好了。![立绘对比](${first})`
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-images' }], assistants: [{ text }] })
+    await settle(harness.runtime)
+
+    assert.deepEqual(harness.account.state.sends.map(send => send.image?.path ?? send.text), ['这张处理好了。', first])
+})
+
+test('QQ 小号中途发送逐张发送原图并编号', async (t) => {
+    const { pictures: [first, second], compositeDir } = await outboundPictures(t, 2)
+    const harness = await qqAccountPrivateImageHarness(t, compositeDir)
+    const result = await harness.runtime.push({ sessionId: SESSION_ID, text: `![图片](${first})\n![](${second})` })
+
+    assert.equal(result.status, 'sent')
+    assert.equal(result.platform, 'qq-account')
+    assert.deepEqual(harness.account.state.sends.map(send => send.image?.path ?? send.text), ['图 1/2', first, '图 2/2', second])
+    await assert.rejects(readdir(compositeDir), { code: 'ENOENT' })
+})
+
+test('微信私聊回复仍将相邻图片拼成一张', async (t) => {
+    const { pictures: [first, second], compositeDir } = await outboundPictures(t, 2)
+    const harness = await createHarness({
+        seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {
+            platform: 'weixin', accountId: 'account-wx', senderId: 'owner-wx',
+        }),
+        runtime: { compositeDir },
+    })
+    t.after(() => harness.runtime.close())
+    await settle(harness.runtime)
+    await listenOptions(harness.weixin.state).onMessage(
+        { kind: 'private', platform: 'weixin', accountId: 'account-wx', conversationId: 'owner-wx', senderId: 'owner-wx', messageId: 'm-wx-compose', text: '发我看看' },
+        anchorOf('m-wx-compose', { contextToken: 'ct-wx-compose' }),
+    )
+    await settle(harness.runtime)
+    const text = `两张都处理好了。![图](${first})\n![图](${second})`
+    harness.chat.addTurn({ inputs: [{ rpcId: 'req-m-wx-compose' }], assistants: [{ text }] })
+    await settle(harness.runtime)
+
+    const sends = harness.weixin.state.sends
+    assert.equal(sends.length, 2)
+    assert.equal(sends[0].text, '两张都处理好了。')
+    const files = await readdir(compositeDir)
+    assert.equal(files.length, 1)
+    assert.equal(sends[1].image.path, join(compositeDir, files[0]))
 })
 
 test('回执 sessionId 不是绑定中枢时保留原件与旧引用', async (t) => {
@@ -3757,6 +3896,15 @@ test('群接任意会话：中枢把一个名字随意的群接到普通会话�
     assert.equal((await harness.runtime.bindGroup({ caller: SESSION_ID, group: '888', sessionId: OTHER_SESSION })).status, 'same')
 })
 
+test('群绑定运行态拒绝把群接到已登记的值班会话，包括值班停用期间', async (t) => {
+    const { harness } = await sessionsHarness(t)
+    harness.core.sessions.duty = () => null
+    harness.core.sessions.isStoredDuty = id => id === OTHER_SESSION
+    const result = await harness.runtime.bindGroup({ caller: SESSION_ID, group: '888', sessionId: OTHER_SESSION })
+    assert.deepEqual(result, { status: 'refused', reason: 'SESSION_DUTY' })
+    assert.equal(harness.runtime.groupOfSession(OTHER_SESSION), null)
+})
+
 test('群一对一：会话已接别的群时拒绝，带 replace 时先解绑那个群（它收到解绑确认）；两个群同时接同一个会话只成一个', async (t) => {
     const { harness } = await sessionsHarness(t)
     const bind = request => harness.runtime.bindGroup({ caller: SESSION_ID, ...request })
@@ -3957,6 +4105,29 @@ test('群接的会话删除时同样转中枢（说明“已经删除”）；�
     assert.equal(g2().state, 'forwarded')
     assert.match(movedRows(harness)[0].text, /已经删除[\s\S]*暂时查不了/)
     await waitFor(() => sendsTo(harness, 'group:777').includes(GROUP_NOTICES.gone('远航·项目会话', 'deleted')), '群里说已经删除')
+})
+
+test('归档群坏图无法转交时，原通知附失败说明走纯文字，后续通知照常转交', async t => {
+    const deliveries = []
+    const { harness, archived } = await sessionsHarness(t, { fakeCore: { async deliver(sessionId, delivery) {
+        deliveries.push({ sessionId, ...delivery })
+        if (delivery.images) return { status: 'unavailable', cause: 'image-admission', reason: '图片损坏' }
+        return { status: 'delivered', messageId: `m-${deliveries.length}` }
+    } } })
+    await fromGroup(harness, 'g-1', '先接上')
+    await settle(harness.runtime)
+    archived.add(PROJECT_SESSION)
+    await fromGroup(harness, 'g-2', '转发这张图', { images: [PNG] })
+    await settle(harness.runtime)
+    await fromGroup(harness, 'g-3', '后续纯文字')
+    await settle(harness.runtime)
+    assert.equal(deliveries.length, 3)
+    const [withImage, retried, later] = deliveries
+    assert.deepEqual(withImage.images, [PNG])
+    assert.equal(retried.images, undefined)
+    assert.equal(retried.key, withImage.key)
+    assert.match(retried.text, /转发这张图[\s\S]*图片未能转交：图片损坏/)
+    assert.match(later.text, /后续纯文字/)
 })
 
 test('群接的会话不在了、中枢暂时交不了（核心交不出）：原件留着，之后补转', async (t) => {
@@ -5194,7 +5365,7 @@ test('用量提前提醒：5 小时与本周额度各自到 80%、90%、95% 各�
         five_hour: { utilization: 0.83, resetsAt: RESETS_AT, status: 'allowed_warning', at: time.now },
         seven_day: { utilization: 0.5, resetsAt: Date.UTC(2026, 2, 14, 0, 0), status: 'allowed', at: time.now },
     }
-    const open = () => ({ state: 'open', outageId: null, windows: structuredClone(windows), backlog: {} })
+    const open = () => ({ state: 'open', outageId: null, windows: structuredClone(windows), backlog: {}, label: 'Claude' })
     const first = await harness.runtime.sweepQuota({ quota: open() })
     assert.deepEqual(first.sent.map(item => [item.window, item.level, item.status]), [['five_hour', 0.8, 'sent']])
     assert.equal(harness.qq.state.sends[0].text, '（提醒：Claude 5 小时额度已经用了 83%（过了 80% 这一档），22:30 重置。）')
@@ -5217,6 +5388,7 @@ test('账号用不了时的说明：原因和要做的事按执行方给的原�
     const now = bjAt(21, 19, 21)
     const account = reason => ({
         state: 'limited', outageId: 'qout1', since: bjAt(21, 17, 20), resetsAt: null, window: null, cause: 'account', reason, windows: {}, backlog: {},
+        label: 'Claude',
     })
     const text = (reason, scopes) => quotaNoticeText(account(reason), scopes, now, 'Asia/Shanghai')
     assert.equal(text('oauth_org_not_allowed', { main: true, groups: [] }),
@@ -5250,7 +5422,7 @@ test('账号用不了：有还没回的输入时私聊说一次账号那种说�
     await settle(harness.runtime)
     const quota = {
         ...limitedQuota([SESSION_ID]),
-        cause: 'account', reason: 'billing_error', resetsAt: null, window: null,
+        cause: 'account', reason: 'billing_error', resetsAt: null, window: null, label: 'Claude',
         windows: { five_hour: { utilization: 0.99, resetsAt: RESETS_AT, status: 'allowed_warning', at: time.now } },
     }
     const first = await harness.runtime.sweepQuota({ quota })
@@ -5259,6 +5431,40 @@ test('账号用不了：有还没回的输入时私聊说一次账号那种说�
     assert.equal(harness.qq.state.sends.length, 1, '号都接不了请求，不发用量提醒')
     // 同一次停用：再扫一次不重发。
     assert.deepEqual((await harness.runtime.sweepQuota({ quota })).sent, [])
+})
+
+test('账号停用和用量提前提醒采用执行方名称，缺少名称时显示当前模型', async t => {
+    for (const [name, fields] of [['agy', { label: 'agy' }], ['当前模型', {}]]) {
+        await t.test(name, async t => {
+            const now = bjAt(21, 19, 21)
+            const harness = await createHarness({
+                seed: async ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+                runtime: { qqRelayWindowMs: 50 * 60_000, now: () => now },
+            })
+            t.after(() => harness.runtime.close())
+            await settle(harness.runtime)
+            await listenOptions(harness.qq.state).onMessage(
+                { kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1', senderId: 'owner-1', messageId: 'm-a1', text: '在吗' },
+                anchorOf('m-a1'),
+            )
+            await settle(harness.runtime)
+            const quota = {
+                ...limitedQuota([SESSION_ID]), ...fields,
+                cause: 'account', reason: 'authentication_failed', resetsAt: null, window: null,
+            }
+            const account = await harness.runtime.sweepQuota({ quota })
+            assert.deepEqual(account.sent.map(item => [item.kind, item.status]), [['quota', 'sent']])
+            assert.equal(harness.qq.state.sends.at(-1).text,
+                `（${name} 现在用不了：登录失效了，要重新登录一次。你的消息都收着，恢复后按顺序回，不用重发。）`)
+            const usage = await harness.runtime.sweepQuota({ quota: {
+                state: 'open', outageId: null, backlog: {}, ...fields,
+                windows: { five_hour: { utilization: 0.83, resetsAt: RESETS_AT, status: 'allowed_warning', at: now } },
+            } })
+            assert.deepEqual(usage.sent.map(item => [item.kind, item.status]), [['usage', 'sent']])
+            assert.equal(harness.qq.state.sends.at(-1).text,
+                `（提醒：${name} 5 小时额度已经用了 83%（过了 80% 这一档），22:30 重置。）`)
+        })
+    }
 })
 
 /* ------------------------- 中枢每一轮的回复默认发到手机 ------------------------- */
@@ -5609,6 +5815,41 @@ test('中枢攒着的回复：7:50 停机、8:10 重启也照发——攒着的�
     assert.equal(third.harness.account.state.sends.length, 0, '已经发过的不重发')
 })
 
+test('development_fake 手机断连时桌面轮次未选路，重启后按已保存去向只发一次', async t => {
+    const time = { now: bjAt(15, 0, 0, 11) }
+    const options = { time, platforms: ['chat'], fakeCore: { defaultRoute: null } }
+    const first = await mainTurnHarness(t, options)
+    await first.fromQa('prior', '手机上打个招呼')
+    first.harness.account.state.listenDown = true
+    first.harness.account.state.drop()
+    await settle(first.harness.runtime)
+    const { turn } = first.harness.chat.addTurn({
+        inputs: [{ rpcId: 'desktop-offline', text: '桌面提问' }],
+        assistants: [{ text: '手机重连后收到的回复' }],
+        route: { to: 'origin' },
+    })
+    await settle(first.harness.runtime)
+    const decided = () => [...first.harness.tables.maps.main_turns.values()].filter(row => row.kind === 'turn' && row.turn === turn)
+    assert.deepEqual(decided(), [])
+    assert.equal(first.harness.account.state.sends.length, 0)
+    await first.close()
+
+    const second = await mainTurnHarness(t, { ...options, reopen: first.saved })
+    listenOptions(second.harness.account.state).onLive(true)
+    await second.harness.runtime.wake()
+    await settle(second.harness.runtime)
+    assert.deepEqual(second.harness.account.state.sends.map(send => send.text), ['手机重连后收到的回复'])
+    assert.equal(decided().length, 1)
+    assert.deepEqual(second.harness.core.delivered, [], '对账无需再次唤醒会话')
+    await second.close()
+
+    const third = await mainTurnHarness(t, { ...options, reopen: first.saved })
+    await third.harness.runtime.wake()
+    await settle(third.harness.runtime)
+    assert.deepEqual(third.harness.account.state.sends, [])
+    assert.deepEqual(third.harness.core.delivered, [])
+})
+
 test('攒着的回复过时了不发：之后用户说过话', async (t) => {
     const time = { now: bjAt(1, 0, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time })
@@ -5850,6 +6091,22 @@ test('中枢只有官方 QQ：回复因锚点过了窗口整批留待，对方�
 /** 程序经核心放进会话的一条话（kind 不是 user、带 deliveryKey）。 */
 const programInput = (key, text) => ({ rpcId: key, text, source: { kind: 'work', deliveryKey: key } })
 
+test('空会话接群：程序开启的第一轮按出口去向发回群', async (t) => {
+    const { harness, other } = await sessionsHarness(t, { runtime: { now: () => bjAt(14, 0, 0, 11) } })
+    const result = await harness.runtime.bindGroup({ caller: SESSION_ID, group: '888', sessionId: OTHER_SESSION, sessionTitle: '示例书' })
+    assert.equal(result.status, 'bound')
+    const from = [...harness.tables.maps.main_turns.values()].find(row => row.kind === 'from' && row.sessionId === OTHER_SESSION)
+    assert.equal(from?.seq, -1)
+
+    other.addTurn({ inputs: [programInput('work-1', '在群里说一声')], assistants: [{ text: '初稿好了' }], route: { to: 'exit' } })
+    await settle(harness.runtime)
+    assert.deepEqual(sendsTo(harness, 'group:888'), [GROUP_NOTICES.bound('示例书')])
+
+    await fromGroup(harness, 'g-1', '群里的第一条消息', { groupName: '闲聊', group: '888' })
+    await settle(harness.runtime)
+    assert.deepEqual(sendsTo(harness, 'group:888'), [GROUP_NOTICES.bound('示例书'), '初稿好了'])
+})
+
 test('中枢里没有渠道输入的轮按去向：休息时段里代用户的（定时提醒）立即发；{to:"none"} 的不发；没有去向记录的不发、报一次；别的留到时段结束', async (t) => {
     const time = { now: bjAt(0, 30, 0, 11) }
     const { harness, fromQa, turn } = await mainTurnHarness(t, { time, fakeCore: { defaultRoute: null } })
@@ -5968,6 +6225,490 @@ test('接群会话回原处的轮按谁开的：用户在桌面上说的立即�
     await settle(harness.runtime)
     assert.deepEqual(harness.account.state.sends.slice(before).map(send => send.text), ['桌面上的回答', '样图三张好了', '回群友'], '程序和群友开的到点发；[不发]、外部调用方和父会话开的始终不发')
     assert.ok(!harness.core.reports.some(item => /undelivered|no-turn-route/.test(item.kind)), '不发不算没送到，也不报')
+})
+
+async function teamQQHarness(t, saved = {}, project = createChatSession(PROJECT_SESSION)) {
+    const harness = await createHarness({
+        account: true,
+        accountId: 'qq-account',
+        extraChats: [project],
+        admit: async (message, binding) => {
+            const requestId = computeRequestId(binding, message.messageId, message.relayed)
+            const original = project.appendSpliced(`native-${message.messageId}`, requestId, message.text)
+            return { status: 'accepted', sessionId: binding.sessionId, requestId, messageId: original.id, seq: original.seq }
+        },
+        ...saved,
+        runtime: {
+            resolveGroup: voyageResolver,
+            teamGroupTarget: id => id === PROJECT_SESSION ? '777' : null,
+            ...saved.runtime,
+        },
+        seed: saved.tables ? undefined : async ({ tables, credentials }) => {
+            await seedBinding(tables, credentials, { platform: 'qq-account', accountId: 'account-qa', senderId: 'owner-qa' })
+            await seedBinding(tables, credentials, { platform: 'qq', accountId: 'account-qq', senderId: 'owner-qq' })
+        },
+    })
+    t.after(() => harness.runtime.close())
+    await settle(harness.runtime)
+    const receive = (messageId, text, fields = {}) => listenOptions(harness.account.state).onMessage({
+        kind: 'group', platform: 'qq-account', accountId: 'account-qa', conversationId: 'group:777',
+        senderId: 'owner-qa', groupName: '项目-远航', messageId, text, ...fields,
+    }, { messageId, groupId: '777' })
+    return { harness, project, receive }
+}
+
+test('QQ 小号群绑定回复逐张发送原图并附编号说明', async (t) => {
+    const { pictures: [first, second], compositeDir } = await outboundPictures(t, 2)
+    const { harness, project, receive } = await teamQQHarness(t, { runtime: { compositeDir } })
+    await receive('g-images', '发到群里看看')
+    await settle(harness.runtime)
+    const [{ binding, message }] = harness.ingressLog.admits
+    const requestId = computeRequestId(binding, message.messageId, message.relayed)
+    const text = `群里的两张图。![初稿](${first})\n![定稿](${second})`
+    project.addTurn({ inputs: [{ rpcId: requestId }], assistants: [{ text }] })
+    await settle(harness.runtime)
+
+    const sends = harness.account.state.sends
+    assert.ok(sends.every(send => send.peerId === 'group:777'))
+    assert.deepEqual(sends.map(send => send.image?.path ?? send.text), ['群里的两张图。', '图 1/2：初稿', first, '图 2/2：定稿', second])
+    await assert.rejects(readdir(compositeDir), { code: 'ENOENT' })
+})
+
+test('团队 QQ 群改绑普通会话后，新消息与图片走新会话，回复发回群', async t => {
+    const project = createChatSession(PROJECT_SESSION)
+    const other = createChatSession(OTHER_SESSION)
+    const teamMessages = []
+    const { harness, receive } = await teamQQHarness(t, {
+        extraChats: [project, other],
+        admit: async (message, binding) => {
+            const requestId = computeRequestId(binding, message.messageId, message.relayed)
+            const original = other.appendSpliced(`native-${message.messageId}`, requestId, message.text)
+            return { status: 'accepted', sessionId: binding.sessionId, requestId, messageId: original.id, seq: original.seq }
+        },
+        runtime: {
+            teamGroupInbound: groupId => groupId === '777',
+            admitTeamGroupMessage: async message => {
+                teamMessages.push(message.platformMessageId)
+                return { status: 'accepted' }
+            },
+        },
+    }, project)
+    await receive('before-rebind', '改绑前给团队')
+    await settle(harness.runtime)
+    assert.deepEqual(teamMessages, ['before-rebind'])
+    assert.equal(harness.ingressLog.admits.length, 0)
+
+    harness.account.state.groupList = [{ groupId: '777', name: '项目-远航' }]
+    const moved = await harness.runtime.bindGroup({ caller: SESSION_ID, group: '777', sessionId: OTHER_SESSION })
+    assert.equal(moved.status, 'rebound', moved.reason)
+    const images = [PNG]
+    await receive('after-rebind', '改绑后给新会话', { originalText: '  改绑后给新会话  ', images })
+    await settle(harness.runtime)
+    assert.deepEqual(teamMessages, ['before-rebind'])
+    assert.equal(harness.ingressLog.admits.length, 1)
+    const [{ binding, message }] = harness.ingressLog.admits
+    assert.equal(binding.sessionId, OTHER_SESSION)
+    assert.equal(message.text, '改绑后给新会话')
+    assert.deepEqual(message.images, images)
+
+    assert.equal(harness.runtime.teamGroupInbound(PROJECT_SESSION), false)
+    other.addTurn({ inputs: [spokenBy('new-desk', '桌面发问', { kind: 'user' }, 'user')], assistants: [{ text: '新会话的回复' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.equal(sendsTo(harness, 'group:777').at(-1), '新会话的回复')
+})
+
+test('团队 QQ 群纯表情正常准入，后续带引用的消息保留引用行', async t => {
+    const calls = []
+    const { harness, receive } = await teamQQHarness(t, { runtime: {
+        teamGroupInbound: groupId => groupId === '777',
+        admitTeamGroupMessage: async ({ text, images }) => {
+            calls.push({ text, images })
+            return { status: text === '' ? 'blocked' : 'accepted' }
+        },
+    } })
+    assert.equal((await receive('emoji-only', '[表情]', { originalText: '' })).status, RECEIVE.PERSISTED)
+    await settle(harness.runtime)
+    assert.equal((await receive('quoted', '回复', { originalText: '  回复  ', quote: { text: '上一条消息' } })).status, RECEIVE.PERSISTED)
+    await settle(harness.runtime)
+
+    assert.deepEqual(calls, [
+        { text: '[表情]', images: [] },
+        { text: '〔引用：上一条消息〕\n  回复  ', images: [] },
+    ])
+    assert.deepEqual(incomingRows(harness).map(([, row]) => row.state), ['forwarded', 'forwarded'])
+    assert.equal(harness.ingressLog.admits.length, 0)
+})
+
+test('团队群入站合并 QQ 原件和图片，失败后按同一身份重试，确认后清除原件', async t => {
+    const time = { now: bjAt(12, 0, 0, 11) }
+    const firstReceivedAt = time.now
+    const spokeAt = firstReceivedAt - 1000
+    const calls = []
+    let outcome = 'blocked'
+    const { harness, receive } = await teamQQHarness(t, { runtime: {
+        now: () => time.now,
+        mergeTextMs: 1000,
+        mergeImageMs: 1000,
+        teamGroupInbound: groupId => groupId === '777',
+        admitTeamGroupMessage: async message => {
+            calls.push(message)
+            if (outcome === 'throws') throw new Error('团队入口暂时不可用')
+            return { status: outcome }
+        },
+    } })
+    const groupId = '777'
+    const images = [{ mediaType: 'image/png', data: 'AAAA' }]
+    assert.equal(harness.runtime.teamGroupInbound(PROJECT_SESSION), false)
+    const firstMessage = { time: spokeAt, originalText: '  第一句  ' }
+    assert.equal((await receive('team-1', '第一句', firstMessage)).status, RECEIVE.PERSISTED)
+    assert.equal(harness.runtime.teamGroupInbound(PROJECT_SESSION), true)
+    assert.equal(harness.runtime.teamGroupInbound(OTHER_SESSION), false)
+    time.now += 10
+    assert.equal((await receive('team-2', '第二句')).status, RECEIVE.PERSISTED)
+    time.now += 10
+    assert.equal((await receive('team-3', '', { images })).status, RECEIVE.PERSISTED)
+    await settle(harness.runtime)
+    assert.equal(calls.length, 0, '合并的安静期尚未结束')
+
+    time.now += 1000
+    await settle(harness.runtime)
+    const expected = {
+        groupId,
+        bindingId: harness.tables.maps.bindings.get('qq-account-group-777').bindingId,
+        platformMessageId: 'team-1',
+        text: '  第一句  \n第二句',
+        images,
+        spokeAt,
+        receivedAt: firstReceivedAt,
+    }
+    assert.deepEqual(calls.at(-1), expected)
+    const originals = () => incomingRows(harness).map(([, row]) => row)
+    assert.deepEqual(originals().map(row => [row.state, row.text]), [['queued', '  第一句  '], ['queued', '第二句'], ['queued', '']])
+    assert.deepEqual(originals()[2].images, images)
+
+    time.now = firstReceivedAt + 5 * 60_000
+    const retried = { ...expected, receivedAt: time.now }
+    outcome = 'throws'
+    const attempts = calls.length
+    await settle(harness.runtime)
+    assert.ok(calls.length > attempts)
+    assert.ok(originals().every(row => row.state === 'queued'))
+
+    outcome = 'accepted'
+    await settle(harness.runtime)
+    assert.deepEqual(originals().map(row => [row.state, row.text, row.images]), [
+        ['forwarded', null, undefined], ['forwarded', null, undefined], ['forwarded', null, null],
+    ])
+    assert.ok(originals().every(row => [row.requestId, row.nativeMessageId, row.nativeSeq].every(value => value === null)))
+    assert.equal(originals()[0].groupOriginalText, undefined)
+    const acceptedAttempts = calls.length
+    assert.ok(acceptedAttempts > attempts)
+    assert.equal((await receive('team-1', '第一句')).status, RECEIVE.DUPLICATE)
+    await settle(harness.runtime)
+    assert.equal(calls.length, acceptedAttempts)
+    for (const call of calls.slice(0, attempts)) assert.deepEqual(call, expected)
+    for (const call of calls.slice(attempts)) assert.deepEqual(call, retried)
+    assert.equal(harness.ingressLog.admits.length, 0)
+    assert.ok(!harness.ingressLog.created.some(({ binding }) => binding.sessionId === PROJECT_SESSION))
+    assert.equal(outgoingRows(harness).length, 0)
+})
+
+test('团队群入站重试单条原件时，后来到的消息保留自己的身份及正文', async t => {
+    const time = { now: bjAt(12, 0, 0, 11) }
+    const accepted = new Map()
+    let failAfterAccept = true
+    const { harness, receive } = await teamQQHarness(t, { runtime: {
+        now: () => time.now,
+        mergeTextMs: 1000,
+        teamGroupInbound: groupId => groupId === '777',
+        admitTeamGroupMessage: async ({ platformMessageId, text }) => {
+            if (!accepted.has(platformMessageId)) accepted.set(platformMessageId, text)
+            if (failAfterAccept) throw new Error('账本已收件，回执丢失')
+            return { status: 'accepted' }
+        },
+    } })
+    await receive('first', '第一句')
+    time.now += 1000
+    await settle(harness.runtime)
+    assert.deepEqual([...accepted], [['first', '第一句']])
+    assert.equal(incomingRows(harness)[0][1].state, 'queued')
+
+    await receive('second', '后来的一句')
+    time.now += 1000
+    failAfterAccept = false
+    await settle(harness.runtime)
+    assert.deepEqual([...accepted], [['first', '第一句'], ['second', '后来的一句']])
+    assert.ok(incomingRows(harness).every(([, row]) => row.state === 'forwarded'))
+})
+
+test('团队群入站启用时普通回合回复由团队发送，关闭时按原渠道收发', async t => {
+    let enabled = true
+    const { harness, project, receive } = await teamQQHarness(t, { runtime: {
+        teamGroupInbound: groupId => enabled && groupId === '777',
+        admitTeamGroupMessage: async () => ({ status: 'accepted' }),
+    } })
+    await receive('g-team-enabled', '先接群')
+    await settle(harness.runtime)
+    project.addTurn({ inputs: [spokenBy('team-desk', '桌面发问', { kind: 'user' }, 'user')], assistants: [{ text: '团队会话的桌面回复' }], route: { to: 'origin' } })
+    project.addTurn({ inputs: [{ rpcId: 'team-program' }], assistants: [{ text: '代用户回复' }], route: { to: 'exit', onBehalfOfUser: true } })
+    await settle(harness.runtime)
+    assert.deepEqual(sendsTo(harness, 'group:777'), [])
+
+    enabled = false
+    await receive('g-team-disabled', '原渠道输入')
+    await settle(harness.runtime)
+    assert.deepEqual(harness.ingressLog.admits.map(({ message }) => message.text), ['原渠道输入'])
+    project.addTurn({ inputs: [spokenBy('legacy-desk', '桌面再问', { kind: 'user' }, 'user')], assistants: [{ text: '按原渠道回复' }], route: { to: 'origin' } })
+    await settle(harness.runtime)
+    assert.deepEqual(sendsTo(harness, 'group:777'), ['按原渠道回复'])
+})
+
+test('程序群发等待小号的最终回执，从观察到的目标发给机器人群，重启后继续未发送的片', async t => {
+    const { harness, project, receive } = await teamQQHarness(t)
+    await receive('g-bind', '先接群')
+    await settle(harness.runtime)
+    const botGroup = 'development-fake-group'
+    const botTarget = { platform: 'qq', groupOpenid: botGroup }
+    const accountTarget = { platform: 'qq-account', groupId: '777', sessionId: PROJECT_SESSION }
+    const send = (runtime, target, deliveryKey, text, fallback) => runtime.sendProgramGroup({ target, text, deliveryKey, fallback })
+    assert.equal((await send(harness.runtime, botTarget, 'before-observation', '还未观察')).status, 'failed')
+    await listenOptions(harness.qq.state).onGroupObserved({ platform: 'qq', accountId: 'account-qq', groupOpenid: botGroup })
+    assert.equal(harness.ingressLog.admits.length, 1)
+
+    const receipt = deferred()
+    const ordinaryReceipt = harness.account.state.sendImpl
+    harness.account.state.sendImpl = () => receipt.promise
+    let final = null
+    const sending = send(harness.runtime, accountTarget, 'from-program', '发给小号群').then(result => { final = result })
+    await waitFor(() => harness.account.state.sends.length === 1, '小号开始发群')
+    assert.equal(final, null)
+    receipt.resolve(await ordinaryReceipt())
+    await sending
+    assert.equal(final.status, 'sent')
+
+    const text = `第一片原文\n${'@programmer'.repeat(120)}`
+    const initialReceipt = harness.qq.state.sendImpl
+    harness.qq.state.sendImpl = async () => {
+        if (harness.qq.state.sends.length === 2) throw Object.assign(new Error('平台拒收'), { definitelyRejected: true })
+        return initialReceipt()
+    }
+    assert.equal((await send(harness.runtime, botTarget, 'split', text)).status, 'failed')
+    const botFirst = harness.qq.state.sends[0].text
+    await harness.runtime.close()
+    const { harness: restored } = await teamQQHarness(t, { tables: harness.tables, credentials: harness.credentials }, project)
+    assert.equal((await send(restored.runtime, botTarget, 'split', text)).status, 'failed')
+    assert.equal((await send(restored.runtime, accountTarget, 'split', text, true)).status, 'sent')
+    assert.equal((await send(restored.runtime, accountTarget, 'from-program', '发给小号群')).status, 'sent')
+    assert.equal(restored.qq.state.sends.length, 0)
+    assert.equal(botFirst + restored.account.state.sends.map(request => request.text).join(''), text)
+    assert.equal((await send(restored.runtime, botTarget, 'after-restart', '机器人主动群发')).status, 'sent')
+    assert.equal(restored.qq.state.sends[0].groupOpenid, botGroup)
+})
+
+test('官方 QQ 机器人群事件记录观测日志（含事件名、有无 group_openid、是否落库，不含正文与凭据）', async t => {
+    const logs = []
+    const { harness } = await teamQQHarness(t, { runtime: { log: line => logs.push(line) } })
+    const opts = listenOptions(harness.qq.state)
+    const groupOpenid = 'SECRET-GROUP-OPENID-DEMO'
+
+    await opts.onGroupObserved({ platform: 'qq', accountId: 'account-qq', groupOpenid, eventType: 'GROUP_MESSAGE_CREATE' })
+    await opts.onGroupObserved({ platform: 'qq', accountId: 'account-qq', groupOpenid, eventType: 'GROUP_AT_MESSAGE_CREATE' })
+    opts.onGroupEvent({ platform: 'qq', accountId: 'account-qq', eventType: 'GROUP_AT_MESSAGE_CREATE', hasGroupOpenid: false, persisted: false, reason: 'missing-group-openid' })
+
+    assert.deepEqual(harness.runtime.observedBotGroups(), [groupOpenid])
+    assert.equal(logs.length, 3)
+    assert.match(logs[0], /event=GROUP_MESSAGE_CREATE hasGroupOpenid=true persisted=true outcome=saved/)
+    assert.match(logs[1], /event=GROUP_AT_MESSAGE_CREATE hasGroupOpenid=true persisted=true outcome=already-recorded/)
+    assert.match(logs[2], /event=GROUP_AT_MESSAGE_CREATE hasGroupOpenid=false persisted=false outcome=missing-group-openid/)
+    for (const line of logs) {
+        assert.ok(!line.includes(groupOpenid), '观测日志不写 group_openid 原值')
+        assert.ok(!line.includes('account-qq'), '观测日志不写账号凭据')
+    }
+})
+
+test('机器人已登记群目标但监听未就绪时，群消息改走小号并继续发送', async t => {
+    const { harness, receive } = await teamQQHarness(t)
+    await receive('bind-offline', '先接群')
+    await settle(harness.runtime)
+    const groupOpenid = 'development-fake-group'
+    await listenOptions(harness.qq.state).onGroupObserved({ platform: 'qq', accountId: 'account-qq', groupOpenid })
+    harness.qq.state.listenDown = true
+    harness.qq.state.drop()
+    await waitFor(() => !channel(harness, 'qq').connected, '机器人断开')
+
+    const target = { platform: 'qq-account', groupId: '777', sessionId: PROJECT_SESSION }
+    const text = '【程序】机器人断开时的消息'
+    const delivery = { deliveryKey: 'bot-disconnected', text }
+    const first = await harness.runtime.sendProgramGroup({ ...delivery, target: { platform: 'qq', groupOpenid } })
+    assert.equal(first.status, 'failed')
+    await harness.runtime.sendProgramGroup({ ...delivery, target, fallback: true })
+    await harness.runtime.sendProgramGroup({ target, deliveryKey: 'after-disconnection', text: '【制作人】后续消息' })
+    assert.deepEqual(harness.qq.state.sends, [])
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), [text, '【制作人】后续消息'])
+})
+
+test('机器人和小号的监听均未就绪时，小号等就绪后再发送同一条群消息', async t => {
+    const { harness, receive } = await teamQQHarness(t)
+    await receive('bind-both-offline', '先接群')
+    await settle(harness.runtime)
+    const groupOpenid = 'development-fake-group'
+    await listenOptions(harness.qq.state).onGroupObserved({ platform: 'qq', accountId: 'account-qq', groupOpenid })
+    for (const platform of [harness.qq, harness.account]) {
+        platform.state.listenDown = true
+        platform.state.drop()
+    }
+    await waitFor(() => !channel(harness, 'qq').connected && !channel(harness, 'qq-account').connected, '两路监听断开')
+
+    const delivery = { deliveryKey: 'both-disconnected', text: '【程序】等小号恢复的消息' }
+    const bot = { ...delivery, target: { platform: 'qq', groupOpenid } }
+    const account = { ...delivery, target: { platform: 'qq-account', groupId: '777', sessionId: PROJECT_SESSION }, fallback: true }
+    assert.equal((await harness.runtime.sendProgramGroup(bot)).status, 'failed')
+    assert.equal((await harness.runtime.sendProgramGroup(account)).status, 'unavailable')
+    assert.deepEqual(sendsTo(harness, 'group:777'), [])
+
+    harness.account.state.listenDown = false
+    await harness.runtime.reconnect('qq-account')
+    await waitFor(() => channel(harness, 'qq-account').connected, '小号监听恢复')
+    assert.equal((await harness.runtime.sendProgramGroup(account)).status, 'sent')
+    assert.deepEqual(sendsTo(harness, 'group:777'), [delivery.text])
+    assert.deepEqual(harness.qq.state.sends, [])
+})
+
+test('长群消息重启补发时只重试不明片，再发送未发的尾片', async t => {
+    const { harness, project, receive } = await teamQQHarness(t)
+    await receive('bind-retry', '先接群')
+    await settle(harness.runtime)
+    const target = { platform: 'qq-account', groupId: '777', sessionId: PROJECT_SESSION }
+    const text = '甲'.repeat(1000) + '乙'.repeat(1000) + '末片'
+    const delivery = { target, deliveryKey: 'split-uncertain', text }
+    const accept = harness.account.state.sendImpl
+    harness.account.state.sendImpl = async request => {
+        if (request.text.startsWith('乙')) throw new Error('发送结果不明')
+        return accept(request)
+    }
+    assert.equal((await harness.runtime.sendProgramGroup(delivery)).status, 'unknown')
+    const [first, uncertain] = harness.account.state.sends.map(send => send.text)
+    assert.equal(harness.account.state.sends.length, 2)
+    await harness.runtime.close()
+
+    const { harness: restored } = await teamQQHarness(t, { tables: harness.tables, credentials: harness.credentials }, project)
+    assert.equal((await restored.runtime.sendProgramGroup({ ...delivery, retry: true })).status, 'sent')
+    assert.equal((await restored.runtime.sendProgramGroup({ ...delivery, retry: true })).status, 'sent')
+    const resent = restored.account.state.sends.map(send => send.text)
+    assert.deepEqual(resent, [uncertain, '末片'])
+    assert.equal(first + resent.join(''), text)
+})
+
+test('用户引用同步卡片时，制作人收到原 QQ 引文且没有经历链接', async t => {
+    const { harness, receive } = await teamQQHarness(t)
+    await receive('bind-quote', '先接群')
+    await settle(harness.runtime)
+    const text = '【制作人】待拍板卡片的 QQ 引文保留原样\n  第二行有空格，第三行继续说明这个待拍板的问题和选项。'
+    const receiptId = 'qq-synced-card'
+    harness.account.state.sendImpl = async () => ({ kind: 'platform-accepted', platformMessageId: receiptId })
+    const sent = await harness.runtime.sendProgramGroup({
+        target: { platform: 'qq-account', groupId: '777', sessionId: PROJECT_SESSION }, deliveryKey: 'quoted-decision', text,
+    })
+    assert.equal(sent.status, 'sent')
+    await receive('quote-synced-card', '我选 A', { quote: { platformMessageId: receiptId, label: 'QQ 小号', text } })
+    await settle(harness.runtime)
+    const admitted = harness.ingressLog.admits.at(-1)
+    assert.ok(admitted.message.text.includes(text))
+    assert.match(admitted.message.text, /QQ 小号[\s\S]*我选 A/)
+    assert.doesNotMatch(admitted.message.text, /dsh:/)
+})
+
+test('接群的 team 会话只发用户开启、插话和接着回答用户的轮', async t => {
+    const { harness, project, receive } = await teamQQHarness(t)
+    await receive('g-turn', '先接群')
+    await settle(harness.runtime)
+    const turn = (key, inputs, text, route, trigger) => project.addTurn({
+        inputs: [spokenBy(key, '程序叫醒', { kind: 'program', plugin: 'mind-framework-work' }), ...inputs],
+        assistants: [{ text }], route, trigger,
+    })
+    turn('wake', [], '程序回复', { to: 'origin' })
+    turn('nudge', [], '程序指定群的回复', { to: 'exit' })
+    project.addTurn({ inputs: [programInput('unmarked', '没标作者的输入')], assistants: [{ text: '认不出是谁开的轮的回复' }], route: { to: 'exit' } })
+    project.addTurn({ inputs: [spokenBy('peer', '别的会话转来', { kind: 'session', sessionId: 'peer-session' })], assistants: [{ text: '别的会话开的轮的回复' }], route: { to: 'exit' } })
+    project.addTurn({ inputs: [{ rpcId: 'desktop', text: '桌面上开一轮' }], assistants: [{ text: '回桌面发言' }], route: { to: 'origin' } })
+    turn('steer', [{ rpcId: 'user-steer', text: '用户桌面插话' }], '回插话', { to: 'none' }, 'desktop-3-steer')
+    project.addTurn({ inputs: [{ rpcId: 'retry-user', text: '另一条桌面发言' }], endKind: 'error', route: { to: 'origin' } })
+    turn('retry', [], '接着回用户', { to: 'origin' })
+    await settle(harness.runtime)
+    assert.deepEqual(harness.account.state.sends.map(send => send.text), ['回桌面发言', '回插话', '接着回用户'])
+})
+
+test('只从制作人本轮领走的绑定群输入取单条原文，合并和引用说明不会进入原话', async t => {
+    const { harness, project, receive } = await teamQQHarness(t, { runtime: { mergeTextMs: 1000 } })
+    const raw = '  选 A  \n'
+    await assert.rejects(receive('other-author', '假冒', { senderId: 'not-owner' }))
+    await receive('first', raw, { quote: { text: '待拍板第 1 版' } })
+    await receive('second', '还有一句')
+    harness.advance(1000)
+    await settle(harness.runtime)
+    const [admitted] = harness.ingressLog.admits
+    assert.match(admitted.message.text, /待拍板第 1 版[\s\S]*选 A[\s\S]*还有一句/)
+    const requestId = computeRequestId(admitted.binding, admitted.message.messageId, false)
+    const input = () => harness.runtime.groupDecisionInput({ sessionId: PROJECT_SESSION, groupId: '777', quote: raw })
+    assert.equal(await input(), null, '入箱后尚未领走')
+    project.append('turn/start', { turn: 0 })
+    project.append('user/message', { id: project.spliceOf(requestId).id, source: stampedSource(requestId) })
+    assert.equal((await input()).quote, raw)
+    assert.equal(await harness.runtime.groupDecisionInput({ sessionId: PROJECT_SESSION, groupId: '888', quote: raw }), null)
+    assert.equal(await harness.runtime.groupDecisionInput({ sessionId: SESSION_ID, groupId: '777', quote: raw }), null)
+    assert.equal(await harness.runtime.groupDecisionInput({ sessionId: PROJECT_SESSION, groupId: '777', quote: '假冒' }), null)
+    project.append('turn/end', { turn: 0, reason: { kind: 'completed' } })
+    assert.equal(await input(), null)
+})
+
+test('QQ 群消息时间快两秒时，制作人仍按用户看到的版次代录', async t => {
+    const { harness: createTeamHarness, ROSTER } = await import('../../team/test/team-harness.mjs')
+    let now = Date.parse('2026-11-24T06:00:00Z')
+    const groupId = '777'
+    const { harness, project, receive } = await teamQQHarness(t, { runtime: { now: () => now } })
+    await receive('bind-decision', '先接群')
+    await settle(harness.runtime)
+
+    const team = createTeamHarness({
+        sessions: { [PROJECT_SESSION]: { team: 'demo', member: 'prod' } },
+        groups: [PROJECT_SESSION], install: false,
+        config: { groupSync: { demo: { bindingTarget: groupId, groupOpenid: 'development-fake-group' } } },
+    })
+    team.ctx.get = key => key === 'assistantChannels' ? harness.runtime : undefined
+    team.mount()
+    t.after(() => team.dispose())
+    await team.call('team_roster_set', { team: 'demo', members: ROSTER })
+    team.as(PROJECT_SESSION)
+    const proposal = {
+        question: '走北门吗？', why: '出发前确定路线',
+        options: [{ id: 'A', title: '走北门', consequence: '路程更短', cost: '要过桥' }],
+    }
+    const waitForRevision = async revision => {
+        await waitFor(() => sendsTo(harness, `group:${groupId}`).some(text => text.includes(`第 ${revision} 版`)), `待拍板第 ${revision} 版进群`)
+        await settle(harness.runtime)
+    }
+    const card = await team.call('team_board_create', { block: 'decide', title: '出发路线', proposal })
+    await waitForRevision(card.revision)
+
+    now += 1000
+    const quote = '选 A。'
+    await receive('choose-route', quote, { time: now + 2000 })
+    await settle(harness.runtime)
+    const { binding, message } = harness.ingressLog.admits.at(-1)
+    const requestId = computeRequestId(binding, message.messageId, false)
+    project.append('turn/start', { turn: 0 })
+    project.append('user/message', { id: project.spliceOf(requestId).id, source: stampedSource(requestId) })
+
+    // 回复之后、QQ 时间之前，群里先改提案再发回原提案。
+    now += 1000
+    const changed = await team.call('team_board_update', { id: card.id, revision: card.revision, proposal: { ...proposal, question: '改走南门吗？' } })
+    await waitForRevision(changed.revision)
+    const restored = await team.call('team_board_update', { id: card.id, revision: changed.revision, proposal })
+    await waitForRevision(restored.revision)
+
+    const recorded = await team.call('team_decide_record', { id: card.id, expectedRevision: card.revision, kind: 'choose', choice: 'A', quote })
+    assert.equal(recorded.item.status, 'done')
+    assert.equal(recorded.approval.revision, card.revision)
 })
 
 test('没有渠道输入的轮，结果是"不发"但交了文件的：只发文件、不发那句不发标记；整条 [不发] 又没有文件的，什么都不发', async (t) => {
@@ -6351,6 +7092,81 @@ test('原渠道片与改道片同批：续发时只取本批投递', async t => 
 })
 
 /* ---------------------------- 自查（原来 Watchdog 读渠道的状态做的） ---------------------------- */
+
+test('入站卡滞按绑定汇总，去重、恢复与解绑消警，扫描保留原件', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const createdAt = bjAt(12, 0, 0, 11)
+    let now = createdAt
+    const { harness, receive } = await teamQQHarness(t, { runtime: {
+        now: () => now,
+        staleIncomingMinutes: 1,
+        teamGroupInbound: id => id === '777',
+        admitTeamGroupMessage: async () => ({ status: 'blocked' }),
+    } })
+    await receive('stuck-queued', '待准入')
+    await receive('stuck-unknown', '结果不明')
+    await settle(harness.runtime)
+    harness.runtime.checkStaleIncoming()
+    harness.core.reports.length = 0
+
+    const groupKey = 'qq-account-group-777'
+    const binding = harness.tables.maps.bindings.get(groupKey)
+    const reports = () => harness.core.reports.filter(({ kind, data }) =>
+        kind === 'channels/incoming-stuck' && data.subject === binding.bindingId)
+    const table = harness.tables.maps.incoming
+    const [queued, unknown] = incomingRows(harness)
+    table.set(unknown[0], { ...unknown[1], state: 'unknown' })
+    const snapshot = incomingRows(harness)
+
+    now += 59_999
+    harness.runtime.checkStaleIncoming()
+    assert.equal(reports().length, 0)
+    now += 1
+    t.mock.timers.tick(5 * 60_000)
+    assert.deepEqual(incomingRows(harness), snapshot)
+    const [opened] = reports()
+    assert.equal(opened.sessionId, PROJECT_SESSION)
+    assert.deepEqual(opened.data, {
+        subject: binding.bindingId, persistent: true, count: 2, oldestCreatedAt: createdAt,
+        states: { queued: 1, unknown: 1 }, platform: 'qq-account', conversationId: 'group:777',
+    })
+    assert.match(opened.text, /项目-远航.*2 条.*待准入 1 条、结果不明 1 条.*1 分钟/)
+    now += 60_000
+    harness.runtime.checkStaleIncoming()
+    assert.equal(reports().length, 1)
+
+    table.set(unknown[0], { ...unknown[1], state: 'conflict' })
+    harness.runtime.checkStaleIncoming()
+    assert.deepEqual(reports()[1].data.states, { queued: 1, unknown: 0 })
+    table.set(queued[0], { ...queued[1], state: 'conflict' })
+    harness.runtime.checkStaleIncoming()
+    harness.runtime.checkStaleIncoming()
+    const resolved = { subject: binding.bindingId, resolved: true }
+    assert.equal(reports().length, 3)
+    assert.deepEqual(reports()[2].data, resolved)
+
+    table.set(queued[0], queued[1])
+    harness.runtime.checkStaleIncoming()
+    assert.equal(reports()[3].data.persistent, true)
+    assert.equal((await harness.runtime.unbindGroup({ group: '777', by: 'settings' })).status, 'unbound')
+    await settle(harness.runtime)
+    assert.equal(reports().length, 5)
+    assert.deepEqual(reports()[4].data, resolved)
+    assert.deepEqual(table.get(queued[0]), queued[1])
+    await harness.runtime.close()
+
+    const saved = { tables: harness.tables, credentials: harness.credentials }
+    const { harness: restarted } = await teamQQHarness(t, { ...saved, runtime: { now: () => now, staleIncomingMinutes: 1 } })
+    restarted.runtime.checkStaleIncoming()
+    const startup = restarted.core.reports.filter(({ kind }) => kind === 'channels/incoming-stuck')
+    assert.deepEqual(startup.map(({ data }) => data).sort((a, b) => a.subject.localeCompare(b.subject)),
+        [...harness.tables.maps.bindings.values()].map(({ bindingId }) => ({ subject: bindingId, resolved: true }))
+            .sort((a, b) => a.subject.localeCompare(b.subject)))
+    await restarted.runtime.close()
+    const { harness: disabled } = await teamQQHarness(t, { ...saved, runtime: { now: () => now, staleIncomingMinutes: 0 } })
+    disabled.runtime.checkStaleIncoming()
+    assert.ok(!disabled.core.reports.some(({ kind }) => kind === 'channels/incoming-stuck'))
+})
 
 test('自查：已绑定的平台连续两次不是已连接才报 channels/down（subject 是平台），并自己重连一次；同一次断开只报一次；恢复后报 resolved；刚启动时已连接的也报一次 resolved', async (t) => {
     const time = { now: bjAt(15, 0, 0, 11) }
@@ -7037,6 +7853,8 @@ test('前一批一直有进展、但总占着超过 orderMaxHoldMs：后面的�
 test('休息时段攒着的回复不挡别的批：时段结束前它没占队，另一批照常立即发', async (t) => {
     const { harness, time, records } = await orderHarness(t)
     time.now = bjAt(3, 0, 0, 11)
+    // 这条只看攒着的批不占队。他说过话就算醒着、攒着的当场发另有用例，这里把醒着判定关掉。
+    harness.core.provenance = { ...harness.core.provenance, userAwake: () => ({ awake: false }) }
     // 中枢自己的一轮（程序开的）：休息时段里攒到 8 点，不发。
     harness.chat.addTurn({ assistants: [{ text: '【后台一轮】攒着' }] })
     await settle(harness.runtime)
@@ -7910,6 +8728,217 @@ test('not_ready 夜里不发；白天不依赖醒着判断；没有私聊绝不�
     assert.equal(result.sent[0].status, 'unavailable')
     assert.equal(h.account.state.sends.length, 0)
     h.core.provenance = { ...original, userAwake: savedAwake }
+})
+
+function receiveQq(harness, messageId, text, time) {
+    return listenOptions(harness.qq.state).onMessage({
+        kind: 'private', platform: 'qq', accountId: 'account-1', conversationId: 'owner-1',
+        senderId: 'owner-1', messageId, text, time,
+    }, anchorOf(messageId))
+}
+
+/** development_fake：原件已经提交，收件仍占着键；同域下一次写入可以继续。 */
+function holdCommittedIncoming(tables, messageId) {
+    const committed = deferred()
+    const release = deferred()
+    const open = tables.domain.table
+    tables.domain.table = name => {
+        const table = open(name)
+        if (name !== 'incoming') return table
+        const put = table.put
+        table.put = async (key, row) => {
+            const saved = await put(key, row)
+            if (row.platformMessageId === messageId && row.state === 'queued') {
+                committed.resolve(key)
+                await release.promise
+            }
+            return saved
+        }
+        return table
+    }
+    return { committed, release }
+}
+
+test('userSpoke 永不返回时首收、重推和关闭照常', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const core = fakeCore()
+    let calls = 0
+    core.provenance = { ...core.provenance, userSpoke: () => { calls += 1; return new Promise(() => {}) } }
+    const h = await createHarness({ core, seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}) })
+    await settle(h.runtime)
+
+    assert.deepEqual(await receiveQq(h, 'stuck', '本人来信'), { status: RECEIVE.PERSISTED })
+    assert.deepEqual(await receiveQq(h, 'stuck', '本人来信'), { status: RECEIVE.DUPLICATE })
+    assert.equal(calls, 1)
+    await h.runtime.close()
+    assert.equal(channel(h, 'qq').phase, 'closed')
+    t.mock.timers.tick(30_000)
+    assert.deepEqual(core.reports.filter(report => report.kind === 'channels/receive-slow'), [])
+})
+
+for (const fails of [false, true]) {
+    test(`userSpoke 卡着也按合并安静期准入，${fails ? '报错' : '写完'}后再唤醒一次不重复准入`, async t => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-24T04:00:00Z') })
+        const spoke = deferred()
+        const core = fakeCore()
+        core.provenance = { ...core.provenance, userSpoke: () => spoke.promise }
+        const h = await createHarness({
+            core, seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+            runtime: { now: () => Date.now(), mergeTextMs: 20_000 },
+        })
+        t.after(() => h.runtime.close())
+        await settle(h.runtime)
+
+        assert.deepEqual(await receiveQq(h, 'spoke-stuck', '发言记录卡着'), { status: RECEIVE.PERSISTED })
+        const [[key]] = incomingRows(h)
+        const slowReports = () => core.reports.filter(report => report.kind === 'channels/receive-slow').map(report => report.data)
+        await flush()
+        t.mock.timers.tick(19_999)
+        await flush()
+        assert.equal(h.ingressLog.admits.length, 0, '合并安静期内不准入')
+        t.mock.timers.tick(1)
+        await waitFor(() => h.ingressLog.admits.length === 1, '发言记录卡着，安静期满照常准入')
+        t.mock.timers.tick(10_000)
+        assert.deepEqual(slowReports(), [{ platform: 'qq', key, stage: 'userSpoke' }])
+
+        if (fails) spoke.reject(new Error('发言记录写入失败'))
+        else spoke.resolve(true)
+        await waitFor(() => slowReports().length === 2, '发言记录落定后补报总耗时')
+        assert.deepEqual(slowReports()[1], { platform: 'qq', key, stage: 'userSpoke', elapsedMs: 30_000 })
+        await settle(h.runtime)
+        assert.equal(h.ingressLog.admits.length, 1, '落定后的唤醒不重复准入')
+        assert.equal(core.reports.filter(report => report.kind === 'channels/user-spoke-write-failed').length, Number(fails))
+    })
+}
+
+test('已提交原件的重推在键仍被占用时回 DUPLICATE', async t => {
+    const tables = createTables()
+    const { committed, release } = holdCommittedIncoming(tables, 'held-receive')
+    const h = await createHarness({ tables, seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}) })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+
+    const receiving = receiveQq(h, 'held-receive', '原件')
+    try {
+        await committed.promise
+        let duplicate
+        const retry = receiveQq(h, 'held-receive', '原件').then(result => { duplicate = result })
+        await waitFor(() => duplicate !== undefined, '收件键放开之前判重')
+        assert.deepEqual(duplicate, { status: RECEIVE.DUPLICATE })
+        await retry
+    } finally {
+        release.resolve()
+        assert.deepEqual(await receiving, { status: RECEIVE.PERSISTED })
+    }
+})
+
+for (const merged of [false, true]) {
+    test(`${merged ? '连发合并' : '单条'}占键时跳过本绑定，其他出站继续`, async t => {
+        const tables = createTables()
+        const { committed, release } = holdCommittedIncoming(tables, 'held')
+        const time = { now: 30_000_000 }
+        const h = await createHarness({
+            tables, account: true,
+            seed: async ({ tables, credentials }) => {
+                await seedBinding(tables, credentials, {})
+                await seedBinding(tables, credentials, { platform: 'chat', accountId: 'account-qa', senderId: 'owner-qa' })
+            },
+            runtime: { now: () => time.now, mergeTextMs: 2000 },
+        })
+        t.after(() => h.runtime.close())
+        await settle(h.runtime)
+        await fromAccount(h, 'other-anchor', '给另一个绑定的来信')
+        time.now += 2000
+        await settle(h.runtime)
+        assert.equal(h.ingressLog.admits.length, 1)
+
+        // 发言记录一直卡着；占键的收件放开以后照常准入，后到的不插队。
+        h.core.provenance = { ...h.core.provenance, userSpoke: () => new Promise(() => {}) }
+        if (merged) await receiveQq(h, 'first', '最早一句')
+        time.now += 1
+        const receiving = receiveQq(h, 'held', '占键的一句')
+        try {
+            await committed.promise
+            time.now += 2000
+            h.chat.addTurn({ inputs: [{ rpcId: 'req-other-anchor' }], assistants: [{ text: '另一个绑定照常发' }] })
+            await h.runtime.wake()
+            assert.deepEqual(h.account.state.sends.map(piece => piece.text), ['另一个绑定照常发'])
+            assert.equal(h.ingressLog.admits.length, 1)
+            assert.ok(incomingRows(h).filter(([, row]) => row.platform === 'qq').every(
+                ([, row]) => row.state === 'queued' && row.mergeKeys === undefined && row.mergedInto === undefined,
+            ), '占键时不写分组')
+
+            await receiveQq(h, 'later', '后到的一句')
+            time.now += 2000
+            await h.runtime.wake()
+            assert.equal(h.ingressLog.admits.length, 1, '后到的一句不能插队')
+        } finally {
+            release.resolve()
+            assert.deepEqual(await receiving, { status: RECEIVE.PERSISTED })
+        }
+
+        await waitFor(() => h.ingressLog.admits.length === 2, '链结束后自动准入')
+        assert.deepEqual(h.ingressLog.admits.slice(1).map(({ message }) => [message.messageId, message.text]), [
+            merged ? ['first', '最早一句\n占键的一句\n后到的一句'] : ['held', '占键的一句\n后到的一句'],
+        ])
+        await settle(h.runtime)
+        assert.equal(h.ingressLog.admits.length, 2)
+    })
+}
+
+test('时间头区分准时、桥晚推与晚准入', async t => {
+    const receivedAt = Date.parse('2026-11-24T01:48:05Z')
+    const time = { now: receivedAt }
+    const h = await createHarness({
+        seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}),
+        runtime: { now: () => time.now },
+    })
+    t.after(() => h.runtime.close())
+    await settle(h.runtime)
+
+    for (const [id, spokeAt, admissionDelay, expected] of [
+        ['on-time', receivedAt - 1000, 0, {}],
+        ['late-bridge', receivedAt - 60_000, 2000, { spokeAt: receivedAt - 60_000, receivedAt }],
+        ['late-admission', receivedAt, 300_000, { spokeAt: receivedAt, receivedAt: receivedAt + 300_000 }],
+    ]) {
+        time.now = receivedAt
+        h.core.drain.active = true
+        assert.deepEqual(await receiveQq(h, id, '样例正文', spokeAt), { status: RECEIVE.PERSISTED })
+        await settle(h.runtime)
+        assert.ok(!h.ingressLog.admits.some(item => item.message.messageId === id))
+        time.now += admissionDelay
+        await h.core.drain.end()
+        await settle(h.runtime)
+        const { message } = h.ingressLog.admits.find(item => item.message.messageId === id)
+        const { speaker, via, ...times } = message.origin
+        assert.deepEqual(times, expected)
+    }
+})
+
+test('确认后丢下旧运行时，同表重启恢复原件和本人发言时刻', async t => {
+    const now = Date.now()
+    const sentAt = now - 1234
+    // 旧运行时的钟停在收件时刻，合并安静期没满，丢下时这条还没准入；新运行时在安静期满以后起来。
+    const core = fakeCore()
+    core.provenance = { ...core.provenance, userSpoke: () => new Promise(() => {}) }
+    const before = await createHarness({ core, runtime: { now: () => now, mergeTextMs: 20_000 }, seed: ({ tables, credentials }) => seedBinding(tables, credentials, {}) })
+    await settle(before.runtime)
+    assert.deepEqual(await receiveQq(before, 'restart', '完整保留的正文', sentAt), { status: RECEIVE.PERSISTED })
+    await flush()
+    const [[, row]] = incomingRows(before)
+    assert.equal(row.state, 'queued')
+    assert.equal(row.userSpokeAt, sentAt)
+    assert.equal(before.ingressLog.admits.length, 0)
+
+    const after = await createHarness({ tables: before.tables, credentials: before.credentials, chat: before.chat, runtime: { now: () => now + 20_000, mergeTextMs: 20_000 } })
+    t.after(() => after.runtime.close())
+    await after.core.provenance.initialize()
+    await waitFor(() => after.ingressLog.admits.length === 1, '启动唤醒自动准入')
+    assert.deepEqual(after.core.provenance.lastUserSpoke().last, { at: row.userSpokeAt, entry: 'qq' })
+    assert.deepEqual(await receiveQq(after, 'restart', '完整保留的正文', sentAt), { status: RECEIVE.DUPLICATE })
+    await settle(after.runtime)
+    assert.deepEqual(after.ingressLog.admits.map(({ message }) => [message.messageId, message.text]), [['restart', '完整保留的正文']])
+    assert.equal(incomingRows(after)[0][1].state, 'accepted')
 })
 
 test('开口放旧批在前：渠道输入的新回复不能抢过分片旧回复；时段结束同时触发不重发', async t => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createProvenance } from '../core/provenance.js'
-import { asksModel, planTurn } from '../executor/plan.js'
+import { asksModel, planTurn, textOf } from '../executor/plan.js'
 
 const ROUTE = 'cli'
 const { resolve } = createProvenance({ readEvents: async () => [] })
@@ -16,6 +16,18 @@ const own = (id, key, text) => ({ id, role: 'user', source: { kind: 'agent-sdk',
 const ownText = key => `【后台一轮 ${key}】（系统转交，不是用户发言）那件事有了结果，回复如下。`
 /** 认执行方自己开的轮：来源里的编号以 `bg-` 开头。 */
 const byBackgroundKey = message => (message.source?.key?.startsWith('bg-') ? message.source.key : undefined)
+
+test('planTurn：交接历史可自定义未卸载图片的写法，默认图片说明与卸载边界保持原样', () => {
+    const pictured = user('u1', '截图在这里')
+    const image = { type: 'image', attachment: { attachmentId: 'image-1' } }
+    pictured.content.push(image, { type: 'image', attachment: { attachmentId: 'old' }, offloaded: true })
+    const history = [pictured, { id: 'a1', role: 'assistant', content: [] }, user('u2', '再看截图')]
+    const formatImage = block => { assert.equal(block, image); return '[read_file: /attachment/image-1]' }
+    assert.equal(textOf(pictured.content), '截图在这里\n[图片 image-1]\n[图片 old]')
+    assert.equal(textOf(pictured.content, { formatImage }), '截图在这里\n[read_file: /attachment/image-1]\n[图片 old]')
+    assert.match(planTurn(history, { route: ROUTE, resolve }).handoff, /截图在这里\n\[图片 image-1\]\n\[图片 old\]/)
+    assert.match(planTurn(history, { route: ROUTE, resolve, formatImage }).handoff, /截图在这里\n\[read_file: \/attachment\/image-1\]\n\[图片 old\]/)
+})
 
 test('planTurn：传了认得出自己开的轮的 surfacedKey 时，那条消息的编号进 surfaced，不进提问', () => {
     const plan = planTurn([user('u1', '继续写'), own('n1', 'bg-0002', ownText('bg-0002'))], { route: ROUTE, resolve, surfacedKey: byBackgroundKey })
@@ -46,6 +58,9 @@ test('同一出处判定用于单条命令、模型作答和历史标签', () =>
         ['父会话', { kind: 'agent-message', senderSessionId: 'parent', speaker: cached }, false],
         ['渠道其他人', { speakerOrigin: 'host', speaker: { kind: 'party', exit: 'qq' } }, false],
         ['程序', { kind: 'task', speaker: { kind: 'program', plugin: 'delegate' } }, false],
+        ['后台思考', { kind: 'reflection', speaker: { kind: 'program', plugin: 'reflection' } }, false],
+        ['团队', { kind: 'team', speaker: { kind: 'session', sessionId: 'teammate' } }, false],
+        ['系统转交', { kind: 'reminder', speaker: { kind: 'program', plugin: 'core' } }, false],
     ]
     const body = '/compact 保留设定\n还有第二章'
     for (const [name, source, owner] of sources) {
@@ -54,6 +69,8 @@ test('同一出处判定用于单条命令、模型作答和历史标签', () =>
         const plan = planTurn([message], options)
         const delivered = owner ? body : `以下是转交的内容。\n${body}`
         assert.deepEqual(plan.promptIds, ['u1'], name)
+        assert.equal(plan.userInput, owner, name)
+        assert.deepEqual(plan.userInputIds, owner ? ['u1'] : [], name)
         assert.equal(plan.reference, false, name)
         assert.equal(plan.commandText, owner ? body : null, name)
         assert.equal(plan.prompt, delivered, name)
@@ -63,6 +80,19 @@ test('同一出处判定用于单条命令、模型作答和历史标签', () =>
         assert.ok(later.handoff.includes(`\n${owner ? '用户' : '系统转交'}：${body}`), name)
         assert.equal(message.content[0].text, body, name)
     }
+})
+
+test('planTurn 只收集本轮本人输入的 ID，并保留无 ID 的本人输入标记', () => {
+    const history = [
+        user('old', '之前的消息'),
+        { id: 'a1', role: 'assistant', content: [] },
+        user(42, '渠道消息'),
+        user(undefined, '无编号的消息'),
+        user(null, '编号为空的消息'),
+    ]
+    const plan = planTurn(history, { route: ROUTE, resolve })
+    assert.equal(plan.userInput, true)
+    assert.deepEqual(plan.userInputIds, ['42'])
 })
 
 test('合并输入时只保护开头的非本人裸斜杠，保留本人原文', () => {

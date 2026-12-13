@@ -1,10 +1,10 @@
 /**
  * QQ platform adapter — a thin layer over Tencent's official QQ bot SDK.
  *
- * Only `pair` / `listen` / `send` live here: no host, no runtime, no session
+ * Only `pair` / `listen` / `send` / `sendGroup` live here: no host, no runtime, no session
  * store, no model logic. Importing this module and calling
  * `createQQPlatform()` neither logs in nor opens a socket; every network
- * effect happens inside `pair`, `listen` or `send`.
+ * effect happens inside those operations.
  *
  * Adapted from the official Tencent QQ bot SDK
  * (`@tencent-connect/qqbot-nodejs` 1.0.5 and its connector package
@@ -29,6 +29,10 @@ import { inboundImageOf, pcmOfWav } from '../media.js';
 
 const PLATFORM = 'qq';
 const C2C_EVENT_TYPE = 'C2C_MESSAGE_CREATE';
+const GROUP_AT_EVENT_TYPE = 'GROUP_AT_MESSAGE_CREATE';
+const GROUP_MESSAGE_EVENT_TYPE = 'GROUP_MESSAGE_CREATE';
+const OBSERVED_GROUP_EVENT_TYPES = new Set([GROUP_AT_EVENT_TYPE, GROUP_MESSAGE_EVENT_TYPE]);
+const QQ_RATE_LIMIT_CODE = 50002;
 const QR_SOURCE = 'dsh';
 
 /** `MsgType.TEXT` — plain text (QQBot.d.ts: `readonly TEXT: 0`). */
@@ -184,7 +188,7 @@ function assertCredential(credential, options) {
     if (!isNonEmptyString(credential.userOpenid)) {
         // Without the scanning owner there is no one a private reply may
         // legitimately be addressed to.
-        throw platformError('OWNER_UNVERIFIED', 'QQ credential has no scanning user openid');
+        throw make('OWNER_UNVERIFIED', 'QQ credential has no scanning user openid');
     }
 }
 
@@ -330,6 +334,27 @@ function isDefiniteRejection(error) {
     return error !== null && typeof error === 'object' && error.definitelyRejected === true;
 }
 
+/** 群主动发送以 QQ SDK 返回的该端点明确拒绝为准。 */
+function isDefiniteGroupRejection(error, ApiError, targetId) {
+    if (isDefiniteRejection(error)) return true;
+    if (typeof ApiError !== 'function' || !(error instanceof ApiError)
+        || error.path !== `/v2/groups/${targetId}/messages`) return false;
+    return [401, 403, 429].includes(error.httpStatus)
+        || (error.httpStatus === 400 && error.bizCode === QQ_RATE_LIMIT_CODE);
+}
+
+function acceptedReply(response) {
+    const platformMessageId = firstNonEmptyString(response?.id);
+    if (platformMessageId === null) {
+        throw platformError(
+            'UNKNOWN_RESULT',
+            'QQ accepted the request without returning a message id',
+            { resultUnknown: true },
+        );
+    }
+    return { kind: 'platform-accepted', platformMessageId, clientId: null, ...refIdxOf(response) };
+}
+
 /**
  * Create the QQ platform adapter.
  *
@@ -345,7 +370,7 @@ function isDefiniteRejection(error) {
  *     encodes outbound voice; tests inject it, the default is the SDK's `pcmToSilk`
  * @param {number} [options.gatewayStaleMs] a gateway socket silent this long is terminated
  * @param {number} [options.watchIntervalMs] how often the gateway socket is checked
- * @returns {Promise<{ pair: Function, listen: Function, send: Function }>}
+ * @returns {Promise<{ pair: Function, listen: Function, send: Function, sendGroup: Function }>}
  */
 export async function createQQPlatform(options = {}) {
     if (options === null || typeof options !== 'object') {
@@ -359,7 +384,7 @@ export async function createQQPlatform(options = {}) {
     const gatewayStaleMs = options.gatewayStaleMs ?? GATEWAY_STALE_MS;
     const watchIntervalMs = options.watchIntervalMs ?? WATCH_INTERVAL_MS;
 
-    /** accountId (AppID) -> QQBot. Private to this factory, never shared. */
+    /** accountId (AppID) -> SDK connection. Private to this factory, never shared. */
     const bots = new Map();
 
     async function resolveSdk() {
@@ -376,8 +401,8 @@ export async function createQQPlatform(options = {}) {
             }
         }
         const QQBot = sdk.QQBot ?? sdk.default?.QQBot;
-        const MsgType = sdk.MsgType ?? sdk.default?.MsgType;
-        return { QQBot, MsgType };
+        const ApiError = sdk.ApiError ?? sdk.default?.ApiError;
+        return { QQBot, ApiError };
     }
 
     /**
@@ -531,6 +556,10 @@ export async function createQQPlatform(options = {}) {
      * @param {object} params.credential `{ appId, appSecret, userOpenid }`
      * @param {string} [params.cursor] Ignored: the QQ gateway resumes by itself.
      * @param {(envelope: object, replyContext: object) => Promise<void>} params.onMessage
+     * @param {(info: { platform: string, accountId: string, groupOpenid: string, eventType: string }) => (void|Promise<void>)} [params.onGroupObserved]
+     *     群消息事件（`GROUP_AT_MESSAGE_CREATE` / `GROUP_MESSAGE_CREATE`）只提供群 ID、事件名和机器人账号 ID，不把群消息投递给任何会话。
+     * @param {(info: { platform: string, accountId: string, eventType: string, hasGroupOpenid: boolean, persisted: false, reason: string }) => void} [params.onGroupEvent]
+     *     收到未进入 `onGroupObserved` 的群消息事件时的结构化观测回调（不含正文与凭据）。
      * @param {(next: string) => (void|Promise<void>)} [params.onCursor] Unused: QQ has no cursor.
      * @param {(info: { platform: string, accountId: string }) => void} [params.onReady]
      * @param {AbortSignal} [params.signal]
@@ -540,14 +569,14 @@ export async function createQQPlatform(options = {}) {
      *     caller persisted anything.
      */
     async function listen(params = {}) {
-        const { credential, onMessage, onReady, signal } = params;
+        const { credential, onMessage, onGroupObserved, onGroupEvent, onReady, signal } = params;
         assertCredential(credential);
         if (typeof onMessage !== 'function') {
             throw platformError('ONMESSAGE_REQUIRED', 'listen requires onMessage(envelope, replyContext)');
         }
         if (signal?.aborted === true) return;
 
-        const { QQBot } = await resolveSdk();
+        const { QQBot, ApiError } = await resolveSdk();
         if (typeof QQBot !== 'function') {
             throw platformError('SDK_MISSING_EXPORT', 'the QQ SDK does not export QQBot');
         }
@@ -564,7 +593,7 @@ export async function createQQPlatform(options = {}) {
             transport: 'websocket',
             logger: createQuietLogger(),
         });
-        bots.set(accountId, bot);
+        bots.set(accountId, { bot, ApiError });
 
         let readyFired = false;
         let stopping = false;
@@ -593,11 +622,7 @@ export async function createQQPlatform(options = {}) {
             }
         };
 
-        const handleMessage = (ctx, message) => {
-            if (stopping === true || signal?.aborted === true || persistenceFailure !== null) return;
-            const mapped = mapInbound(message, credential);
-            if (mapped === null) return;
-
+        const trackPersistence = (work) => {
             // The caller persists the envelope before this resolves. The work is
             // tracked here because the SDK's await of this handler is not an
             // acknowledgement: its gateway has already moved its own cursor on,
@@ -607,12 +632,10 @@ export async function createQQPlatform(options = {}) {
             // not blindly replayed either.
             const persisted = (async () => {
                 try {
-                    const envelope = await attachImages(mapped, fetchImpl);
-                    if (envelope === null) return;
-                    await onMessage(envelope, mapped.replyContext);
+                    await work();
                 } catch (error) {
                     if (persistenceFailure === null) {
-                        persistenceFailure = error ?? new Error('onMessage rejected');
+                        persistenceFailure = error ?? new Error('QQ listener persistence callback rejected');
                     }
                     stopBot();
                 }
@@ -623,6 +646,35 @@ export async function createQQPlatform(options = {}) {
             };
             persisted.then(forget, forget);
             return persisted;
+        };
+
+        const handleMessage = (ctx, message) => {
+            if (stopping === true || signal?.aborted === true || persistenceFailure !== null) return;
+            if (message?.kind === 'group') {
+                const eventType = isNonEmptyString(message.rawEventType) ? message.rawEventType : 'unknown';
+                const groupOpenid = firstNonEmptyString(message.raw?.group_openid, message.groupOpenid);
+                const accepted = OBSERVED_GROUP_EVENT_TYPES.has(eventType);
+                if (accepted && typeof onGroupObserved === 'function' && groupOpenid !== null) {
+                    return trackPersistence(() => onGroupObserved({ platform: PLATFORM, accountId, groupOpenid, eventType }));
+                }
+                if (typeof onGroupEvent === 'function') {
+                    invokeCallback(onGroupEvent, {
+                        platform: PLATFORM,
+                        accountId,
+                        eventType,
+                        hasGroupOpenid: groupOpenid !== null,
+                        persisted: false,
+                        reason: !accepted ? 'unsupported-event' : groupOpenid === null ? 'missing-group-openid' : 'no-handler',
+                    });
+                }
+                return;
+            }
+            const mapped = mapInbound(message, credential);
+            if (mapped === null) return;
+            return trackPersistence(async () => {
+                const envelope = await attachImages(mapped, fetchImpl);
+                if (envelope !== null) await onMessage(envelope, mapped.replyContext);
+            });
         };
 
         // No SDK messageFilter is installed on purpose: filtering happens here
@@ -681,7 +733,7 @@ export async function createQQPlatform(options = {}) {
             // disconnect that followed is only its consequence.
             throw platformError(
                 'MESSAGE_PERSIST_FAILED',
-                'QQ onMessage did not complete; the listener stopped to avoid losing the message',
+                'QQ listener persistence did not complete',
                 { cause: persistenceFailure },
             );
         }
@@ -709,7 +761,7 @@ export async function createQQPlatform(options = {}) {
         assertCredential(credential, { notSent: true });
 
         const accountId = credential.appId;
-        const bot = bots.get(accountId);
+        const bot = bots.get(accountId)?.bot;
         if (bot === undefined) {
             throw notSentError(
                 'NO_CONNECTION',
@@ -773,18 +825,33 @@ export async function createQQPlatform(options = {}) {
             throw failure;
         }
 
-        const platformMessageId = firstNonEmptyString(response?.id);
-        if (platformMessageId === null) {
-            // Never invent an id: without the platform's own id the delivery
-            // cannot be acknowledged, so the outcome is reported as unknown.
-            throw platformError(
-                'UNKNOWN_RESULT',
-                'QQ accepted the request without returning a message id',
-                { resultUnknown: true },
-            );
-        }
+        return acceptedReply(response);
+    }
 
-        return { kind: 'platform-accepted', platformMessageId, clientId: null, ...refIdxOf(response) };
+    /** 向指定群主动发一片纯文本，回执使用 QQ 返回的消息 ID。 */
+    async function sendGroup(params = {}) {
+        const { credential, groupOpenid, text, signal } = params;
+        assertCredential(credential, { notSent: true });
+        const connection = bots.get(credential.appId);
+        if (connection === undefined) throw notSentError('NO_CONNECTION', 'no QQ connection for this account');
+        if (!isNonEmptyString(groupOpenid)) throw notSentError('GROUP_REQUIRED', 'sendGroup requires groupOpenid');
+        if (typeof text !== 'string' || text === '') throw notSentError('TEXT_REQUIRED', 'sendGroup requires non-empty text');
+        if (signal?.aborted === true) throw notSentError('ABORTED', 'QQ group send was cancelled');
+
+        const { bot, ApiError } = connection;
+        if (typeof bot.send !== 'function') throw notSentError('SDK_SEND_UNSUPPORTED', 'the QQ bot exposes no send()');
+        const targetId = encodeURIComponent(groupOpenid);
+        let response;
+        try {
+            // SDK 将 group 发往 /v2/groups/{group_openid}/messages，省略 msgId 即主动发送。
+            response = await bot.send({ target: { scope: 'group', targetId }, msgType: MSG_TYPE_TEXT, content: text });
+        } catch (error) {
+            const verdict = isDefiniteGroupRejection(error, ApiError, targetId)
+                ? { definitelyRejected: true }
+                : { resultUnknown: true };
+            throw platformError('SEND_FAILED', 'QQ group send failed', { ...verdict, cause: error });
+        }
+        return acceptedReply(response);
     }
 
     /** A 16-bit mono WAV as base64 SILK. Nothing has been sent when this fails. */
@@ -836,11 +903,11 @@ export async function createQQPlatform(options = {}) {
         return { kind: 'platform-accepted', platformMessageId, clientId: null, ...refIdxOf(response) };
     }
 
-    return { pair, listen, send, ...QQ_DELIVERY };
+    return { pair, listen, send, sendGroup, ...QQ_DELIVERY };
 }
 
 /**
- * 发送能力（渠道运行态按它选路，不看平台名）：能发的内容种类；现在能不能主动发给这个对话——官方机器人只能被动回复，
+ * 私聊发送能力（渠道运行态按它选路，不看平台名）：能发的内容种类；现在能不能发给这个对话——官方机器人只能被动回复，
  * 借对方最近一条消息还剩的回复次数（窗口内），至少要剩 `repliesNeeded`（默认 1）次；发不了时内容留到对方下一条消息之后再发。
  */
 export const QQ_DELIVERY = Object.freeze({

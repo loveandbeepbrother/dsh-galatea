@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { createHeavyWork } from '../../executor/heavy-work.js'
 import { helperScriptFile } from '../../executor/jobs.js'
-import { fakeMemoryHelper, sampleMemory } from './heavy-fixture.mjs'
+import { auditFriendlyStartProcess, fakeMemoryHelper, sampleMemory } from './heavy-fixture.mjs'
 
 const waitFor = async (read, message) => {
     for (let i = 0; i < 500; i++) {
@@ -41,11 +41,9 @@ export async function checkHeavyPolicy(directory) {
 public static class HeavyPolicyCheck {
     static void Check(bool condition, string label) { if (!condition) throw new Exception(label); }
     public static void Run() {
-        var a = new GalateaMemJobs.Reservation { id = "a", declaredMB = 200, commitMB = 150, workingSetMB = 80, admittedAt = 1 };
-        var b = new GalateaMemJobs.Reservation { id = "b", declaredMB = 200, commitMB = 10, workingSetMB = 90, admittedAt = 2 };
+        var a = new GalateaMemJobs.Reservation { id = "a", declaredMB = 200, commitMB = 150, admittedAt = 1 };
+        var b = new GalateaMemJobs.Reservation { id = "b", declaredMB = 200, commitMB = 90, admittedAt = 2 };
         var two = new [] { a, b };
-        Check(GalateaMemJobs.PhysicalShortfall(2400, new [] { a }, 200) == 0, "two fit");
-        Check(GalateaMemJobs.PhysicalShortfall(2400, two, 200) == 200, "third blocked");
         Check(GalateaMemJobs.CommitShortfall(420, 1000, new [] { a }, 140) == 0, "high current usage");
         a.commitPeakMB = 150; a.commitMB = 10;
         Check(GalateaMemJobs.CommitShortfall(420, 1000, new [] { a }, 140) == 110, "reclaimed pages are reserved again");
@@ -53,12 +51,13 @@ public static class HeavyPolicyCheck {
         Check(GalateaMemJobs.CommitShortfall(310, 1000, new [] { a }, 140) == 110, "rising usage leaves the same reservation");
         a.commitMB = null;
         Check(GalateaMemJobs.CommitShortfall(420, 1000, new [] { a }, 140) == 120, "unknown reserves full amount");
-        Check(GalateaMemJobs.StopCandidate(two, false, 70) == b, "individually sufficient, prefer newest");
-        Check(GalateaMemJobs.StopCandidate(two, false, 100) == b, "max physical reclaim when nobody fills the gap");
-        a.workingSetMB = 90;
-        Check(GalateaMemJobs.StopCandidate(two, false, 100) == b, "newest breaks a tie");
+        a.commitMB = 80;
+        Check(GalateaMemJobs.StopCandidate(two, 70) == b, "individually sufficient, prefer newest");
+        Check(GalateaMemJobs.StopCandidate(two, 100) == b, "max commit reclaim when nobody fills the gap");
+        a.commitMB = 90;
+        Check(GalateaMemJobs.StopCandidate(two, 100) == b, "newest breaks a tie");
         a.commitMB = 500;
-        Check(GalateaMemJobs.StopCandidate(two, true, 200) == a, "choose by the scarce resource");
+        Check(GalateaMemJobs.StopCandidate(two, 200) == a, "only one can fill the commit gap");
         a.helper = new GalateaMemJobs.Identity { pid = 100 };
         a.processes = new List<GalateaMemJobs.Identity> { new GalateaMemJobs.Identity { pid = 200 } };
         Check(!GalateaMemJobs.CanReap(a, p => p.pid == 100), "owner gone, listed process still alive");
@@ -85,18 +84,24 @@ public static class HeavyPolicyCheck {
 
 export async function checkConcurrentHeavy() {
     const home = await mkdtemp(join(tmpdir(), 'heavy-allow-'))
-    sampleMemory(home, [600, 1000, 2300])
-    const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), pollMs: 25 })
+    sampleMemory(home)
+    const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), startProcess: auditFriendlyStartProcess, pollMs: 25 })
     const controller = new AbortController()
-    const first = heavy.run({ name: 'sample-first', mb: 128, ...shell('setInterval(()=>{},1000)'), signal: controller.signal })
-    const second = heavy.run({ name: 'sample-second', mb: 128, ...shell('setInterval(()=>{},1000)'), signal: controller.signal })
+    const startedFile = label => join(home, `${label}.started`)
+    // 等子 Node 跑到用户脚本再停，避免它在完成发版加载审计预加载前被终止。
+    const longLived = label => shell(`require('node:fs').writeFileSync(${JSON.stringify(startedFile(label))},'1');setInterval(()=>{},1000)`)
+    const first = heavy.run({ name: 'sample-first', mb: 128, ...longLived('first'), signal: controller.signal })
+    const second = heavy.run({ name: 'sample-second', mb: 128, ...longLived('second'), signal: controller.signal })
     try {
-        await waitFor(() => existsSync(inside(home, '.')) && rows(home).length === 2, 'two independently running reservations')
+        await waitFor(() => existsSync(inside(home, '.')) && rows(home).length === 2
+            && existsSync(startedFile('first')) && existsSync(startedFile('second')), 'two independently running reservations')
         const events = []
         const spec = { name: 'sample-third', mb: 128, ...shell('process.exit(7)') }
+        sampleMemory(home, [310, 1000, 4096])
         const denied = await heavy.run({ ...spec, waitMs: 160, onWaiting: event => events.push(event) })
         assert.equal(denied.kind, 'not-started')
-        assert.match(denied.failure, /排队超时.*物理内存差 84 MB/)
+        assert.match(denied.failure, /排队超时.*提交量差 \d+ MB/)
+        assert.ok(denied.wait.commitShortMB >= 18, 'the shortfall includes the 20% system reserve')
         assert.deepEqual(denied.wait.occupants.map(row => row.name).sort(), ['sample-first', 'sample-second'])
         assert.ok(denied.wait.occupants.every(row => row.commitMB > 0), 'current commit comes from the live job, not a stale heartbeat')
         assert.ok(events.length >= 1)
@@ -120,10 +125,21 @@ export async function checkConcurrentHeavy() {
     }
 }
 
+export async function checkLowPhysicalAdmission() {
+    const home = await mkdtemp(join(tmpdir(), 'heavy-low-physical-'))
+    sampleMemory(home, [600, 1000, 512])
+    const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), startProcess: auditFriendlyStartProcess })
+    try {
+        const run = await heavy.run({ name: 'sample-low-physical', mb: 128, ...shell('process.exit(7)') })
+        assert.equal(run.kind, 'finished', JSON.stringify(run))
+        assert.equal(run.code, 7)
+    } finally { await heavy.close(); await rm(home, { recursive: true, force: true }) }
+}
+
 export async function checkHeavyOwnerLoss() {
     const home = await mkdtemp(join(tmpdir(), 'heavy-owner-'))
-    sampleMemory(home, [600, 1000, 2200])
-    const probe = createHeavyWork({ home, startHelper: fakeMemoryHelper(home) })
+    sampleMemory(home, [328, 1000, 4096])
+    const probe = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), startProcess: auditFriendlyStartProcess })
     const contenders = [start(home, 'sample-a', 128), start(home, 'sample-b', 128)]
     let target
     try {
@@ -142,10 +158,10 @@ export async function checkHeavyOwnerLoss() {
         writeFileSync(winner.file('freeze'), '')
         await waitFor(() => existsSync(winner.file('frozen')), 'wrapper freezes while target is alive')
         assert.ok(isAlive(target))
-        sampleMemory(home, [600, 1000, 1535])
+        sampleMemory(home, [149, 1000, 4096])
         await waitFor(() => !isAlive(target) && rows(home).length === 0, 'helper confirms zero even when owner is stalled')
         assert.ok(isAlive(winner.child.pid))
-        assert.equal(usages(home).find(row => row.id === reservation.id).reason, '可用物理内存低于 1536 MB')
+        assert.equal(usages(home).find(row => row.id === reservation.id).reason, '系统提交量超过 85%')
         winner.child.kill(); await winner.exited
         target = undefined
 
@@ -180,10 +196,11 @@ export async function checkHeavyOwnerLoss() {
 export async function checkHeavyLimit() {
     const home = await mkdtemp(join(tmpdir(), 'heavy-limit-'))
     sampleMemory(home)
-    const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home) })
+    const heavy = createHeavyWork({ home, startHelper: fakeMemoryHelper(home), startProcess: auditFriendlyStartProcess })
     try {
-        const eat = 'const a=[];const t=setInterval(()=>{if(a.length>=20){clearInterval(t);process.exit(7)}a.push(Buffer.alloc(12*1024*1024,1))},50)'
-        const run = await heavy.run({ name: 'sample-limit', mb: 140, ...shell(eat) })
+        // 留出 Node + 发版加载审计预加载的启动提交量，再经脚本分配稳定触顶。
+        const eat = 'const a=[];const t=setInterval(()=>{if(a.length>=20){clearInterval(t);process.exit(7)}a.push(Buffer.alloc(30*1024*1024,1))},50)'
+        const run = await heavy.run({ name: 'sample-limit', mb: 260, ...shell(eat) })
         assert.equal(run.kind, 'aborted', JSON.stringify(run))
         assert.equal(run.usage.outcome, 'limit')
         assert.ok(run.usage.commitPeakMB > 0)

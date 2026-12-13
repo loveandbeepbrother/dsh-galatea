@@ -8,6 +8,7 @@
  * @module @loveandbeepbrother/dsh-galatea-agent-sdk
  */
 
+import { openStorageDomain, sqliteDomainPath } from '@loveandbeepbrother/dsh-galatea/storage'
 import net from 'node:net'
 import tls from 'node:tls'
 import { pathToFileURL } from 'node:url'
@@ -171,6 +172,8 @@ export const Config = Schema.object({
     defaultCwd: Schema.string().default('')
         .description('会话没有工作目录时使用的目录；空就是用户主目录'),
     permissionMode: Schema.union(['auto', 'dontAsk', 'acceptEdits', 'default']).default('auto'),
+    shortCacheRoles: Schema.array(Schema.string()).default(['background', 'own-time', 'tidy', 'duty'])
+        .description('提示缓存改用 5 分钟（promptCacheTtl: "5m"）的会话角色；其余角色不设，沿用 SDK 默认'),
     models: Schema.array(Schema.object({
         id: Schema.string().required(),
         name: Schema.string().required(),
@@ -336,8 +339,8 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
     const ensureReady = () => {
         ready ??= Promise.all([
             import(config.sdkEntry === '' ? '@anthropic-ai/claude-agent-sdk' : pathToFileURL(config.sdkEntry).href).then((module) => { sdk = module }),
-            ctx.storageDomain.open(bindingDomainSpec).then((opened) => { domain = opened }),
-            ctx.storageDomain.open(quotaDomainSpec).then((opened) => { quotaDomain = opened }),
+            openStorageDomain(ctx, bindingDomainSpec, sqliteDomainPath(ctx, bindingDomainSpec)).then((opened) => { domain = opened }),
+            openStorageDomain(ctx, quotaDomainSpec, sqliteDomainPath(ctx, quotaDomainSpec)).then((opened) => { quotaDomain = opened }),
         ]).catch((error) => {
             ready = undefined
             throw error
@@ -346,7 +349,7 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
     }
     const table = () => domain.table('bindings')
     // 进程归属表：启动时开始打开、不等它；用的地方等这个 Promise。
-    const processesOpened = ctx.storageDomain.open(processesDomainSpec)
+    const processesOpened = openStorageDomain(ctx, processesDomainSpec, sqliteDomainPath(ctx, processesDomainSpec))
     ctx.effect(() => () => {
         processesOpened.then(opened => opened.close?.(), () => {})
     }, 'agent-sdk-executor: processes domain')
@@ -403,6 +406,7 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
         imagePath: ref => attachments().imageHostPath(ref),
         // 产品工具经核心的工具端点交：哪些交、谁能调、只读、发起者都在核心那一侧。
         toolEndpoint: sessionId => ctx.core.toolEndpoint.open(sessionId, { guarded: EXECUTOR }),
+        sessionMcpServers: sessionId => ctx.core.sessionMcpServers?.(sessionId) ?? {},
         mcpIdentityOf: name => ctx.core.mcpIdentityOf(name),
         subagentAllowed: name => ctx.core.subagentAllowed(name),
         closeToolEndpoint: token => ctx.core.toolEndpoint.close(token),
@@ -498,12 +502,16 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
         logger: ctx.logger,
     })
 
+    ctx.provide('agentSdkProcess', {
+        reclaimIdle: options => adapter.reclaimIdle(options),
+        closeSession: sessionId => adapter.dispose(String(sessionId)),
+    })
     // 执行方自己放进会话的两种消息：是提问（要模型作答），正文开头已经写明是系统转交，不用核心再标。
     ctx.effect(() => ctx.core.declareSource(SURFACE_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'agent-sdk-executor: surface source')
     ctx.effect(() => ctx.core.declareSource(QUOTA_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'agent-sdk-executor: quota source')
     // 登记成执行方：模型路由是 agent-sdk 的会话归它。能力的值就是实现：换新对话、用量、主动压缩、
     // 兜底压缩线给框架的上下文模块调（核心六，交接、压缩两个工具由它注册）；额度闸门在这里，核心按它答 quota.state，
-    // 闸门管的两类（额度用完、账号用不了）的一轮不算失败，由闸门恢复后唤醒。不登记中途插话（steer）：轮中只交提问（见下面 agent/inbox/inserted），附提醒仍等下一轮，正是核心说的缺这项时的做法。
+    // 闸门管的两类（额度用完、账号用不了）的一轮不算失败，由闸门恢复后唤醒。
     // 经历库在时，把这里拉起的 Claude Code 进程记录注册成它的一个来源：只收发给别的会话的消息、
     // 压缩边界和操作（其余已在 DSH 会话事件里），放进这个进程服务的 DSH 会话。记录格式由执行方自己认（transcript.js），按行读文件用经历库的 parsers.readLines。
     // 归哪个 DSH 会话查进程归属表（进程报出会话编号时写下）；入口是 cli 的是用户直接运行的 Claude Code，不归这里；
@@ -597,6 +605,7 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
             usage: sessionId => adapter.usageOf(String(sessionId)),
         },
         optional: {
+            steer: (sessionId, { messageId } = {}) => adapter.steerState(String(sessionId), messageId),
             steerSeen: sessionId => adapter.steerSeen(sessionId),
             resourceGuard: sessionId => {
                 // 与实际 query 共用末端组装计划；策略读取失败直接交核心查询诊断。
@@ -618,20 +627,21 @@ export function apply(ctx, config, { platform = process.platform } = {}) {
             // 核心只对这个执行方、这个来源免判，别的声明都不认。
             surface: { source: SURFACE_SOURCE },
             finalDisplay: true,
+            skills: true,
             skillFilter: true,
             imageAccounting: true,
-            // 会话的活动：还在跑的后台任务数、进程最后一次输出的时间；Watchdog 经核心问，看项目任务是不是真的没在动。
+            // 会话的活动：还在跑的后台任务数量和明细、进程最后一次输出的时间。
             // busy：进程正在跑一轮，包括 Claude Code 自己开的（后台任务结束时），DSH 那边看不到这种。
             activity: (sessionId) => {
-                const { background, busy, lastOutputAt } = adapter.activity(String(sessionId))
-                return { background, busy, lastOutputAt }
+                const { background, backgroundJobs, busy, lastOutputAt } = adapter.activity(String(sessionId))
+                return { background, backgroundJobs, busy, lastOutputAt }
             },
             // 额度现状：状态只从 state 来；detail 给出口说额度用完、用量提醒要的补充字段（核心的通用形状）。
             // 执行方不再去调消息渠道：渠道自己在一轮结束和定时器上看（执行方不依赖渠道）。
             quotaGate: {
                 state: () => (adapter.quota.limited() ? 'limited' : 'ok'),
                 codes: [...GATE_CODES],
-                detail: () => quotaDetailOf(adapter.quota.snapshot()),
+                detail: () => ({ ...quotaDetailOf(adapter.quota.snapshot()), label: 'Claude' }),
                 // 被唤醒的那一轮被准入拦下时，核心调它：闸门记成 handed-over，不再等那一轮、接着唤醒下一个。
                 handedOver: sessionId => adapter.quota.handedOver(String(sessionId)),
             },

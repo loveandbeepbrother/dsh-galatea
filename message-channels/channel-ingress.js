@@ -20,7 +20,7 @@
  *     调用方不得因此自动重发，应先对账。
  *
  * 抛出的 IngressError：INVALID_CONTEXT（Host 依赖或准入接口缺失）、INVALID_BINDING、
- * INVALID_MESSAGE（输入形状、作者或上游入箱前的内容校验失败）；SESSION_UNAVAILABLE（目标 id 不符、子 agent
+ * INVALID_MESSAGE（输入形状、作者或上游入箱前的内容校验失败）、ATTACHMENT_INVALID（可纠正的图片拒收）；SESSION_UNAVAILABLE（目标 id 不符、子 agent
  * 会话）；OBSERVATION_UNAVAILABLE
  * （预读失败，绝不盲读准入）；INPUT_CONFLICT（同一 requestId 的原生原件有歧义，
  * 不重发也不报成功）；INGRESS_CLOSED。
@@ -37,6 +37,11 @@ const PLATFORM_ID = /^[a-z][a-z0-9-]*$/;
 const IDENTITY_FIELDS = Object.freeze(['platform', 'accountId', 'conversationId', 'senderId']);
 const FORBIDDEN_MESSAGE_FIELDS = Object.freeze(['sessionId', 'requestId', 'rpcId', 'source']);
 const INBOX_SPLICED_EVENT = 'agent/inbox/spliced';
+const CORRECTABLE_IMAGE_ERRORS = new Set([
+    'TOO_MANY_IMAGES', 'IMAGES_TOO_LARGE', 'UNSUPPORTED_IMAGE_TYPE', 'INVALID_IMAGE_BASE64',
+    'INVALID_IMAGE', 'IMAGE_TYPE_MISMATCH', 'IMAGE_TOO_LARGE', 'IMAGE_TOO_MANY_PIXELS',
+    'IMAGE_DIMENSION_TOO_LARGE', 'MODEL_DOES_NOT_SUPPORT_IMAGES',
+]);
 
 const UNCONFIRMED = Object.freeze({ matched: false, durable: false, match: null });
 
@@ -440,6 +445,10 @@ class MainTextIngress {
             if (error instanceof IngressError && error.code === 'DRAINING') throw error;
             if (error?.code === 'INVALID_PROMPT_ATTRIBUTION') fail('INVALID_MESSAGE', describeError(error), { cause: error });
             if (error?.code === 'PROMPT_WITH_SOURCE_UNAVAILABLE') fail('INVALID_CONTEXT', describeError(error), { cause: error });
+            if (error?.code === 'session/attachment-invalid'
+                && CORRECTABLE_IMAGE_ERRORS.has(error.details?.reason ?? error.data?.reason ?? error.reason)) {
+                fail('ATTACHMENT_INVALID', describeError(error), { cause: error });
+            }
             // 投递结果不明时由下面的一次证据核对决定结论。
         }
         this.#assertOpen();
@@ -550,7 +559,7 @@ class MainTextIngress {
         const result = await this.#host.core.prompt(payload, request.origin, signal);
         this.#assertOpen();
         if (isRecord(result) && result.draining === true) {
-            throw new IngressError('DRAINING', '部署前排空中：先留在渠道里，排空结束再准入');
+            throw new IngressError('DRAINING', '会话暂缓准入：原件先留在渠道里，放行后再准入');
         }
         if (!isRecord(result) || result.accepted !== true) {
             throw new IngressError('PROMPT_NOT_ACCEPTED', 'core.prompt 未返回 {accepted:true}');

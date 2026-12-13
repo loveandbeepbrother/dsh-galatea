@@ -31,6 +31,10 @@
             var KIND_NAMES = { producer: '制作人', lead: '负责人', reviewer: '审核', monitor: '监察' };
             var RUNNER_NAMES = { 'agent-sdk': 'Claude', native: '原生', cli: 'CLI' };
             var RULE_NAMES = { approve: '批准', reject: '不批', choose: '拍板', 'need-info': '要补材料', defer: '暂缓' };
+            var IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'];
+            var WINDOWS_PATH = /^[A-Za-z]:[\\/]/;
+            // 先匹配带分隔符的引用和网址，再从其余文本识别裸路径。
+            var LOCAL_REF = /!?\[[^\]]*\]\(<([^>]+)>\)|!?\[[^\]]*\]\(([^)\s]+)\)|`([A-Za-z]:[\\/][^`\r\n]+)`|https?:\/\/[^\s<>"'`]+|(?<![A-Za-z0-9_\\/])([A-Za-z]:[\\/][^\s<>"|`。，、；：！？]*)/gi;
 
             function request(path, body) {
                 var options = body === undefined ? { credentials: 'same-origin' } : { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
@@ -56,12 +60,184 @@
             function open(item) { return item.status !== 'done' && item.status !== 'closed'; }
             function pendingApproval(item) { return item.needsApproval && !item.approved && open(item); }
 
+            function isLocalPath(path) {
+                return WINDOWS_PATH.test(path) || /^\/(?!\/)/.test(path);
+            }
+
+            function localRef(path) {
+                var windows = WINDOWS_PATH.test(path);
+                var normalized = windows ? path.replace(/[\\/]+/g, '/') : path;
+                var base = normalized.replace(/\/+$/, '');
+                var name = base.split('/').pop() || normalized;
+                var suffix = /\.[a-z0-9]{1,12}$/i.exec(name);
+                var ext = suffix && suffix.index > 0 && !normalized.endsWith('/') ? suffix[0].toLowerCase() : '';
+                return {
+                    key: windows ? base.toLowerCase() : base || '/',
+                    name: name, path: path, ext: ext,
+                    kind: IMAGE_EXTS.indexOf(ext) >= 0 ? 'image' : ext ? 'file' : 'dir',
+                };
+            }
+
+            function extractLocalRefs(text) {
+                var originals = new Map();
+                if (typeof text !== 'string') return [];
+                for (var match of text.matchAll(LOCAL_REF)) {
+                    var path = match[1] || match[2] || match[3] || (match[4] && match[4].replace(/[。，、；：！？,;:!?)）\]】'"]+$/, ''));
+                    if (!path || !isLocalPath(path)) continue;
+                    var ref = localRef(path);
+                    if (!originals.has(ref.key)) originals.set(ref.key, ref);
+                }
+                return Array.from(originals.values());
+            }
+
+            function originalQuery(team, path) {
+                return '?team=' + encodeURIComponent(team) + '&path=' + encodeURIComponent(path);
+            }
+
+            function originalButton(label, click, disabled) {
+                return h('button', { type: 'button', className: 'gt-btn', onClick: click, disabled: disabled }, label);
+            }
+
+            function OpenOriginalButtons(props) {
+                var statusHooks = useState('');
+                var status = statusHooks[0], setStatus = statusHooks[1];
+                var busyHooks = useState(false);
+                var busy = busyHooks[0], setBusy = busyHooks[1];
+                function launch(action) {
+                    setBusy(true);
+                    setStatus('正在打开…');
+                    request('file-open', { team: props.team, path: props.path, action: action }).then(function () {
+                        setStatus('');
+                    }, function (error) {
+                        setStatus('打开失败：' + error.message);
+                    }).then(function () { setBusy(false); });
+                }
+                return h(React.Fragment, null,
+                    props.directory ? null : originalButton(props.openLabel, function () { launch('open'); }, busy),
+                    originalButton('打开文件夹', function () { launch('reveal'); }, busy),
+                    status ? h('span', { className: 'gt-original-status', role: 'status' }, status) : null);
+            }
+
+            function OriginalImage(props) {
+                var errorHooks = useState(false);
+                var failed = errorHooks[0], setFailed = errorHooks[1];
+                if (failed) return h('div', { className: 'gt-original-status' }, '无法显示原图，请检查文件是否存在或有权访问。');
+                var image = h('img', { src: BASE + 'file' + originalQuery(props.team, props.entry.path), alt: props.entry.name,
+                    onError: function () { setFailed(true); } });
+                return props.onPreview ? h('button', { type: 'button', className: 'gt-original-preview',
+                    'aria-label': '看原图 · ' + props.entry.name, onClick: props.onPreview }, image) : image;
+            }
+
+            function OriginalCard(props) {
+                var entry = props.entry;
+                var dirHooks = useState({ listing: null, busy: false, error: '' });
+                var dir = dirHooks[0], setDir = dirHooks[1];
+                var directory = entry.kind === 'dir';
+                var image = entry.kind === 'image';
+                function toggleDirectory() {
+                    if (dir.listing) {
+                        setDir({ listing: null, busy: false, error: '' });
+                        return;
+                    }
+                    setDir({ listing: null, busy: true, error: '' });
+                    request('dir' + originalQuery(props.team, entry.path)).then(function (listing) {
+                        setDir({ listing: listing, busy: false, error: '' });
+                    }, function (error) {
+                        setDir({ listing: null, busy: false, error: '读取目录失败：' + error.message });
+                    });
+                }
+                return h('div', { className: dir.listing ? 'gt-original-expanded' : undefined },
+                    h('div', { className: 'gt-original', title: entry.path },
+                        h('div', { className: 'gt-original-heading' }, h('strong', null, entry.name),
+                            h('span', { className: 'gt-chip' }, directory ? '目录' : entry.ext.slice(1).toUpperCase() || '文件')),
+                        image ? h(OriginalImage, { team: props.team, entry: entry, onPreview: props.onPreview }) :
+                            h('div', { className: 'gt-meta gt-original-path' }, entry.path),
+                        h('div', { className: 'gt-original-actions' },
+                            image ? originalButton('看原图', props.onPreview) : null,
+                            directory ? originalButton(dir.listing ? '收起原件' : '展开原件', toggleDirectory, dir.busy) : null,
+                            h(OpenOriginalButtons, { team: props.team, path: entry.path, directory: directory, openLabel: '打开' }),
+                            dir.busy || dir.error ? h('span', { className: 'gt-original-status', role: 'status' }, dir.error || '正在读取目录…') : null)),
+                    dir.listing ? h('div', { className: 'gt-original-children' },
+                        dir.listing.truncated ? h('div', { className: 'gt-meta' }, '共 ' + dir.listing.total + ' 项，仅显示前 100 项') : null,
+                        dir.listing.entries.length ? h(OriginalCards, {
+                            entries: dir.listing.entries, team: props.team, onLightbox: props.onLightbox,
+                        }) : h('div', { className: 'gt-meta' }, '这个目录没有可显示的原件。')) : null);
+            }
+
+            function OriginalCards(props) {
+                var entries = props.entries;
+                if (!entries.length) return null;
+                var images = entries.filter(function (entry) { return entry.kind === 'image'; });
+                return h('div', { className: 'gt-originals' }, entries.map(function (entry) {
+                    return h(OriginalCard, { key: entry.key || entry.path, entry: entry, team: props.team, onLightbox: props.onLightbox,
+                        onPreview: function () { props.onLightbox(props.team, images, images.indexOf(entry)); } });
+                }));
+            }
+
+            function TextOriginals(props) {
+                var entries = extractLocalRefs(props.text);
+                if (props.path && isLocalPath(props.path)) {
+                    var ref = localRef(props.path);
+                    if (!entries.some(function (entry) { return entry.key === ref.key; })) entries.unshift(ref);
+                }
+                return h(OriginalCards, { entries: entries, team: props.team, onLightbox: props.onLightbox });
+            }
+
+            function OriginalLightbox(props) {
+                var zoomHooks = useState(false);
+                var actual = zoomHooks[0], setActual = zoomHooks[1];
+                var dialogRef = useRef(null);
+                var group = props.group;
+                var entry = group.images[group.index];
+                var previous = group.index > 0;
+                var next = group.index < group.images.length - 1;
+                useEffect(function () {
+                    var dialog = dialogRef.current;
+                    if (!dialog) return;
+                    dialog.showModal();
+                    return function () { dialog.close(); };
+                }, []);
+                useEffect(function () {
+                    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+                    function onKey(event) {
+                        if (event.key === 'Escape') {
+                            event.preventDefault();
+                            props.onClose();
+                        } else if ((event.key === 'ArrowLeft' && previous) || (event.key === 'ArrowRight' && next)) {
+                            event.preventDefault();
+                            props.onMove(event.key === 'ArrowLeft' ? -1 : 1);
+                        }
+                    }
+                    window.addEventListener('keydown', onKey);
+                    return function () { window.removeEventListener('keydown', onKey); };
+                }, [previous, next, props.onClose, props.onMove]);
+                return h('dialog', { ref: dialogRef, className: 'gt-lightbox', role: 'dialog', 'aria-modal': true, 'aria-label': '查看原图',
+                    onClick: function (event) { if (event.target === event.currentTarget) props.onClose(); },
+                    onCancel: function (event) { event.preventDefault(); props.onClose(); } },
+                    h('div', { className: 'gt-lightbox-bar' },
+                        h('div', { className: 'gt-lightbox-title', title: entry.path }, h('strong', null, entry.name),
+                            h('div', { className: 'gt-original-path' }, entry.path)),
+                        h('div', { className: 'gt-original-actions' },
+                            group.images.length > 1 ? h(React.Fragment, null,
+                                originalButton('上一张', function () { props.onMove(-1); }, !previous),
+                                h('span', null, (group.index + 1) + ' / ' + group.images.length),
+                                originalButton('下一张', function () { props.onMove(1); }, !next)) : null,
+                            originalButton(actual ? '适应窗口' : '1:1 原尺寸', function () { setActual(!actual); }),
+                            h(OpenOriginalButtons, { key: entry.path, team: group.team, path: entry.path, openLabel: '打开原件' }),
+                            originalButton('关闭', props.onClose))),
+                    h('div', { className: 'gt-lightbox-stage' + (actual ? ' actual' : ''),
+                        onClick: function (event) { if (event.target === event.currentTarget) props.onClose(); } },
+                        h(OriginalImage, { key: entry.path, team: group.team, entry: entry })));
+            }
+
             var CSS = [
                 // 主区可能铺着主题的背景图：面板自己要有底色，字才看得清。
                 '.gt{height:100%;min-height:0;box-sizing:border-box;display:flex;flex-direction:column;font-size:13px;color:#1f2329;background:rgba(255,255,255,.93);backdrop-filter:blur(10px);}',
                 '.gt-head{padding:12px 16px 0;border-bottom:1px solid var(--dsw-border-subtle,#e6e6ea);}',
                 '.gt-title{display:flex;justify-content:space-between;align-items:center;}',
                 '.gt-title b{font-size:15px;}',
+                '.gt-controls{display:flex;align-items:center;gap:8px;}',
+                '.gt-pause-active{color:var(--dsw-accent,#3b6cf6);font-weight:600;}',
                 '.gt select,.gt textarea,.gt input{font:inherit;color:inherit;background:var(--dsw-surface,#fff);border:1px solid var(--dsw-border-subtle,#e6e6ea);border-radius:6px;padding:3px 6px;}',
                 '.gt-tabs{display:flex;gap:16px;margin-top:8px;}',
                 '.gt-tab{padding:6px 0;cursor:pointer;color:var(--dsw-text-secondary,#8a8f99);border-bottom:2px solid transparent;}',
@@ -132,6 +308,19 @@
                 '.gt-aside{padding:16px 13px;border-left:1px solid var(--gt-line);overflow-wrap:anywhere;}.gt-aside dl{margin:0;}',
                 '.gt-aside dt{margin-top:9px;color:#536076;font-size:11.5px;}.gt-aside dd{margin:1px 0 0;}',
                 '.gt-card-feedback{margin:10px 0;padding:6px 9px;border-radius:6px;background:#fff2da;color:#70420c;}.gt-card-feedback:empty{display:none;}',
+                '.gt-originals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px;margin:8px 0;white-space:normal;}',
+                '.gt-original{display:grid;gap:6px;padding:8px;border:1px solid var(--dsw-border-subtle,#e0e4eb);border-radius:8px;background:var(--dsw-surface,#fff);}',
+                '.gt-original-heading,.gt-original-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+                '.gt-original-heading,.gt-original-path,.gt-original-status{overflow-wrap:anywhere;}.gt-original-status{font-size:12px;}',
+                '.gt-original-preview{display:grid;grid-template-columns:minmax(0,1fr);place-items:center;min-width:0;border:0;border-radius:5px;padding:0;background:var(--dsw-surface-sunken,#f6f6f7);cursor:zoom-in;}',
+                '.gt-original-preview img{display:block;max-height:220px;max-width:100%;object-fit:contain;}',
+                '.gt-original-expanded{grid-column:1/-1;min-width:0;}.gt-original-children{margin:8px 0 0 10px;padding-left:10px;border-left:2px solid var(--dsw-border-subtle,#e0e4eb);}',
+                '.gt-lightbox{position:fixed;inset:0;box-sizing:border-box;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;color:#fff;font-size:13px;}',
+                '.gt-lightbox[open]{display:flex;flex-direction:column;}.gt-lightbox::backdrop{background:rgba(15,19,25,.92);}',
+                '.gt-lightbox-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;background:#222832;}.gt-lightbox-title{min-width:0;overflow-wrap:anywhere;}',
+                '.gt-lightbox .gt-btn{color:#1f2329;}',
+                '.gt-lightbox-stage{display:flex;flex:1;min-height:0;overflow:auto;}.gt-lightbox-stage img{display:block;flex:none;margin:auto;max-width:100%;max-height:100%;object-fit:contain;}',
+                '.gt-lightbox-stage.actual img{max-width:none;max-height:none;}.gt-lightbox-stage .gt-original-status{margin:auto;}',
                 '@media(max-width:959px){.gt-detail{grid-template-columns:250px minmax(0,1fr);grid-template-rows:minmax(min-content,auto) auto;overflow:auto;}.gt-list{grid-row:1 / span 2;}.gt-main{overflow:visible;}.gt-aside{grid-column:2;border:0;border-top:1px solid var(--gt-line);}}',
                 '@media(max-width:620px){.gt-detail{grid-template-columns:minmax(0,1fr);}.gt-list{grid-row:auto;max-height:185px;border-right:0;border-bottom:1px solid var(--gt-line);}.gt-aside{grid-column:1;}.gt-content{padding:10px;}}',
             ].join('');
@@ -151,7 +340,8 @@
                 }).map(function (key) {
                     return h('section', { key: key, className: 'gt-section' },
                         h('h3', null, Object.hasOwn(FIELD_NAMES, key) ? FIELD_NAMES[key] : key),
-                        h('p', null, fields[key]));
+                        h('p', null, fields[key]),
+                        h(TextOriginals, { text: fields[key], team: props.team, onLightbox: props.onLightbox }));
                 });
             }
 
@@ -206,7 +396,8 @@
                 return section(item.block === 'decide' ? '前因后果' : '动态', activity.length ?
                     h('ol', { className: 'gt-timeline' }, activity.map(function (entry) {
                         return h('li', { key: entry.key, className: entry.kind }, h('time', null, time(entry.at)), entry.label,
-                            entry.detail ? h('p', null, entry.detail) : null);
+                            entry.detail ? h('p', null, entry.detail) : null,
+                            h(TextOriginals, { text: [entry.label, entry.detail].filter(Boolean).join('\n'), team: props.team, onLightbox: props.onLightbox }));
                     })) : h('p', { className: 'gt-meta' }, '暂无动态'));
             }
 
@@ -247,6 +438,7 @@
                     }
                 }
                 flush();
+                parts.push(h(TextOriginals, { key: 'originals', text: props.text, team: props.team, onLightbox: props.onLightbox }));
                 return section('背景·例子', parts);
             }
 
@@ -268,11 +460,13 @@
                     var message = seq && props.messages.find(function (entry) { return entry.seq === Number(seq[1]); });
                     var card = props.board.find(function (item) { return item.id === target; });
                     var detail = ref.detail || (message && message.text);
-                    return h('details', { key: index, className: 'gt-ref', open: index < 2 || Boolean(seq && !message) },
+                    var localTarget = isLocalPath(target);
+                    return h('details', { key: index, className: 'gt-ref', open: index < 2 || localTarget || Boolean(seq && !message) },
                         h('summary', null, REF_NAMES[ref.kind] + ' · ' + ref.label, seq && ref.label.indexOf(target) < 0 ? ' · ' + target : ''),
-                        detail || card ? h('div', { className: 'gt-ref-content' },
+                        detail || card || localTarget ? h('div', { className: 'gt-ref-content' },
                             detail ? h(ref.kind === 'code' ? 'pre' : 'p', null, detail) : null,
-                            card ? h(CardLinks, { ids: [card.id], onJump: props.onJump }) : null) : null);
+                            card ? h(CardLinks, { ids: [card.id], onJump: props.onJump }) : null,
+                            h(TextOriginals, { path: localTarget ? target : null, text: detail, team: props.team, onLightbox: props.onLightbox })) : null);
                 }));
             }
 
@@ -302,7 +496,8 @@
                         h('div', { className: 'gt-meta' }, '#' + message.seq + ' ' + time(message.at) + ' · ', to,
                             message.replyTo !== null ? ' · 回复 #' + message.replyTo : '',
                             message.task ? h('span', { className: 'gt-chip' }, message.task) : null),
-                        h('b', null, message.from === 'user' ? '你' : message.from === 'system' ? '程序' : message.from), ' ', message.text);
+                        h('b', null, message.from === 'user' ? '你' : message.from === 'system' ? '程序' : message.from), ' ', message.text,
+                        h(TextOriginals, { text: message.text, team: props.team, onLightbox: props.onLightbox }));
                 }));
             }
 
@@ -317,7 +512,7 @@
                 var toggle = function (member) { setTo(to.indexOf(member) >= 0 ? to.filter(function (m) { return m !== member; }) : to.concat([member])); };
                 var send = function () {
                     setBusy(true);
-                    props.onPost({ text: text, to: to }).then(function () { setText(''); setTo([]); }, function () {}).then(function () { setBusy(false); });
+                    props.onPost({ text: text, to: to.length > 0 ? to : 'all' }).then(function () { setText(''); setTo([]); }, function () {}).then(function () { setBusy(false); });
                 };
                 return h('div', { className: 'gt-compose' },
                     h('textarea', { 'data-gt': 'compose', value: text, placeholder: '在群里说点什么（以“用户”的身份）', onChange: function (event) { setText(event.target.value); } }),
@@ -370,12 +565,23 @@
                     quotaLine ? h('div', { className: 'gt-banner', style: { margin: '6px 0' } }, quotaLine) : null,
                     error ? h('div', { className: 'gt-error', style: { margin: '6px 0' } }, error) : null,
                     state.error ? h('div', { className: 'gt-error', style: { margin: '6px 0' } }, state.error) : null,
-                    h('div', { 'data-gt': 'chat-items' }, state.items.length === 0 ? h('div', { className: 'gt-meta' }, '还没有对话。') : state.items.map(function (item, index) {
-                        var label = item.from === 'member' ? props.member : (FROM_NAMES[item.from] || item.from) + (item.name ? '（' + item.name + '）' : '');
-                        var cls = 'gt-msg' + (item.from === 'user' ? ' me' : item.from === 'tool' ? ' sys' : item.from === 'member' ? '' : ' sys');
-                        return h('div', { key: index, className: cls }, h('div', { className: 'gt-meta' }, (item.at ? time(item.at) + ' · ' : '') + label), item.text);
-                    })),
-                    state.pending.map(function (item) { return h('div', { key: item.id, className: 'gt-msg me' }, h('div', { className: 'gt-meta' }, state.queuedReason ? '你 · 排队' : '你 · 存着，等额度'), item.text); }),
+                    h('div', { 'data-gt': 'chat-items' }, state.items.length === 0 ? h('div', { className: 'gt-meta' }, '还没有对话。') : (function () {
+                        var seenKeys = Object.create(null);
+                        return state.items.map(function (item) {
+                            var baseKey = String(item.at || 0) + ':' + String(item.from || '') + ':' + String(item.name || '') + ':' + String(item.text || '').slice(0, 32);
+                            var nth = (seenKeys[baseKey] || 0) + 1;
+                            seenKeys[baseKey] = nth;
+                            var label = item.from === 'member' ? props.member : (FROM_NAMES[item.from] || item.from) + (item.name ? '（' + item.name + '）' : '');
+                            var cls = 'gt-msg' + (item.from === 'user' ? ' me' : item.from === 'tool' ? ' sys' : item.from === 'member' ? '' : ' sys');
+                            return h('div', { key: baseKey + '#' + nth, className: cls }, h('div', { className: 'gt-meta' }, (item.at ? time(item.at) + ' · ' : '') + label), item.text,
+                                h(TextOriginals, { text: item.text, team: props.team, onLightbox: props.onLightbox }));
+                        });
+                    })()),
+                    state.pending.map(function (item) {
+                        return h('div', { key: item.id, className: 'gt-msg me' },
+                            h('div', { className: 'gt-meta' }, state.queuedReason ? '你 · 排队' : '你 · 存着，等额度'), item.text,
+                            h(TextOriginals, { text: item.text, team: props.team, onLightbox: props.onLightbox }));
+                    }),
                     note ? h('div', { className: 'gt-meta', 'data-gt': 'chat-note' }, note) : null,
                     h('div', { className: 'gt-compose', style: { padding: '8px 0 0' } },
                         h('textarea', { 'data-gt': 'chat-text', value: text, placeholder: '直接对 ' + props.member + ' 说（以你本人的身份，回复留在这里，不去群和手机）', onChange: function (event) { setText(event.target.value); } }),
@@ -390,7 +596,8 @@
                     Object.keys(data.members).map(function (member) {
                         var m = data.members[member];
                         var dot = !m.online ? 'off' : m.running ? 'run' : m.queued || m.admissionWaiting && m.admissionWaiting.length ? 'queue' : '';
-                        var status = !m.online ? '没上线' : m.running ? '在跑' : m.admissionWaiting && m.admissionWaiting.length ? '准入等待：' + m.admissionWaiting.map(function (item) { return item.reason || item.cause || '原因未知'; }).join('、') : m.queued ? '排队：' + m.queued.reason + '（' + m.queued.messages + ' 条等着交）' : '空闲';
+                        var showAdmission = (!m.queued || m.queued.messages !== 0) && m.admissionWaiting && m.admissionWaiting.length;
+                        var status = !m.online ? '没上线' : m.running ? '在跑' : showAdmission ? '准入等待：' + m.admissionWaiting.map(function (item) { return item.reason || item.cause || '原因未知'; }).join('、') : m.queued ? '排队：' + m.queued.reason + (m.queued.messages === 0 ? '' : '（' + m.queued.messages + ' 条等着交）') : '空闲';
                         var memberQuota = m.quota || {};
                         var quotaText = memberQuota.error ? '额度：' + memberQuota.error : typeof memberQuota.utilization === 'number' && isFinite(memberQuota.utilization) ? '额度 ' + Math.round(memberQuota.utilization * 100) + '%' + (memberQuota.gated ? '（已暂停）' : '') : '额度：读不到';
                         var usage = m.usageError ? '今天用量' + m.usageError : m.usageToday ? '今天 新输入 ' + tokens(m.usageToday.inputTokens) + ' · 缓存读 ' + tokens(m.usageToday.cacheReadTokens) + ' · 输出 ' + tokens(m.usageToday.outputTokens) : '今天用量：没上线，读不到';
@@ -559,7 +766,7 @@
                 var busy = busyHooks[0], setBusy = busyHooks[1];
                 function send() {
                     setBusy(true);
-                    props.onPost({ text: text.trim(), task: props.id }).then(function () { setText(''); }, function () {}).then(function () { setBusy(false); });
+                    props.onPost({ text: text.trim(), to: 'all', task: props.id }).then(function () { setText(''); }, function () {}).then(function () { setBusy(false); });
                 }
                 var label = '在这张卡下面说一句（发到群里，挂在 ' + props.id + ' 上）';
                 return h('div', { className: 'gt-card-post' },
@@ -577,6 +784,7 @@
                 var feedback = feedbackHooks[0], setFeedback = feedbackHooks[1];
                 // 用户填写期间保留实际看过的依据。轮询照常更新 props.item。
                 var item = draft ? draft.item : props.item;
+                var team = props.data.team;
                 var proposal = item.proposal;
                 var decide = item.block === 'decide';
                 var status = cardStatus(item, props.rulings);
@@ -632,15 +840,16 @@
                             proposal ? [
                                 section('要定的问题', h('p', null, h('strong', null, proposal.question))),
                                 section('为什么现在定', h('p', null, proposal.why)),
-                                proposal.background ? h(Background, { key: 'background', text: proposal.background }) : null,
+                                proposal.background ? h(Background, { key: 'background', text: proposal.background, team: team, onLightbox: props.onLightbox }) : null,
                                 h(Options, { key: 'options', proposal: proposal, choice: draft ? draft.choice : item.fields.choice,
                                     disabled: !actions || Boolean(draft && draft.kind), onChange: function (choice) { change({ choice: choice }); } }),
                                 proposal.recommendation ? section('制作人的建议', h('div', { className: 'gt-recommendation' },
                                     h('strong', null, '选 ' + proposal.recommendation.option), ' · ' + proposal.recommendation.reason)) : null,
-                                h(References, { key: 'refs', refs: proposal.refs || [], board: props.data.board, messages: props.data.messages, onJump: props.onJump }),
-                            ] : h(Fields, { item: item }),
+                                h(References, { key: 'refs', refs: proposal.refs || [], board: props.data.board, messages: props.data.messages,
+                                    onJump: props.onJump, team: team, onLightbox: props.onLightbox }),
+                            ] : h(Fields, { item: item, team: team, onLightbox: props.onLightbox }),
                             !decide ? h(Acceptance, { item: item }) : null,
-                            h(Timeline, { item: item, rulings: props.rulings, messages: props.data.messages }),
+                            h(Timeline, { item: item, rulings: props.rulings, messages: props.data.messages, team: team, onLightbox: props.onLightbox }),
                             !decide ? h(CardPost, { id: item.id, onPost: props.onPost }) : null),
                         actions ? h(DecisionActions, { draft: draft, item: item, decide: decide, busy: busy,
                             onChange: change, onCancel: function () { setDraft(function (current) { return current ? Object.assign({}, current, { kind: '' }) : null; }); }, onSubmit: submit }) : null),
@@ -663,7 +872,7 @@
                     h(CardList, { groups: groups, selected: selected.id, item: selected, decide: props.decide, blockers: blockers, onJump: props.onJump }),
                     h(CardDetail, { key: JSON.stringify([data.team, selected.id]), item: selected, data: data, blockedBy: blockers.get(selected.id) || [],
                         rulings: data.rulings.filter(function (value) { return value.task === selected.id; }), onJump: props.onJump,
-                        onRule: props.onRule, refreshCard: props.refreshCard, onPost: props.onPost }));
+                        onRule: props.onRule, refreshCard: props.refreshCard, onPost: props.onPost, onLightbox: props.onLightbox }));
             }
 
             function Playtests(props) {
@@ -676,7 +885,7 @@
                     return h('div', { key: item.id, className: 'gt-item', 'data-gt-item': item.id },
                         h('div', { className: 't' }, item.id + ' ' + item.title), h('div', { className: 's' }, meta),
                         item.status === 'blocked' && item.fields.blockedOn ? h('div', { className: 's' }, '卡住：' + item.fields.blockedOn) : null,
-                        open(item) ? h(Fields, { item: item }) : null,
+                        open(item) ? h(Fields, { item: item, team: props.data.team, onLightbox: props.onLightbox }) : null,
                         rulings.map(function (value) { return h('div', { className: 's', key: value.n }, rulingText(value), '（', rulingSource(value), ' · ', time(value.at), '）'); }));
                 }
                 return h('div', null,
@@ -696,8 +905,21 @@
                 var chatWith = chatHooks[0], setChatWith = chatHooks[1];
                 var selectionHooks = useState({});
                 var selection = selectionHooks[0], setSelection = selectionHooks[1];
+                var lightboxHooks = useState(null);
+                var lightbox = lightboxHooks[0], setLightbox = lightboxHooks[1];
                 var stateRequest = useRef({ team: '', ticket: 0, applied: 0, active: false });
+                var pauseHooks = useState(false);
+                var pauseSaving = pauseHooks[0], setPauseSaving = pauseHooks[1];
 
+                var showLightbox = useCallback(function (team, images, index) { setLightbox({ team: team, images: images, index: index }); }, []);
+                var closeLightbox = useCallback(function () { setLightbox(null); }, []);
+                var moveLightbox = useCallback(function (offset) {
+                    setLightbox(function (current) {
+                        if (!current) return current;
+                        var index = current.index + offset;
+                        return index >= 0 && index < current.images.length ? Object.assign({}, current, { index: index }) : current;
+                    });
+                }, []);
                 var load = useCallback(function () {
                     var current = stateRequest.current;
                     if (!current.active) return;
@@ -766,7 +988,22 @@
                 }
 
                 if (data === null) return h('div', { className: 'gt' }, error ? h('div', { className: 'gt-error' }, error) : h('div', { className: 'gt-body' }, '正在读…'));
-                if (data.team === null) return h('div', { className: 'gt' }, h('div', { className: 'gt-body' }, '还没有 team。中枢用 team_roster_set 建。'));
+                var pause = data.pause;
+                var manualPaused = pause && pause.source === 'manual';
+                var pauseControl = pause && h('div', { className: 'gt-controls' },
+                    pause.paused && !manualPaused ? h('span', { className: 'gt-pause-active', title: pause.reason },
+                        pause.source === 'steam' ? '游戏中自动暂停' : pause.reason) : null,
+                    h('button', { type: 'button', className: 'gt-btn' + (manualPaused ? ' gt-pause-active' : ''),
+                        title: manualPaused ? pause.reason : undefined, disabled: pauseSaving, onClick: function () {
+                            setPauseSaving(true);
+                            request('pause', { paused: !manualPaused }).then(load, function (err) {
+                                setError('更新暂停状态失败：' + err.message);
+                            }).finally(function () { setPauseSaving(false); });
+                        } }, manualPaused ? '已暂停 · 恢复' : '暂停'));
+                if (data.team === null) return h('div', { className: 'gt' },
+                    h('div', { className: 'gt-head' }, h('div', { className: 'gt-title' }, h('b', null, 'Team'), pauseControl)),
+                    error ? h('div', { className: 'gt-error' }, error) : null,
+                    h('div', { className: 'gt-body' }, '还没有 team。中枢用 team_roster_set 建。'));
                 var pending = data.board.filter(function (item) { return item.block !== 'decide' && pendingApproval(item); });
                 var decides = data.board.filter(function (i) { return i.block === 'decide' && open(i); });
                 var playtests = data.board.filter(function (i) { return i.block === 'playtest' && open(i); });
@@ -779,23 +1016,27 @@
                 ];
                 var detailTab = tab === 'board' || tab === 'decide';
                 var body = detailTab ? h(Details, { key: JSON.stringify([data.team, tab]), data: data, decide: tab === 'decide',
-                    selected: selection[tab], onSelect: function (id) { select(tab, id); }, onJump: onJump, onRule: onRule, refreshCard: refreshCard, onPost: onPost })
-                    : tab === 'chat' ? h(Messages, { messages: data.messages })
-                        : tab === 'playtest' ? h(Playtests, { data: data })
-                            : chatWith ? h(MemberChat, { team: data.team, member: chatWith, onBack: function () { setChatWith(null); } }) : h(Members, { data: data, onOpen: setChatWith });
+                    selected: selection[tab], onSelect: function (id) { select(tab, id); }, onJump: onJump, onRule: onRule,
+                    refreshCard: refreshCard, onPost: onPost, onLightbox: showLightbox })
+                    : tab === 'chat' ? h(Messages, { messages: data.messages, team: data.team, onLightbox: showLightbox })
+                        : tab === 'playtest' ? h(Playtests, { data: data, onLightbox: showLightbox })
+                            : chatWith ? h(MemberChat, { team: data.team, member: chatWith, onLightbox: showLightbox,
+                                onBack: function () { setChatWith(null); } }) : h(Members, { data: data, onOpen: setChatWith });
                 return h('div', { className: 'gt' },
                     h('div', { className: 'gt-head' },
                         h('div', { className: 'gt-title' }, h('b', null, 'Team'),
-                            h('select', { value: data.team, onChange: function (event) {
+                            h('div', { className: 'gt-controls' }, h('select', { value: data.team, onChange: function (event) {
                                 stateRequest.current.team = event.target.value;
                                 stateRequest.current.applied = stateRequest.current.ticket;
                                 setData(null);
                                 setError(null);
                                 setSelection({});
                                 setChatWith(null);
+                                closeLightbox();
                                 load();
                             } },
-                                data.teams.map(function (value) { return h('option', { key: value.team, value: value.team }, value.team + (value.members === 0 ? '（已解散）' : '')); }))),
+                                data.teams.map(function (value) { return h('option', { key: value.team, value: value.team }, value.team + (value.members === 0 ? '（已解散）' : '')); })),
+                                pauseControl)),
                         h('div', { className: 'gt-tabs' }, tabs.map(function (entry) {
                             return h('span', { key: entry[0], 'data-gt-tab': entry[0], className: 'gt-tab' + (tab === entry[0] ? ' on' : ''), onClick: function () { setTab(entry[0]); } }, entry[1],
                                 entry[2] ? h('span', { className: 'gt-badge' + (entry[0] === 'playtest' ? ' gray' : '') }, entry[2]) : null);
@@ -804,7 +1045,8 @@
                     pending.length > 0 && tab !== 'board' ? h('div', { className: 'gt-banner' }, h('b', null, '要你批准 ' + pending.length + ' 项'), '：' + pending.map(function (i) { return i.id + ' ' + i.title; }).join('、') + ' ',
                         h('span', { className: 'gt-btn', onClick: function () { setTab('board'); } }, '去看板')) : null,
                     h('div', { className: 'gt-body' + (detailTab ? ' gt-detail-body' : '') }, body),
-                    tab === 'chat' ? h(Compose, { roster: data.roster, onPost: onPost }) : null);
+                    tab === 'chat' ? h(Compose, { roster: data.roster, onPost: onPost }) : null,
+                    lightbox ? h(OriginalLightbox, { group: lightbox, onClose: closeLightbox, onMove: moveLightbox }) : null);
             }
 
             function TeamIcon() {

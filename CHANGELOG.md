@@ -1,5 +1,74 @@
 # 变更记录 / Changelog
 
+## 0.1.0-preview.6
+
+- **七个包统一升至 `0.1.0-preview.6`，继续基于官方 npm DSH `0.2.2-rc.5`。** 上游 `@deepseek-ai/*` peer 与 `engines.dsh` 保持 `>=0.2.2-rc.5 <0.3.0-0`。
+
+- **升级注意：六个扩展包必须与框架一起升至 `0.1.0-preview.6`。** 六个扩展均静态依赖框架新增的 `@loveandbeepbrother/dsh-galatea/storage` 导出及新核心接口，对 `@loveandbeepbrother/dsh-galatea` 的 peer 下限已全部提至 `>=0.1.0-preview.6 <0.2.0`。
+
+- **升级注意：框架文件字数限制统一收口到 `core.sizeLimits.limits`。** 替代原有的 `personaMaxChars`、`cognitionMaxChars`、`standingMaxChars`、`betweenMaxChars`、`notesMaxChars`；对应默认上限为 2000、7000、9000、1000、8000，且仅接受正整数，旧配置不可原样照搬。
+
+- **升级注意：Team 发言与广播口径收紧。** `team_post.to` 改为必填；非紧急的 `all` 广播不再唤醒成员；`maxPostChars`（默认 800 个 Unicode 字符，`0` 表示不限）同时约束 `team_post` 和 `team_escalate`。
+
+- **CLI 执行方（`@loveandbeepbrother/dsh-galatea-cli`）大幅增强。**
+  - 新增 `drivers.agy.auth: 'account'` 个人登录模式：复用操作系统钥匙串中的 agy 登录态、不挂本机转发端点，仍为每个会话保持独立隔离的 `HOME/USERPROFILE` 目录，且两种模式均强制禁用自动更新；默认模式仍为 `'api-key'`。
+  - `account` 模式新增 Gemini 池与 Claude/GPT 池的双向自动回退（`fallbackModel` 默认 `claude-opus-5-5`，`claudeFallbackModel` 默认 `gemini-4-neon`，可按方向设空串关闭）：单池耗尽不锁整个执行方，按重置时间或冷却期单请求探活，双池均耗尽才关全局闸门；并新增 `/quota` 低额度巡检提醒（`quotaAlertRemainingPct` 默认 5%，`quotaCheckMinutes` 默认 10 分钟）。
+  - 补齐图片输入（附本会话只读附件路径由 `read_file` 看图）、轮中插话（`PreInvocation` / `Stop` 钩子 + 确认回执）、用户级 Skill 目录（`skillsDir` + `sessionPolicy.skills` 过滤）和统一外部 MCP 合并（`sessionMcpServers` + 插件 `mcpServers`）。
+  - 优化并发与长轮体验：默认 `maxProcesses` 由 2 提至 6，`turnMinutes` 由 120 提至 480，中枢主对话轮不占共享进程槽（仍受内存余量闸保护），新增排队状态查询与 `slotAlertMinutes`（30 分钟）超时告警、基于有效进展的停滞超时（`idleMinutes: 30`）以及 `hub`/`team`/`worker` 连续超时自动续跑与 3 次熔断（`maxTimeoutResumes: 3`）。
+
+- **框架核心与体验（`@loveandbeepbrother/dsh-galatea`）。**
+  - 新增值班会话（`duty.enabled`，默认关闭）及权限矩阵、自主时间独立会话（`reflection.ownTime.enabled`，默认关闭）、多问题回答映射提醒和中枢长时间未回复提醒（默认 90 分钟）。
+  - 新增统一外部 MCP 按角色/会话/团队成员分发与覆盖（`sessionMcpServers`）、执行方能力与排队状态查询、压缩后自动续跑，以及账号不可用期间遇到新真实用户输入自动立即探测恢复（60 秒节流）。
+  - 新增系统内存守护（`memoryGuard`，默认 `reportOnly: true`，提交量 95% 回收、98% 停止、回落至 90% 下稳定 5 分钟恢复）；冷启动等待执行适配器注册，排空恢复按目标解除阻塞，并新增独立规矩评审插件（`mind-framework-rule-review`，默认关闭，默认模型 `gpt-6.3-astra`）。
+  - 新增 `@loveandbeepbrother/dsh-galatea/storage` 统一 SQLite 存储域打开与兼容入口，并将回复去向和交接截止迁入核心存储域；内容写入拒绝非法控制字符。
+
+- **Team（`@loveandbeepbrother/dsh-galatea-team`）。**
+  - 新增 QQ 群双向同步与多成员点名（`groupSync`，入站默认关闭，支持别名、`defaultWake`、`maxMemberWakesSinceUser` 与不确定同步片补发）。
+  - 新增 `team_commit`（限定提交到自身角色分支），允许作者在 `reviewPaths` 之外自行合入，支持签署人验收与审核人关闭关联任务，合入通知不再单独唤醒。
+  - 新增 Windows 游戏自动暂停（`gamePause.enabled: true`，支持手动切换），`maxRunning` 改为只统计 Claude 成员；面板新增本机原件、原图、GIF 与目录浏览，并接入排队展示、插话回执和内存守护。
+
+- **消息渠道（`@loveandbeepbrother/dsh-galatea-channels`）。**
+  - 入站消息落库即唤醒，修复重启重复扫描、空会话绑群起点与平台时间超前问题；新增入站迟到标注与卡滞告警（`staleIncomingMinutes: 30`，`0` 关闭）。
+  - 支持 QQ 群原样转入团队、群消息观察与引用同步；QQ 多图改为逐张带标签发送不再拼图；会话转话支持本地图片，给中枢的知会附带结构化发送者且不单独唤醒。
+
+- **派活、项目任务与 Agent SDK。**
+  - **Delegate**：新增 `agy-cli` 和 `claude-cli` 派活路线（默认关闭，仍默认 `native`），支持 `models.<alias>.route` 绑定路线不跨路线自动回退；新增 `assistant_delegate_quota` 套餐额度查询；接入内存守护并在等待结局落盘后清理原生子会话。
+  - **Project Tasks**：新增 `dutyProjects` 值班白名单与值班关闭转交中枢，接入内存守护暂停/恢复和项目概述字数扫描。
+  - **Agent SDK**：新增按角色使用 5 分钟短缓存（`shortCacheRoles` 默认 `['background', 'own-time', 'tidy', 'duty']`），合并框架外部 MCP、补齐轮中插话回执、后台作业活动状态与空闲进程回收，并接入新用户输入触发的账号恢复立即探测。
+
+## 0.1.0-preview.6 (English)
+
+- **All seven packages move to `0.1.0-preview.6`, verified on official npm DSH `0.2.2-rc.5`.** Upstream `@deepseek-ai/*` peers and `engines.dsh` stay at `>=0.2.2-rc.5 <0.3.0-0`.
+
+- **Upgrade notice: upgrade all six extensions together with the framework to `0.1.0-preview.6`.** Every extension now statically imports the new `@loveandbeepbrother/dsh-galatea/storage` export and relies on updated core contracts, so all six framework peer bounds are raised to `>=0.1.0-preview.6 <0.2.0`.
+
+- **Upgrade notice: file size limits move under `core.sizeLimits.limits`.** This replaces `personaMaxChars`, `cognitionMaxChars`, `standingMaxChars`, `betweenMaxChars` and `notesMaxChars` (defaults 2000, 7000, 9000, 1000 and 8000, positive integers only); legacy keys cannot be carried over as-is.
+
+- **Upgrade notice: stricter Team post and broadcast rules.** `team_post.to` is now required; non-urgent `all` broadcasts no longer wake members; `maxPostChars` (default 800 Unicode characters, `0` for unlimited) applies to both `team_post` and `team_escalate`.
+
+- **CLI executor (`@loveandbeepbrother/dsh-galatea-cli`) expansion.**
+  - Added `drivers.agy.auth: 'account'` personal login mode reusing agy's OS keychain login without the local model forwarder, while keeping an isolated per-session `HOME/USERPROFILE` and forcing auto-update off in both modes (`'api-key'` remains the default).
+  - Added bidirectional pool fallback in `account` mode between Gemini and Claude/GPT pools (`fallbackModel` default `claude-opus-5-5`, `claudeFallbackModel` default `gemini-4-neon`, empty string disables a direction): exhausting one pool does not lock the whole executor, single-request probes retry after reset or cooldown, and only both pools exhausted closes the global gate. Added `/quota` low-quota alerts (`quotaAlertRemainingPct` default `5`, `quotaCheckMinutes` default `10`).
+  - Added image input via read-only attachment paths (`read_file`), mid-turn steering (`PreInvocation`/`Stop` hooks with delivery confirmation), user-level skills (`skillsDir` filtered by `sessionPolicy.skills`), and unified external MCP merging (`sessionMcpServers` + plugin `mcpServers`).
+  - Raised default `maxProcesses` from 2 to 6 and `turnMinutes` from 120 to 480; hub main turns bypass the shared process slot (still gated by memory headroom); added queue inspection with `slotAlertMinutes` (30 min), progress-based stall detection (`idleMinutes: 30`), and automatic timeout continuation with a 3-strike circuit breaker (`maxTimeoutResumes: 3`) for `hub`/`team`/`worker`.
+
+- **Framework (`@loveandbeepbrother/dsh-galatea`).**
+  - Added duty session support (`duty.enabled: false`), standalone own-time reflection sessions (`reflection.ownTime.enabled: false`), multi-question answer mapping hints, and hub silence nudges (default 90 min).
+  - Added unified external MCP resolution (`sessionMcpServers`) scoped by role/session/team member, executor capability & queue state inspection, automatic post-compaction continuation, and immediate account-gate recovery probing on fresh user input (60 s throttle).
+  - Added system memory guard (`memoryGuard`, default `reportOnly: true`; reclaim at 95% commit, stop at 98%, recover after 5 min below 90%), cold-start adapter wait, per-target drain unblocking, and the optional rule-review plugin (`mind-framework-rule-review`, disabled by default, default model `gpt-6.3-astra`).
+  - Added `@loveandbeepbrother/dsh-galatea/storage` for unified SQLite storage domain opening, moved reply destinations and handoff deadlines into the core storage domain, and rejected illegal control characters on content writes.
+
+- **Team (`@loveandbeepbrother/dsh-galatea-team`).**
+  - Added two-way QQ group sync and multi-member mentions (`groupSync`, inbound off by default), `team_commit` scoped to the member's own role branch, author self-merge outside `reviewPaths`, signer acceptance and reviewer closing of linked tasks, Windows game auto-pause (`gamePause.enabled: true`), Claude-only `maxRunning` accounting, and panel previews for local files, full-size images, GIFs and directories.
+
+- **Message Channels (`@loveandbeepbrother/dsh-galatea-channels`).**
+  - Wakes immediately upon inbound persistence, fixes restart rescan/empty-session group-bind start/clock skew issues, adds late-arrival annotations and stale incoming alerts (`staleIncomingMinutes: 30`), supports raw QQ group forwarding and quote sync for teams, sends multi-image QQ messages individually with labels instead of stitching, and supports local images in cross-session forwards.
+
+- **Delegate, Project Tasks and Agent SDK.**
+  - **Delegate**: added optional `agy-cli` and `claude-cli` routes (`native` remains default) with explicit `models.<alias>.route` binding, `assistant_delegate_quota` for quota queries, memory-guard integration, and post-settlement native subagent cleanup.
+  - **Project Tasks**: added `dutyProjects` allowlist with fallback to hub when duty is off, memory-guard pause/resume, and project overview size scanning.
+  - **Agent SDK**: added 5-minute short prompt caching by role (`shortCacheRoles` default `['background', 'own-time', 'tidy', 'duty']`), unified external MCP merging, accurate mid-turn steer confirmations, background job activity reporting, idle process reclamation, and immediate account-gate probing on new user input.
+
 ## 0.1.0-preview.5
 
 - **七个包一起发，派活、Team、cli 第一次公开。** 新增 `@loveandbeepbrother/dsh-galatea-delegate`（派活）、`@loveandbeepbrother/dsh-galatea-team`（Team）、`@loveandbeepbrother/dsh-galatea-cli`（CLI 执行方：经命令行的编码代理跑会话）。七个包版本都是 `0.1.0-preview.5`。
@@ -48,7 +117,7 @@
 
 - **文件发不了时在选路阶段说清楚，不再用一行文字冒充媒体已发送。** 图片、文件和语音先核对本机文件与渠道声明的大小上限（和读取上限取较小值）；超限先在同一范围改道，无路可走或文件缺失、为空时只发位置并说明原因、大小与上限。平台在发送能力里用 `maxBytes` 按内容声明自己的上限，没声明的按读取上限。选路后媒体读不出则记确定没发出，保留原因码，不替换内容；中途发送、最终回复和 `present` 共用此出口。最终回复中途有一片没发出（读不出、平台拒收、结果不明或关闭中）而停批时，同一批剩下的片（包括留到下一条消息再发的、改走别的渠道的）都记确定没发出，渠道提示逐片列出，助手可按原顺序重发。
 
-- **没人声明的工具默认交给所有执行方并报出来。** 端点按声明的 `audience`、`effect`、`allow` 筛选；未声明工具默认 `audience: 'all'`、`effect: 'write'`，端点第一次真交出去（列出来或被直接调用）时报 `core/undeclared-tool`，核心每装上一次同一工具只报一次，一次列出多个时合并报告；只读端点没交出去的不报。只读端点仍不交默认写工具。`toolDeclarations` 支持以末尾 `*` 声明前缀工具（如 `mcp__<服务器>__*`），精确声明优先于通配，多个通配取最长前缀；带 `mcpServer` 的通配声明明写服务器名（如 `'mcp__chrome__*': { audience: 'native-only', mcpServer: 'chrome' }`）；核心按这份声明给端点、原生和 Agent SDK 的钩子识别 MCP 服务器，不再按 `__` 切名字；没声明的上游 MCP 工具身份有歧义或服务器未声明时交回明确原因，守卫按命中拦下并写明原因；声明前缀互相包含时报 `core/tool-declaration-conflict`，守卫写到未声明服务器时启动报 `galatea-local/guard-server-undeclared`；外部调用方经端点调工具，执行前也过 `toolBefore`。上游改写过的工具名（替换字符、截断加哈希）里的 `tool` 不是原名，按原名写的放行名单对不上，按不在名单处理。通配声明里的 `allow` 只管全局注册的工具；原生路径上的作用域工具不受它管，这是上游 `restrict` 的合同。Agent SDK 的额外 MCP 服务器名取自配置里的 `mcpServers` 键；经端点转来的上游 MCP 工具仍交核心声明认。上游内置的 `bash`、`apply_patch`、`str_replace_editor`、`lsp`、持续终端、会话日志查询、`cua`、`ralph`、`subagent_oar`、`plugin_market`、`propose_action`、`stagehand_*`、`cua_driver_native__*` 显式登记成只给原生。
+- **没人声明的工具默认交给所有执行方并报出来。** 端点按声明的 `audience`、`effect`、`allow` 筛选；未声明工具默认 `audience: 'all'`、`effect: 'write'`，端点第一次真交出去（列出来或被直接调用）时报 `core/undeclared-tool`，核心每装上一次同一工具只报一次，一次列出多个时合并报告；只读端点没交出去的不报。只读端点仍不交默认写工具。`toolDeclarations` 支持以末尾 `*` 声明前缀工具（如 `mcp__<服务器>__*`），精确声明优先于通配，多个通配取最长前缀；带 `mcpServer` 的通配声明明写服务器名（如 `'mcp__chrome__*': { audience: 'native-only', mcpServer: 'chrome' }`）；核心按这份声明给端点、原生和 Agent SDK 的钩子识别 MCP 服务器，不再按 `__` 切名字；没声明的上游 MCP 工具身份有歧义或服务器未声明时交回明确原因，守卫按命中拦下并写明原因；声明前缀互相包含时报 `core/tool-declaration-conflict`；外部调用方经端点调工具，执行前也过 `toolBefore`。上游改写过的工具名（替换字符、截断加哈希）里的 `tool` 不是原名，按原名写的放行名单对不上，按不在名单处理。通配声明里的 `allow` 只管全局注册的工具；原生路径上的作用域工具不受它管，这是上游 `restrict` 的合同。Agent SDK 的额外 MCP 服务器名取自配置里的 `mcpServers` 键；经端点转来的上游 MCP 工具仍交核心声明认。上游内置的 `bash`、`apply_patch`、`str_replace_editor`、`lsp`、持续终端、会话日志查询、`cua`、`ralph`、`subagent_oar`、`plugin_market`、`propose_action`、`stagehand_*`、`cua_driver_native__*` 显式登记成只给原生。
 
 - **原生会话按会话收窄的 skill 名单收目录、挡调用。** 项目会话、team 成员由别的插件经 `core.sessionPolicy` 登记 skill 名单，Agent SDK 执行方每次起进程只交名单里的 skill，但原生执行方背后没有实现：换到原生以后目录照旧全列、`skill` 工具照调，收窄就失效了。现在核心在 `agent/pre-step` 里把 skill 目录消息里不在名单里的条目去掉（名单空时目录清空、写一句“这个会话不能用 skill”；目录还是 `skill-catalog` 来源的参考消息，名单是 `undefined` 即没人管这个会话时不动），认不出目录格式就原样交给模型并报一次 `core/skill-catalog-unknown`（同一会话一小时一次）；`skill` 工具的调用由会话收窄的 `toolBefore` 挡：入参里的 skill 名字不在名单里就拒，理由写明只能用哪些。新导出 `filterSkillCatalog`（`core/native-skills.js`）。
 
@@ -150,7 +219,7 @@
 
 - **Upgrade notice: writable native delegation on Windows requires a dedicated worktree.** The new `native.worktreeParent` defaults to an empty string; without it, all native `workspace-write` delegation on Windows is rejected. Configure a dedicated parent directory and create worktrees directly beneath it. Before the existing ACL check, the route verifies the location, `.git` file and registration backlink, keeping persistent sandbox Low-integrity labels away from other directories. Read-only tasks, non-Windows platforms, codex-cli and the delegated test tool keep their existing behavior.
 
-- **Undeclared tools are handed to all executors by default and reported.** Endpoints still filter by declared `audience`, `effect` and `allow`; an undeclared tool defaults to `audience: 'all'` and `effect: 'write'`, and the first time an endpoint actually hands it out (lists it or has it called directly) reports `core/undeclared-tool`, once per tool each time the core is loaded (multiple new tools in one listing are reported together; tools a read-only endpoint withholds are not reported). Read-only endpoints still omit these default write tools. `toolDeclarations` accepts a trailing `*` for a tool-name prefix, such as `mcp__<server>__*`; exact declarations win, otherwise the longest matching prefix wins, and a wildcard declaration's `allow` applies only to globally registered tools; scoped tools on the native path are not restricted by it, matching the upstream `restrict` contract. MCP server identity is declared explicitly with `mcpServer` on a matching wildcard declaration (for example, `'mcp__chrome__*': { audience: 'native-only', mcpServer: 'chrome' }`); the core uses these declarations for endpoint, native and Agent SDK hooks, and undeclared upstream MCP tools have server `null` with an explicit unresolved reason. If multiple declarations match one tool name or its server has no declaration, identity is unresolved and guards treat it as a match, blocking with the reason. Overlapping declaration prefixes report `core/tool-declaration-conflict`; a guard naming an undeclared server reports `galatea-local/guard-server-undeclared` at startup. External callers using the endpoint also pass `toolBefore` before execution. The Agent SDK gets its extra MCP server names from the keys of its `mcpServers` config. Upstream-rewritten tool names (character replacement, truncation and hash suffix) do not preserve the original name; allowlists written with the original tool name will not match and are treated as not allowed. The upstream built-in `bash`, `apply_patch`, `str_replace_editor`, `lsp`, persistent terminal, session-log query, `cua`, `ralph`, `subagent_oar`, `plugin_market`, `propose_action`, `stagehand_*` and `cua_driver_native__*` tools are explicitly registered as native-only.
+- **Undeclared tools are handed to all executors by default and reported.** Endpoints still filter by declared `audience`, `effect` and `allow`; an undeclared tool defaults to `audience: 'all'` and `effect: 'write'`, and the first time an endpoint actually hands it out (lists it or has it called directly) reports `core/undeclared-tool`, once per tool each time the core is loaded (multiple new tools in one listing are reported together; tools a read-only endpoint withholds are not reported). Read-only endpoints still omit these default write tools. `toolDeclarations` accepts a trailing `*` for a tool-name prefix, such as `mcp__<server>__*`; exact declarations win, otherwise the longest matching prefix wins, and a wildcard declaration's `allow` applies only to globally registered tools; scoped tools on the native path are not restricted by it, matching the upstream `restrict` contract. MCP server identity is declared explicitly with `mcpServer` on a matching wildcard declaration (for example, `'mcp__chrome__*': { audience: 'native-only', mcpServer: 'chrome' }`); the core uses these declarations for endpoint, native and Agent SDK hooks, and undeclared upstream MCP tools have server `null` with an explicit unresolved reason. If multiple declarations match one tool name or its server has no declaration, identity is unresolved and guards treat it as a match, blocking with the reason. Overlapping declaration prefixes report `core/tool-declaration-conflict`. External callers using the endpoint also pass `toolBefore` before execution. The Agent SDK gets its extra MCP server names from the keys of its `mcpServers` config. Upstream-rewritten tool names (character replacement, truncation and hash suffix) do not preserve the original name; allowlists written with the original tool name will not match and are treated as not allowed. The upstream built-in `bash`, `apply_patch`, `str_replace_editor`, `lsp`, persistent terminal, session-log query, `cua`, `ralph`, `subagent_oar`, `plugin_market`, `propose_action`, `stagehand_*` and `cua_driver_native__*` tools are explicitly registered as native-only.
 
 - **Hooks also deny when an executor fails around them, and every such failure is reported through the core.** When the layer around the handlers failed (the executor calling the core, translating a call into a tool description, telling which executor owns the session, the CLI hook endpoint reading a request), the Agent SDK and native executors used to log a line and allow the call, while the CLI denied but reported its own `cli/hook-failed`. The core now has `core.hooks.failed(event, { sessionId, executor, stage, error })`: it reports `core/hook-failed` (`data` carries `subject`, event, executor and stage; once per session and stage per hour, logged every time), returns a deny reason for `toolBefore` and `{}` for other events. All three executors call it when they fail around the hooks; when the native hooks cannot tell which executor owns a session, tool calls are denied instead of being treated as not native. `core.hooks.run` no longer throws: input that breaks the contract also goes to `failed`. The channels' reply-language check no longer checks whether the core has `hooks`; without it the channels plugin fails to load.
 

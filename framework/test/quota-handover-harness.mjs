@@ -61,11 +61,13 @@ export async function teamAndWork(h, runner, provider, model) {
     // 初始轮使用 harness 的假模型；之后才切换至受测的真实执行方路由。
     agent.model.select({ provider, model })
     const busy = await bounded(h.createSession('busy'), '建立占位成员')
+    // team 只数跑在 Claude 上的成员：占位成员换成 claude- 开头的模型名才占名额，应答仍走假模型。
+    busy.model.select({ provider: busy.model.current().provider, model: `claude-${busy.model.current().model}` })
     const next = await bounded(h.createSession('next-waiting'), '建立下一积压会话')
     next.model.select({ provider, model })
     const fiber = await bounded(h.ctx.plugin(Team, {
         maxRunning: 1, maxRunningByTeam: { demo: 1 }, maxTurnsPerHour: 100,
-        queueCheckSeconds: 1, memberMemoryMB: 0,
+        queueCheckSeconds: 1, memberMemoryMB: 0, gamePause: { enabled: false },
     }), '装真实 team')
     h.defer('team', () => fiber.dispose())
     await tool(h, 'team_roster_set', { team: 'demo', members: {
@@ -116,7 +118,7 @@ export async function scenario(t, h, reports, members, quota, executor, processe
         const waiting = core.turnGate.waiting('team').find(row => row.sessionId === id)
         assert.ok(waiting, `${executor} 交接后仍在准入等待中`)
         assert.equal(waiting.cause, 'wait')
-        assert.equal(waiting.reason, '已经有 1 个成员在跑', '确实被同团队并发上限拦下，不是额度或小时轮数')
+        assert.equal(waiting.reason, '已经有 1 个 Claude 成员在跑', '确实被同团队并发上限拦下，不是额度或小时轮数')
         assert.ok(core.turnGate.blockedTurn(id, waiting.blockedTurn))
         assert.equal(queued(agent).filter(message => text(message) === token).length, 1, '原输入仍在真实收件箱且只有一条')
         assert.equal(await bounded(Promise.resolve(processed(token)), '读取外部执行方处理记录'), 0, '被拦时执行方没有处理输入')

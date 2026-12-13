@@ -4,10 +4,105 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createExecutors } from '../core/executors.js'
+import { createExecutors, executorsDomainSpec } from '../core/executors.js'
 import { ROUTE, SessionId, createUserMessage, makeHarness, waitFor } from './harness.mjs'
 
 const ALL_REQUIRED = { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true, usage: () => null, newConversation: () => ({ scheduled: false, reason: 'test' }) }
+
+test('插话查询优先按实际执行方和消息编号，支持布尔声明和失败降级', async () => {
+    let reads = 0
+    const calls = []
+    const executors = createExecutors({ selectionOf: async () => { reads++; return ROUTE }, report: () => {} })
+    executors.register({ id: 'native', handles: () => true, required: ALL_REQUIRED, optional: { steer: true } }, { native: true })
+    executors.register({
+        id: 'cc', handles: () => false, required: ALL_REQUIRED,
+        optional: { skills: true, steer: (id, options) => {
+            calls.push([id, options])
+            return options.messageId === 'failed' ? Promise.reject(new Error('test')) : 'queued'
+        } },
+    })
+    assert.equal(executors.hasFor('cc', 'steer'), true)
+    assert.equal(executors.hasFor('cc', 'skills'), true)
+    assert.equal(await executors.steerState('target', { messageId: 'fresh', executorId: 'cc' }), 'queued')
+    assert.deepEqual(calls[0], ['target', { messageId: 'fresh', executorId: 'cc' }])
+    assert.equal(await executors.steerState('target', { messageId: 'failed', executorId: 'cc' }), 'unsupported')
+    assert.equal(await executors.steerState('target', { executorId: 'missing' }), 'unsupported')
+    assert.equal(reads, 0)
+    assert.equal(await executors.steerState('target'), 'ready')
+    assert.equal(reads, 1)
+    assert.equal(executors.hasCapability(await executors.executorOf('target'), 'skills'), false)
+})
+
+test('同一会话快速换执行方时，按实际选择顺序持久化能力缺失并分项消警', async t => {
+    const h = await makeHarness(t)
+    const agent = await h.createSession('target')
+    const reports = []
+    h.ctx.core.onReport(entry => {
+        if (entry.kind === 'core/executor-capability-missing' && entry.data.subject.startsWith('session:target/')) reports.push(entry.data)
+    }, { takes: [] })
+    const register = (id, optional) => h.ctx.core.executors.register({
+        id, handles: selection => selection.model === id, required: ALL_REQUIRED, optional,
+    })
+    register('development_fake-sdk', { skills: true, steer: () => 'queued', compact: () => {}, surface: { source: 'development-fake' } })
+    register('development_fake-cli', { skills: true, steer: () => 'queued' })
+    const select = model => agent.model.select({ provider: ROUTE.provider, model })
+    select('development_fake-sdk')
+    select('development_fake-cli')
+    select(ROUTE.model)
+    const table = h.ctx.storageDomain.get(executorsDomainSpec.name).table('session_capabilities')
+    await waitFor(() => table.get('target')?.executor === 'native', '缺失集合随中间各跳持久化')
+    assert.deepEqual(table.get('target').missing, ['skills', 'compact', 'surface'])
+    const observed = () => reports.map(({ subject, from, to, resolved }) => [subject, from, to, resolved === true])
+    assert.deepEqual(observed(), [
+        ['session:target/imageAccounting', 'native', 'development_fake-sdk', false],
+        ['session:target/resendAfterCompaction', 'native', 'development_fake-sdk', false],
+        ['session:target/compact', 'development_fake-sdk', 'development_fake-cli', false],
+        ['session:target/surface', 'development_fake-sdk', 'development_fake-cli', false],
+        ['session:target/skills', 'development_fake-cli', 'native', false],
+        ['session:target/imageAccounting', 'development_fake-cli', 'native', true],
+        ['session:target/resendAfterCompaction', 'development_fake-cli', 'native', true],
+    ])
+    select('development_fake-sdk')
+    await waitFor(() => reports.filter(row => row.resolved).length === 5, '原 subject 在多跳后消警')
+    assert.deepEqual(table.get('target').missing, ['imageAccounting', 'resendAfterCompaction'])
+    assert.deepEqual(reports.filter(row => row.resolved).slice(2).map(row => row.subject).sort(), [
+        'session:target/compact', 'session:target/skills', 'session:target/surface',
+    ])
+})
+
+test('重建执行方登记后，按持久缺失逐项消警并继续记录新的缺失', async () => {
+    const rows = new Map()
+    const domain = { table: name => ({
+        get: key => rows.get(`${name}/${key}`),
+        put: (key, value) => rows.set(`${name}/${key}`, value),
+    }) }
+    const reports = []
+    const make = () => {
+        const executors = createExecutors({
+            selectionOf: async () => ROUTE, domain,
+            report: (_kind, { data }) => { if (data?.subject.startsWith('session:')) reports.push(data) },
+        })
+        executors.register({ id: 'native', handles: () => true, required: ALL_REQUIRED, optional: { imageAccounting: true } }, { native: true })
+        executors.register({ id: 'cc', handles: selection => selection.model === 'cc', required: ALL_REQUIRED, optional: { skills: true } })
+        return executors
+    }
+    const before = make()
+    before.selectionApplied('target', before.executorFor(ROUTE))
+    before.selectionApplied('target', before.executorFor({ model: 'cc' }))
+    await waitFor(() => reports.length === 1, '首次缺失落盘')
+    assert.deepEqual(rows.get('session_capabilities/target').missing, ['imageAccounting'])
+    before.dispose()
+
+    const restarted = make()
+    restarted.selectionApplied('target', restarted.executorFor(ROUTE))
+    await waitFor(() => reports.length === 3, '重启后恢复沿用原 subject')
+    assert.deepEqual(reports.map(({ subject, resolved }) => [subject, resolved]), [
+        ['session:target/imageAccounting', undefined],
+        ['session:target/skills', undefined],
+        ['session:target/imageAccounting', true],
+    ])
+    assert.deepEqual(rows.get('session_capabilities/target').missing, ['skills'])
+})
 
 test('缺必备能力的执行方不能注册；可选能力没有的每项报一条降级说明，只在缺失集合变化时报', async (t) => {
     const h = await makeHarness(t)
@@ -57,12 +152,50 @@ test('钩子能力按数组作答：has(会话, hooks.<时机>) 看 optional.hoo
     assert.equal(await h.ctx.core.executors.has('main', 'hooks.nope'), false, '不认识的时机按没有')
 })
 
+test('进程排队能力经实际执行方登记和查询，无槽位执行方无需声明', async t => {
+    const h = await makeHarness(t)
+    await h.createSession('queued')
+    const reports = []
+    h.ctx.core.onReport(entry => reports.push(entry))
+    const register = (id, handles, optional) => h.ctx.core.executors.register({ id, handles, required: ALL_REQUIRED, optional })
+    const acquire = () => ({ ok: true })
+    const enqueue = () => {}
+    assert.throws(() => register('bad', () => false, { queueState: true }), /queueState/)
+    assert.throws(() => register('bad', () => false, { slotGate: { acquire } }), /slotGate/)
+    assert.throws(() => register('bad', () => false, { slotGate: { acquire, enqueue, releaseTurn: true } }), /slotGate/)
+    const unregister = register('agent-sdk', () => true, {})
+    const missing = () => reports.filter(entry => entry.kind === 'core/executor-capability-missing' && entry.data.executor === 'agent-sdk')
+    await waitFor(() => missing().length > 0, '核对过不使用 CLI 进程槽位的执行方')
+    assert.ok(missing().every(entry => !['queueState', 'slotGate'].includes(entry.data.capability)))
+    assert.equal(await h.ctx.core.executors.queueState('queued'), null)
+    unregister()
+
+    const queue = { queued: true, reason: 'slot', since: 1, position: 1, waitingCount: 1, occupied: 6, maxProcesses: 6, holders: [] }
+    let state = queue
+    const slotGate = { acquire, enqueue }
+    register('development_fake-cli', () => true, {
+        slotGate,
+        queueState: id => {
+            assert.equal(id, 'queued')
+            if (state instanceof Error) throw state
+            return state
+        },
+    })
+    assert.equal((await h.ctx.core.executors.executorOf('queued')).optional.slotGate, slotGate)
+    assert.equal(await h.ctx.core.executors.has('queued', 'slotGate'), true)
+    assert.deepEqual(await h.ctx.core.executors.queueState('queued'), queue)
+    state = null
+    assert.equal(await h.ctx.core.executors.queueState('queued'), null)
+    state = new Error('development_fake 队列读失败')
+    assert.equal(await h.ctx.core.executors.queueState('queued'), null)
+})
+
 test('会话按模型选择归执行方：别的执行方先问，都不接的归原生；额度状态按执行方作答，没有闸门的是 unknown', async (t) => {
     const h = await makeHarness(t)
     await h.createSession('main')
     assert.equal((await h.ctx.core.executors.executorOf('main')).id, 'native')
     assert.equal(await h.ctx.core.quota.state('main'), 'unknown', '原生没有额度闸门')
-    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'unknown', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null })
+    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'unknown', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null, label: null })
 
     let gate = 'limited'
     const probe = await h.pluginContext('probe-executor')
@@ -77,7 +210,9 @@ test('会话按模型选择归执行方：别的执行方先问，都不接的�
     assert.equal(await h.ctx.core.quota.state('main'), 'limited')
     gate = 'nonsense'
     assert.equal(await h.ctx.core.quota.state('main'), 'unknown', '答不出合法的值按 unknown')
-    assert.equal((await h.ctx.core.quota.detail('main')).state, 'unknown', '没有 detail 的闸门：状态照 state()')
+    const { state, label } = await h.ctx.core.quota.detail('main')
+    assert.equal(state, 'unknown', '没有 detail 的闸门：状态照 state()')
+    assert.equal(label, null)
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
     assert.equal(await h.ctx.core.executors.executorOf('never-existed'), undefined, '读不出模型选择的不归原生')
@@ -216,7 +351,7 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
     await h.createSession('main')
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
-    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, lastOutputAt: null, busy: false }, '原生空闲、没在跑的后台任务、没记过输出')
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: false }, '原生空闲、没在跑的后台任务、没记过输出')
     const probe = await h.pluginContext('probe-activity')
     assert.throws(() => probe.core.executors.register({ id: 'bad', handles: () => false, required: ALL_REQUIRED, optional: { activity: true } }), /activity/)
     let answer = { background: 2, lastOutputAt: 1234, extra: 'x' }
@@ -226,7 +361,7 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
         required: ALL_REQUIRED,
         optional: { activity: () => { if (answer instanceof Error) throw answer; return answer } },
     })
-    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 }, '缺省 busy 时省略该字段')
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 }, '旧执行方只报正计数时省略明细，缺省 busy 时省略该字段')
     answer = { background: 2, lastOutputAt: 1234, busy: true }
     assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234, busy: true })
     answer = { background: 2, lastOutputAt: 1234, busy: false }
@@ -234,7 +369,25 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
     answer = { background: 2, lastOutputAt: 1234, busy: 'true' }
     assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 2, lastOutputAt: 1234 }, '非布尔 busy 时省略该字段')
     answer = { background: -1, lastOutputAt: 'later' }
-    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, lastOutputAt: null }, '不合法的值按没有')
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), { background: 0, backgroundJobs: [], lastOutputAt: null }, '不合法的值按没有')
+    answer = {
+        background: 2,
+        lastOutputAt: 1234,
+        backgroundJobs: [
+            { id: 'task-1', source: 'agent-sdk', kind: 'local_agent', summary: ` 子代理\r\n${'x'.repeat(202)}`, startedAt: 1000, extra: true },
+            { id: 2, source: 'jobs-local', kind: 'shell', summary: '', startedAt: Infinity },
+            null,
+            { id: 'bad', source: 1, kind: 'shell', summary: '无效来源', startedAt: null },
+        ],
+    }
+    assert.deepEqual(await h.ctx.core.executors.activity('main'), {
+        background: 2,
+        lastOutputAt: 1234,
+        backgroundJobs: [
+            { id: 'task-1', source: 'agent-sdk', kind: 'local_agent', summary: `子代理 ${'x'.repeat(196)}`, startedAt: 1000 },
+            { id: null, source: 'jobs-local', kind: 'shell', summary: '', startedAt: null },
+        ],
+    })
     answer = null
     assert.equal(await h.ctx.core.executors.activity('main'), null)
     answer = new Error('进程表坏了')
@@ -242,12 +395,12 @@ test('会话的活动是执行方的可选能力：能力的值就是函数；�
     assert.ok(reports.some(entry => entry.kind === 'core/activity-failed' && entry.sessionId === 'main'))
 })
 
-test('额度详情：state 只从闸门的 state() 来，detail() 只补充 since、resetsAt、window、outageId、windows、cause、reason，多给的不往外传；读不出时只给状态并报出来', async (t) => {
+test('额度详情：state 取自闸门的 state()，detail() 补充固定字段并清理 label；读不出时只给状态并报出来', async (t) => {
     const h = await makeHarness(t)
     await h.createSession('main')
     const reports = []
     h.ctx.core.onReport(entry => reports.push(entry))
-    let detail = () => ({ state: 'ok', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } }, model: 'opus' })
+    let detail = () => ({ state: 'ok', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } }, model: 'opus', label: ' agy ' })
     const probe = await h.pluginContext('probe-executor')
     probe.core.executors.register({
         id: 'agent-sdk',
@@ -256,9 +409,13 @@ test('额度详情：state 只从闸门的 state() 来，detail() 只补充 sinc
         optional: { quotaGate: { state: () => 'limited', codes: ['USAGE_LIMIT'], detail: sessionId => detail(sessionId) } },
     })
     assert.deepEqual(await h.ctx.core.quota.detail('main'),
-        { state: 'limited', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } }, cause: null, reason: null }, 'detail 里的 state 不算，多给的 model 不传')
+        { state: 'limited', since: 1, resetsAt: 2, window: 'five_hour', outageId: 'o-1', windows: { five_hour: { utilization: 0.9, resetsAt: 2 } }, cause: null, reason: null, label: 'agy' }, 'detail 里的 state 不算，多给的 model 不传')
+    for (const label of [undefined, 123, ' ']) {
+        detail = () => ({ label })
+        assert.equal((await h.ctx.core.quota.detail('main')).label, null)
+    }
     detail = () => { throw new Error('读不出') }
-    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'limited', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null })
+    assert.deepEqual(await h.ctx.core.quota.detail('main'), { state: 'limited', since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null, label: null })
     assert.ok(reports.some(entry => entry.kind === 'core/quota-detail-failed'))
     assert.throws(() => probe.core.executors.register({
         id: 'bad', handles: () => false, required: ALL_REQUIRED, optional: { quotaGate: { state: () => 'ok', detail: 'x' } },

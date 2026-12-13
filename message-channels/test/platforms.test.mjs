@@ -217,17 +217,25 @@ test('QQ pair: the default factory finds startQrConnect in the installed connect
     }
 });
 
-test('QQ listen: only the owner private text is emitted, ready fires once, stop on cancel', async () => {
+test('QQ listen: emits only owner private text and observes group IDs on GROUP_AT_MESSAGE_CREATE and GROUP_MESSAGE_CREATE', async () => {
     const { state, sdk, connector } = createQQFake();
     const platform = await createQQPlatform({ sdk, connector });
 
     const received = [];
+    const groups = [];
+    const groupEvents = [];
     let ready = 0;
     const controller = new AbortController();
     const listening = platform.listen({
         credential: QQ_OWNER,
         onMessage: async (envelope, replyContext) => {
             received.push({ envelope, replyContext });
+        },
+        onGroupObserved: async (group) => {
+            groups.push(group);
+        },
+        onGroupEvent: (event) => {
+            groupEvents.push(event);
         },
         onReady: () => {
             ready += 1;
@@ -252,7 +260,32 @@ test('QQ listen: only the owner private text is emitted, ready fires once, stop 
     }));
     await bot.emit('message', {}, qqOwnerMessage('MSG-5', '', { content: '', msgType: 7 }));
     await bot.emit('message', {}, qqOwnerMessage('MSG-6', '自己发的', { senderIsBot: true }));
+    await bot.emit('message', {}, {
+        kind: 'group', rawEventType: 'GROUP_MESSAGE_CREATE', raw: { group_openid: 'OTHER-GROUP', content: '全量群消息' },
+    });
+    await bot.emit('rawEvent', { eventType: 'GROUP_ADD_ROBOT', data: { group_openid: 'JOINED-GROUP' } });
+    await bot.emit('message', {}, { kind: 'group', rawEventType: 'GROUP_AT_MESSAGE_CREATE', raw: {} });
+    await bot.emit('message', {}, {
+        kind: 'group',
+        rawEventType: 'GROUP_AT_MESSAGE_CREATE',
+        raw: { group_openid: 'GROUP-1', content: '群里 @ 了机器人', author: { member_openid: 'MEMBER-1' } },
+    });
+    await bot.emit('message', {}, {
+        kind: 'group',
+        rawEventType: 'GROUP_MESSAGE_CREATE',
+        groupOpenid: 'GROUP-2',
+        raw: { content: '仅顶层带 groupOpenid' },
+    });
 
+    assert.deepEqual(groups, [
+        { platform: 'qq', accountId: 'APP-1', groupOpenid: 'OTHER-GROUP', eventType: 'GROUP_MESSAGE_CREATE' },
+        { platform: 'qq', accountId: 'APP-1', groupOpenid: 'GROUP-1', eventType: 'GROUP_AT_MESSAGE_CREATE' },
+        { platform: 'qq', accountId: 'APP-1', groupOpenid: 'GROUP-2', eventType: 'GROUP_MESSAGE_CREATE' },
+    ]);
+    assert.deepEqual(groupEvents, [
+        { platform: 'qq', accountId: 'APP-1', eventType: 'C2C_MESSAGE_CREATE', hasGroupOpenid: false, persisted: false, reason: 'unsupported-event' },
+        { platform: 'qq', accountId: 'APP-1', eventType: 'GROUP_AT_MESSAGE_CREATE', hasGroupOpenid: false, persisted: false, reason: 'missing-group-openid' },
+    ]);
     assert.equal(received.length, 1, 'only the owner text message is emitted');
     assert.deepEqual(received[0].envelope, {
         kind: 'private',
@@ -415,6 +448,62 @@ test('QQ send: replies to the exact anchor and reports the real platform id', as
     });
     assert.equal(state.sendCalls[1].content, '见 https://example.com/a 和 [这篇](https://arxiv.org/pdf/1)');
     assert.deepEqual(linked, { kind: 'platform-accepted', platformMessageId: 'SRV-MSG-1', clientId: null });
+
+    controller.abort();
+    await listening;
+});
+
+test('QQ sendGroup: sends proactive plain text to the specified group and returns its QQ ID', async () => {
+    const { state, sdk } = createQQFake();
+    const platform = await createQQPlatform({ sdk });
+    const controller = new AbortController();
+    const listening = platform.listen({ credential: QQ_OWNER, onMessage: async () => {}, signal: controller.signal });
+    await flush();
+
+    const text = '【程序 → 制作人 #412】见 [文档](https://example.com/a)';
+    const result = await platform.sendGroup({ credential: QQ_OWNER, groupOpenid: 'GROUP-1', text });
+    assert.deepEqual(state.sendCalls, [{ target: { scope: 'group', targetId: 'GROUP-1' }, msgType: 0, content: text }]);
+    assert.deepEqual(result, { kind: 'platform-accepted', platformMessageId: 'SRV-MSG-1', clientId: null });
+
+    controller.abort();
+    await listening;
+});
+
+test('QQ sendGroup: distinguishes a confirmed refusal from an unknown delivery', async () => {
+    class FakeApiError extends Error {
+        constructor(httpStatus, bizCode, path = '/v2/groups/GROUP-1/messages') {
+            super('QQ API error');
+            this.httpStatus = httpStatus;
+            this.path = path;
+            this.bizCode = bizCode;
+        }
+    }
+    let sendError;
+    const { state, sdk } = createQQFake(() => {
+        if (sendError !== undefined) throw sendError;
+        return {};
+    });
+    const platform = await createQQPlatform({ sdk: { ...sdk, ApiError: FakeApiError } });
+    const request = { credential: QQ_OWNER, groupOpenid: 'GROUP-1', text: '通知' };
+    await assert.rejects(platform.sendGroup(request), (error) => error.notSent === true);
+    assert.equal(state.sendCalls.length, 0);
+
+    const controller = new AbortController();
+    const listening = platform.listen({ credential: QQ_OWNER, onMessage: async () => {}, signal: controller.signal });
+    await flush();
+
+    for (const rejection of [new FakeApiError(401), new FakeApiError(403), new FakeApiError(429), new FakeApiError(400, 50002)]) {
+        sendError = rejection;
+        await assert.rejects(platform.sendGroup(request), (error) => error.definitelyRejected === true && !error.resultUnknown);
+    }
+    for (const unknown of [
+        new FakeApiError(0), new FakeApiError(408), new FakeApiError(409), new FakeApiError(500),
+        new FakeApiError(401, undefined, '/v2/users/OWN-1/messages'), undefined,
+    ]) {
+        sendError = unknown;
+        await assert.rejects(platform.sendGroup(request), (error) => error.resultUnknown === true && !error.definitelyRejected);
+    }
+    assert.equal(state.sendCalls.length, 10);
 
     controller.abort();
     await listening;

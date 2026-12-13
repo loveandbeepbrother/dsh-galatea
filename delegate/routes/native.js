@@ -11,17 +11,19 @@
  *   预设作用域里的工具挡不住，所以另给子会话指定精简预设（配置 `native.preset`，默认 `delegate`，见 cordis.patch.yml）。
  * - Windows 上原生可写沙箱会留下 Low 完整性标签，所以先认专用父目录下登记回指一致的工作树，再查当前用户的完全控制。
  *   任一项不符都在建会话前拒绝，不自动改已有目录的权限。`read-only` 不用授权（实测没有完全控制的目录照样能读），不查。
- * - 任务结束后，子会话和空父会话都归档：不留在会话列表里，也不会再被叫醒；子会话的记录还在，留着分析用。
+ * - 任务结束后归档并释放子会话和空父会话。等待结局落盘后，清理已释放的会话目录和归档占位。
  * - 子会话的来源是 subagent：经历库不收，也不接渠道。
  *
  * @module @loveandbeepbrother/dsh-galatea-delegate/routes/native
  */
 
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { randomUUID } from 'node:crypto'
 import { execFile as execFileCallback } from 'node:child_process'
 import { realpathSync, statSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { realpath, rm, rmdir } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 /** 交给 PowerShell 的目录经这个环境变量传：`-Command` 后面的参数不会进 `$args`，会被拼到脚本末尾。 */
@@ -128,7 +130,7 @@ export function usageOf(events) {
 const STOPPED = Object.freeze({ error: '模型或传输出错', aborted: '被中止', 'max-tokens': '到了输出长度上限', refusal: '模型拒绝了' })
 
 /** 本路由要的上游服务，少一个就不能用。 */
-const SERVICES = ['subagents', 'sessionController', 'permissionPresets', 'approval']
+const SERVICES = ['subagents', 'permissionPresets', 'approval']
 
 /**
  * @param ctx - 派活包的上下文（`core`、`tools`、`get`、`on`）。
@@ -150,24 +152,61 @@ export function createNativeRoute(ctx, config, deps = {}) {
         return value
     }
 
-    /**
-     * 父会话：新建一个工作区就是 `cwd` 的空会话（见文件头）。建完核对它的工作区确实是 `cwd`，对不上就不派：
-     * 那样沙箱的可写根会是别的目录。
-     */
-    async function carrierFor(cwd) {
-        const controller = service('sessionController')
-        const { sessionId } = await controller.create({ cwd, agentPreset: config.preset })
+    async function confirmDisposed(dispose) {
+        let timer
+        const limit = new Promise(resolve => { timer = setTimeout(() => resolve(false), deps.stopWaitMs ?? 30_000); timer.unref?.() })
+        const stopped = Promise.resolve().then(dispose).then(() => true, () => false)
+        try { return await Promise.race([stopped, limit]) }
+        finally { clearTimeout(timer) }
+    }
+
+    async function stopCarrier(jobId, dispose) {
+        const stopped = await confirmDisposed(dispose)
+        if (!stopped) core.report('delegate/cleanup-failed', { text: `派活任务 ${jobId} 未确认父会话停下` })
+        return stopped
+    }
+
+    /** 父会话的工作区决定沙箱的可写根。 */
+    async function carrierFor(cwd, jobId) {
+        const agents = ctx.get('agents')
+        let sessionId, agent, dispose = () => {}
         try {
-            const found = await controller.resolveAgent(sessionId)
-            if (found == null || 'error' in found) throw new Error(`给任务建的父会话 ${sessionId} 取不到：${found?.error == null ? '不明' : describeError(found.error)}`)
-            const root = found.agent.session?.header?.cwd
+            if (typeof agents?.create === 'function') {
+                sessionId = SessionId(`session-${randomUUID()}`)
+                const defaults = ctx.get('agentDefaultModel')
+                const handle = await agents.create({
+                    sessionId,
+                    agentOptions: {
+                        get provider() { return defaults?.currentSelection().provider },
+                        get model() { return defaults?.currentSelection().model },
+                        get reasoningEffort() { return defaults?.currentSelection().reasoningEffort },
+                    },
+                    meta: { cwd, ...(config.preset ? { agentPreset: config.preset } : {}) },
+                })
+                agent = handle.agent
+                dispose = () => handle.dispose()
+            } else {
+                const controller = service('sessionController')
+                const created = await controller.create({ cwd, agentPreset: config.preset })
+                sessionId = created.sessionId
+                const found = await controller.resolveAgent(sessionId)
+                if (found == null || 'error' in found) throw new Error(`给任务建的父会话 ${sessionId} 取不到：${found?.error == null ? '不明' : describeError(found.error)}`)
+                agent = found.agent
+            }
+            const root = agent.session?.header?.cwd
             if (typeof root !== 'string' || resolve(root) !== resolve(cwd)) {
                 throw new Error(`给任务建的父会话工作区是 ${root}，不是 ${cwd}；可写范围会对不上，没派出去`)
             }
-            return found.agent
+            return { agent, dispose }
         } catch (error) {
-            await archive([String(sessionId)], '父会话创建失败 ')
-            throw error
+            if (!sessionId) throw error
+            const stopped = await stopCarrier(jobId, dispose)
+            const id = String(sessionId)
+            const cleanup = await archive([id], '父会话创建失败 ')
+            cleanup[0].stopped = stopped
+            throw Object.assign(error instanceof Error ? error : new Error(describeError(error)), {
+                startup: { submitted: false, sessions: { parent: id }, cleanup },
+            })
         }
     }
 
@@ -236,6 +275,7 @@ export function createNativeRoute(ctx, config, deps = {}) {
 
         available() {
             const missing = SERVICES.filter(key => ctx.get(key) === undefined || ctx.get(key) === null)
+            if (typeof ctx.get('agents')?.create !== 'function' && ctx.get('sessionController') == null) missing.push('sessionController')
             return missing.length === 0 ? { ok: true } : { ok: false, reason: `这个 DSH 没有 ${missing.join('、')} 服务` }
         },
 
@@ -262,32 +302,36 @@ export function createNativeRoute(ctx, config, deps = {}) {
             }
         },
 
-        async start({ jobId, prompt, cwd, mode, provider, model, label, signal, deadlineAt, checkStart = () => signal.throwIfAborted(), warn }) {
+        async start({ jobId, prompt, cwd, mode, provider, model, label, signal, deadlineAt, checkStart = () => signal.throwIfAborted(), recordSessions, warn }) {
             const subagents = service('subagents')
             service('permissionPresets')
             service('approval')
-            const parent = await carrierFor(cwd)
+            const { agent: parent, dispose: carrierDispose } = await carrierFor(cwd, jobId)
             const parentId = String(parent.session.id)
             const childId = `session-${randomUUID()}`
             const setup = { jobId, cwd, mode, signal, deadlineAt, warn, failures: [], waits: [] }
             pending.set(childId, setup)
             let activation, cleaning, interrupted = false
-            const startup = { submitted: false, sessions: { child: childId, parent: parentId } }
+            // 归档只保证已发出停轮请求，等本次 activation 释放才确认子会话停下。
+            const confirmStop = () => confirmDisposed(() => activation.dispose())
+            const startup = { submitted: false, sessions: { child: childId, parent: parentId }, confirmStop }
             const aborted = Promise.withResolvers()
             aborted.promise.catch(() => {})
             const clean = () => {
                 signal.removeEventListener('abort', stop)
                 pending.delete(childId)
                 cleaning ??= archive([childId, parentId], `派活任务 ${jobId} `, startup.submitted).then(async rows => {
-                    const child = rows[0]
-                    if (mode !== 'workspace-write' || !startup.submitted || child.status !== 'archived') return rows
-                    // 结果可能在清理失败时仍交回；只有本次 activation 的 dispose 成功才确认轮末及释放。
-                    let timer
-                    const limit = new Promise(resolve => { timer = setTimeout(() => resolve(false), deps.stopWaitMs ?? 30_000); timer.unref?.() })
-                    const stopped = Promise.resolve().then(() => activation.dispose()).then(() => true, () => false)
-                    try { child.stopped = await Promise.race([stopped, limit]) }
-                    finally { clearTimeout(timer) }
-                    if (!child.stopped) core.report('delegate/cleanup-failed', { text: `派活任务 ${jobId} 已归档，但未确认子会话停下；工作树占用到 Host 重启` })
+                    const [child, carrier] = rows
+                    if (startup.submitted) {
+                        child.stopped = child.status === 'archived' && await confirmStop()
+                        if (!child.stopped) {
+                            const detail = mode === 'workspace-write'
+                                ? `${child.status === 'archived' ? '已归档，但未确认' : '未确认'}子会话停下；工作树占用到 Host 重启`
+                                : '未确认子会话停下'
+                            core.report('delegate/cleanup-failed', { text: `派活任务 ${jobId} ${detail}` })
+                        }
+                    }
+                    carrier.stopped = await stopCarrier(jobId, carrierDispose)
                     return rows
                 })
                 return cleaning
@@ -307,6 +351,8 @@ export function createNativeRoute(ctx, config, deps = {}) {
                 clean().catch(error => core.report('delegate/cleanup-failed', { text: `派活任务 ${jobId} 停下并归档失败（${describeError(error)}）` }))
             }
             try {
+                // 开轮前保存会话编号，使 Host 重启后能归档原会话并观察重派的首轮。
+                await recordSessions?.(startup.sessions)
                 // 推理强度按场景，第一步就带上；取档与放行检查都在同一清理范围内。
                 const reasoningEffort = await core.effort.pick(childId, { provider, model })
                 checkStart()
@@ -363,7 +409,7 @@ export function createNativeRoute(ctx, config, deps = {}) {
 
         async usage(record) {
             if (typeof record.childSessionId !== 'string' || record.childSessionId === '') return usageOf([])
-            return usageOf(await core.readEvents(record.childSessionId).catch(() => []))
+            return usageOf(await core.readEvents(record.childSessionId))
         },
 
         async cleanup(record) {
@@ -372,6 +418,48 @@ export function createNativeRoute(ctx, config, deps = {}) {
                 if (clean) return await clean()
                 return await archive([record.childSessionId, record.parentSessionId].filter(id => typeof id === 'string' && id !== ''), `派活任务 ${record.jobId} `, true)
             } finally { cleanups.delete(record.jobId) }
+        },
+
+        async purge(job, cleanupResult, { keepChild } = {}) {
+            if (job.state === 'running') return
+            const ending = core.waits.resultOf('delegate-job', job.jobId)
+            if (ending === null || ending.data?.fullTextUnavailable) return
+            const sp = ctx.get('sessionPersistence')
+            if (!sp) return
+            const live = id => ctx.get('agents')?.get(id) || ctx.get('sessions')?.get(id)
+            const childId = keepChild || (job.memoryResumeLaunched === true && job.state !== 'done')
+                ? undefined : job.childSessionId
+            const comparablePath = process.platform === 'win32' ? path => path.toLowerCase() : path => path
+            for (const id of [childId, job.parentSessionId]) {
+                if (!id || cleanupResult?.some(row => row.id === id && row.stopped === false) || live(id)) continue
+                try {
+                    const snap = await sp.stat(SessionId(id))
+                    if (live(id)) continue
+                    if (snap === undefined) {
+                        // 启动轻扫只处理仍在磁盘上的会话。
+                        if (cleanupResult === undefined) continue
+                    } else {
+                        if (snap?.location?.kind !== 'jsonl' || typeof snap.location.path !== 'string') continue
+                        const sessDir = dirname(resolve(snap.location.path))
+                        const cwdBucket = dirname(sessDir)
+                        const root = resolve(sp.config.root)
+                        if (basename(sessDir) !== id || comparablePath(dirname(cwdBucket)) !== comparablePath(root)
+                            || comparablePath(await realpath(sessDir)) !== comparablePath(join(await realpath(root), basename(cwdBucket), id))) {
+                            throw new Error(`会话路径不在指定的 sessions 目录下或目录名与会话 ID 不符：${sessDir}`)
+                        }
+                        if (live(id)) continue
+                        await rm(sessDir, { recursive: true, force: true })
+                        await rmdir(cwdBucket).catch(error => {
+                            if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) {
+                                core.report('delegate/cleanup-failed', { text: `派活任务 ${job.jobId} 未能清理会话上级目录（${describeError(error)}）` })
+                            }
+                        })
+                    }
+                    await ctx.get('workspaceRegistry')?.unarchiveSession(id)
+                } catch (error) {
+                    core.report('delegate/cleanup-failed', { text: `派活任务 ${job.jobId} 未能清理会话 ${id}（${describeError(error)}）` })
+                }
+            }
         },
     }
 }

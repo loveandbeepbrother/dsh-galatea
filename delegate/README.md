@@ -13,9 +13,12 @@
   - 建任务时自动替发起者登记 `delegate-job` 等待，不用另外登记。完成、失败、取消、重启丢失都经核心等待服务交回一次，同一登记者 10 秒内结束的几件会合成一条。中枢派的活交给当时的中枢；普通会话固定交给发起会话。
   - 外部调用方用 `assistant_wait` 的 `next` 取结果、`ack` 确认；未确认的同编号结果可以重取。外部入口要显式授权这个工具，也可使用框架的 `external/wait.mjs` 等待脚本。
 - **`assistant_delegate_status`**：给任务号，看一个任务的完整记录，包括保存的结果、`truncated`（记录是否截断）、`totalChars`（原结果的 Unicode 字数）和用量；不给就列出最近 20 个。只能看自己派的，中枢能看全部。带 `jobId` 和 `fullText: true` 时，从子会话日志读取最后一条非空模型文字，不改已保存的摘要。日志缺失或读不出会明确报错。没有子会话的路由（如 `codex-cli`）可返回未截断的记录，记录截断后无法从子会话日志补全文。
+- **`assistant_delegate_quota`**：派活前后可查询外部模型套餐的 5 小时和周余量及重置时间。可选 `source` 接受余量源的键名或模型别名，省略时查询全部配置源。工具权限与状态查询相同。
 - **`assistant_delegate_cancel`**：取消一个在跑的任务。只能取消自己派的，中枢能取消全部。调用后马上返回；任务随后以“取消了”结束，记录和结果通知照常走，里面写明是谁取消的。
 
-中枢、项目会话、team 角色、外部调用方都能派活和取消；只读登记的外部调用方只能看状态。
+中枢、项目会话、team 角色、外部调用方都能派活和取消；只读登记的外部调用方可查询状态和套餐余量。
+
+框架的 `memoryGuard` 把中枢发起的派活列入第三档。只报模式会列出候选任务号，启用真停后复用取消入口，分别报告已发取消和实际停下的结果。中枢可按任务号重派。派活原有的等待回报照常交回发起者。
 
 ## 派活子会话自己跑测试（Windows）
 
@@ -43,12 +46,16 @@ Host 内所有测试共用一个队列；进程登记进作业以后才放行入
 - **任务层**：管任务号、记录、并发上限、超时和取消、用量、结果交回，以及 Host 重启后标 `lost`；
 - **路由层**：管怎么起、派前查什么、用量怎么算、结束后清理什么。
 
-任务层不认识具体路由，新增路由不用改它。内置两条路由：
+任务层不认识具体路由，新增路由不用改它。内置四条路由：
 
 | 路由 | 说明 |
 |---|---|
 | `native`（默认） | DSH 原生子代理，不用额外安装 |
 | `codex-cli` | 本机的 Codex CLI（`codex exec`），默认关；只接 Codex 自己的模型 |
+| `agy-cli` | 本机钉住的 Antigravity CLI（`agy`，个人账号登录态），默认关；独立临时 `home` + `PreToolUse` 钩子隔离读写 |
+| `claude-cli` | 本机 Claude Code CLI（`claude -p`，复用订阅登录态），默认关；无落盘、空 MCP、按模式限制工具集 |
+
+模型别名可在配置中附可选 `route` 字段（如 `claude-opus` 绑定 `agy-cli`、`cc-opus` 绑定 `claude-cli`）；调用未显式传 `route` 时采用别名绑定路由，仍不做跨路由自动回退。
 
 一条路由要同时满足三条才能派：已经登记；配置里 `routes.<名字>.enabled` 打开；路由自己说现在能用。调用时可以指定路由，但不会自动换路：指定的路由用不了就直接报错，报错里会提示此刻还有哪些路由能用。
 
@@ -129,6 +136,7 @@ native 用 DSH 上游的子代理服务起一个子会话去做。
 | `native.preset` | `delegate` | native 子会话用的预设 |
 | `native.allowTools` | `[]` | 全局注册的工具里，native 子会话还能用的 |
 | `models` | `{}` | 模型别名：`别名: { provider, model, modes }`。`modes` 为空表示都允许，只拿来复核的模型可以只给 `[read-only]` |
+| `quotas` | `{}` | 外部套餐余量源，按源名配置。当前支持 `minimax-token-plan` |
 | `maxConcurrent` | `3` | 同时在跑的任务上限 |
 | `timeoutMinutes` | `60` | 一个任务最长跑多久，超了就取消 |
 | `outputChars` | `20000` | 任务记录的结果摘要最多几个 Unicode 字；完整输出交给等待服务按其上限截，所有路由全文从核心等待结局取 |
@@ -142,6 +150,10 @@ native 用 DSH 上游的子代理服务起一个子会话去做。
       coder: { provider: openai-codex, model: gpt-6-luna }
       reviewer: { provider: openai-codex, model: gpt-6-sol, modes: [read-only] }
 ```
+
+接入新的外部模型时，在 `llm-pi-ai` 中添加模型配置，再在 `delegate-framework.models` 中添加对应别名即可。
+
+启用余量查询时，为 `delegate-framework.quotas` 中每个源填写 `kind`、绝对 HTTP/HTTPS `url` 和 `apiKeyEnv`（存放密钥的环境变量名）。MiniMax Token Plan 使用 `kind: minimax-token-plan` 和 `url: https://api.minimaxi.com/v1/token_plan/remains`。可选的 `label` 默认为源名，`models` 列出可用来查询该源的派活别名，`timeoutMs` 默认为 `10000` 毫秒。
 
 ## Windows 上的可写根和目录权限（native）
 

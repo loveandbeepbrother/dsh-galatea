@@ -8,12 +8,19 @@ import { join } from 'node:path'
 
 import * as ContextModule from '../context/index.js'
 import { HANDOFF_LEAD } from '../context/engine.js'
-import { ROUTE, createUserMessage, makeHarness, textReply, waitFor } from './harness.mjs'
+import { ROUTE, createUserMessage, makeHarness, textReply, waitFor, withTimeout } from './harness.mjs'
 
 const REQUIRED = { runTurn: true, openingSegments: true, perTurnContext: true, toolEndpoint: true, interrupt: true, usage: () => null, newConversation: () => ({ scheduled: false, reason: '执行方 fake 不能换新对话' }) }
+const BY = { kind: 'program', plugin: 'context-test' }
+const COMPACT_SCHEDULED = '已安排：这一轮结束后立即压缩上下文。'
+const COMPACT_RESUME_SCHEDULED = '已安排：这一轮结束后立即压缩上下文，压完立即开一轮接着做。'
 
-async function setup(t, { capable = true, config = { remindFrom: 300_000, remindStep: 100_000, fallbackCompactAt: 680_000 } } = {}) {
-    const h = await makeHarness(t)
+function userMessage(text) {
+    return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', principal: { kind: 'owner' } } })
+}
+
+async function setup(t, { capable = true, role = null, project = false, config = { remindFrom: 300_000, remindStep: 100_000, fallbackCompactAt: 680_000 } } = {}) {
+    const h = await makeHarness(t, { controller: project })
     const calls = []
     const state = { tokens: 0, epoch: 0 }
     const probe = await h.pluginContext('probe-executor-context')
@@ -31,20 +38,32 @@ async function setup(t, { capable = true, config = { remindFrom: 300_000, remind
         handles: selection => selection.provider === ROUTE.provider,
         required: { ...REQUIRED, ...capable ? { newConversation, usage: () => ({ tokens: state.tokens, window: 1_000_000, epoch: state.epoch }) } : {} },
         optional: capable ? {
-            compact: (sessionId, options) => { calls.push(['compact', sessionId, options.instructions]); state.epoch += 1; return { compacted: true } },
+            compact: (sessionId, options) => {
+                calls.push(['compact', sessionId, options.instructions])
+                if (state.compact !== undefined) return state.compact()
+                state.epoch += 1
+                return { compacted: true }
+            },
             compactInstructions: true,
             fallbackThreshold: { set: (tokens) => { calls.push(['setFallbackThreshold', tokens]) } },
         } : {},
     })
     const fiber = await h.ctx.plugin(ContextModule, config)
     t.after(() => fiber.dispose())
+    if (project) await h.ctx.workspaceRegistry.create(h.workDirectory, '项目样本')
     const agent = await h.createSession('main')
+    if (role === 'hub') await h.ctx.core.sessions.setHub('main', { by: BY })
+    else if (role === 'team') {
+        await h.ctx.core.sessions.assign('main', role, { by: BY, team: 'sample', member: 'member' })
+        probe.core.turnGate.register('team', { admit: () => ({ ok: true }) })
+    }
+    else if (role !== null) await h.ctx.core.sessions.assign('main', role, { by: BY })
     const turn = async (text) => {
         const before = (await h.turnEnds('main')).length
-        agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', principal: { kind: 'owner' } } }))
+        agent.followup(userMessage(text))
         await waitFor(async () => (await h.turnEnds('main')).length === before + 1, '这一轮')
     }
-    return { h, calls, state, turn, fiber }
+    return { h, agent, calls, state, turn, fiber }
 }
 
 test('交接：文档要存在且非空；执行方同意就安排，执行方拒了写明原因；第一次见到执行方时设兜底压缩线', async (t) => {
@@ -62,17 +81,21 @@ test('交接：文档要存在且非空；执行方同意就安排，执行方�
     assert.equal((await h.ctx.context.handoff('main', '相对/路径.md', { resume: false })).reason, '要给交接文档的绝对路径')
 })
 
-/** 经真实工具端点调用；缺参也必须由 handoff 服务给出明确拒绝。 */
-async function callHandoff(h, args) {
+/** 经真实工具端点调用。 */
+async function callTool(h, name, args) {
     const endpoint = await h.ctx.core.toolEndpoint.open('main')
     const response = await fetch(endpoint.url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${endpoint.token}` },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_context_handoff', arguments: args } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
     })
     const body = JSON.parse(await response.text())
+    assert.ok(body.result, JSON.stringify(body))
     return body.result.content[0].text
 }
+
+const callHandoff = (h, args) => callTool(h, 'assistant_context_handoff', args)
+const callCompact = (h, args) => callTool(h, 'assistant_context_compact', args)
 
 for (const resume of [undefined, 'true']) {
     test(`交接 resume 校验：${resume === undefined ? '缺参' : '字符串'}由服务拒绝，工具说明没有交接，不调用执行方`, async (t) => {
@@ -194,6 +217,158 @@ test('交接 resume 真核心：开一轮、程序出处、无来源标注、默
     assert.deepEqual((await h.ctx.core.turnRoute('main', turn)).route, { to: 'origin' })
 })
 
+test('压缩服务 resume true：真核心 steer 开一轮，来源是 prompt，无来源标注并走默认回复去向', async (t) => {
+    const { h, calls } = await setup(t)
+    const deliver = t.mock.method(h.ctx.core, 'deliver')
+    assert.deepEqual(await h.ctx.context.compact('main', { resume: true }), { compacted: true })
+    assert.ok(calls.some(call => call[0] === 'compact'))
+    assert.equal(deliver.mock.callCount(), 1)
+    assert.equal(deliver.mock.calls[0].arguments[0], 'main')
+    assert.equal(deliver.mock.calls[0].arguments[1].wake, 'steer')
+    await waitFor(async () => (await h.turnEnds('main')).length === 1, '压缩续跑开轮')
+    const [message] = await h.inputMessages('main')
+    assert.equal(ContextModule.COMPACT_RESUME_SOURCE, 'context-compact-resume')
+    assert.equal(message.source.kind, ContextModule.COMPACT_RESUME_SOURCE)
+    assert.equal(message.source.speaker.kind, 'program')
+    assert.equal(h.ctx.core.classify(message), 'prompt')
+    const content = message.content.map(block => block.text).join('\n')
+    assert.match(content, /上下文已压缩完成/)
+    assert.doesNotMatch(content, /以下来自/)
+    const [end] = await h.turnEnds('main')
+    assert.deepEqual((await h.ctx.core.turnRoute('main', end.data.turn)).route, { to: 'origin' })
+})
+
+test('压缩服务省略 resume 或传 false 均只压缩，非布尔值由服务拒绝，压缩没成也不投', async (t) => {
+    const { h, calls, state } = await setup(t, { role: 'worker' })
+    const deliver = t.mock.method(h.ctx.core, 'deliver')
+    assert.deepEqual(await h.ctx.context.compact('main'), { compacted: true })
+    assert.deepEqual(await h.ctx.context.compact('main', { resume: false }), { compacted: true })
+    for (const resume of ['true', 1, null]) {
+        assert.deepEqual(await h.ctx.context.compact('main', { resume }), { compacted: false, reason: 'resume 要是布尔值（true 或 false）' })
+    }
+    assert.equal(calls.filter(call => call[0] === 'compact').length, 2, '无效参数不调用执行方')
+    state.compact = () => ({ compacted: false, reason: '压缩测试失败' })
+    assert.deepEqual(await h.ctx.context.compact('main', { resume: true }), { compacted: false, reason: '压缩测试失败' })
+    assert.equal(deliver.mock.callCount(), 0)
+})
+
+for (const status of ['unavailable', 'unknown', 'held', 'duplicate', 'throw']) {
+    test(`压缩续跑投递 ${status}：保留压缩结果并按投递结果报告`, async (t) => {
+        const { h } = await setup(t)
+        const reports = []
+        h.ctx.core.onReport(item => reports.push(item), { takes: [] })
+        const deliver = t.mock.method(h.ctx.core, 'deliver', async () => {
+            if (status === 'throw') throw new Error('投递测试失败')
+            return { status, reason: '投递测试失败' }
+        })
+        assert.deepEqual(await h.ctx.context.compact('main', { resume: true }), { compacted: true })
+        assert.equal(deliver.mock.callCount(), 1)
+        const failures = reports.filter(item => item.kind === 'context/compact-resume-failed')
+        assert.equal(failures.length, ['held', 'duplicate'].includes(status) ? 0 : 1)
+        if (failures.length > 0) {
+            assert.equal(failures[0].sessionId, 'main')
+            assert.match(failures[0].text, /投递测试失败/)
+        }
+    })
+}
+
+test('压缩工具按会话角色和项目归属决定默认续跑，显式布尔值优先', async (t) => {
+    const cases = [
+        { label: 'team 默认续跑', role: 'team', resumes: true },
+        { label: 'worker 默认续跑', role: 'worker', resumes: true },
+        { label: '无角色的项目会话默认续跑', role: null, project: true, resumes: true },
+        { label: '中枢在项目内也默认只压缩', role: 'hub', project: true, resumes: false },
+        { label: '普通会话默认只压缩', role: null, resumes: false },
+        { label: 'worker 显式 false 只压缩', role: 'worker', resume: false, resumes: false },
+        { label: '中枢显式 true 续跑', role: 'hub', resume: true, resumes: true },
+    ]
+    for (const { label, role, project = false, resume, resumes } of cases) {
+        await t.test(label, async (t) => {
+            const { h, calls } = await setup(t, { role, project })
+            assert.equal(h.ctx.core.sessions.roleOf('main'), role)
+            assert.equal(h.ctx.core.sessions.projectOf('main')?.title, project ? '项目样本' : undefined)
+            const deliver = t.mock.method(h.ctx.core, 'deliver')
+            const args = resume === undefined ? {} : { resume }
+            assert.equal(await callCompact(h, args), resumes ? COMPACT_RESUME_SCHEDULED : COMPACT_SCHEDULED)
+            await waitFor(() => calls.some(call => call[0] === 'compact'), '工具发起压缩')
+            if (resumes) {
+                await waitFor(async () => (await h.turnEnds('main')).length === 1, '工具续跑开一轮')
+                assert.deepEqual((await h.inputMessages('main')).map(message => message.source.kind), [ContextModule.COMPACT_RESUME_SOURCE])
+            } else {
+                await new Promise(resolve => setImmediate(resolve))
+                assert.deepEqual(await h.turnEnds('main'), [])
+            }
+            assert.equal(deliver.mock.callCount(), resumes ? 1 : 0)
+        })
+    }
+})
+
+test('压缩工具在原轮回执，执行方先返回也要等原轮空闲才投续跑并另开一轮', async (t) => {
+    const { h, agent } = await setup(t, { role: 'worker' })
+    const toolReplied = Promise.withResolvers()
+    const finishOriginal = Promise.withResolvers()
+    const waitingForIdle = Promise.withResolvers()
+    const whenIdle = agent.whenIdle.bind(agent)
+    const deliver = t.mock.method(h.ctx.core, 'deliver')
+    t.mock.method(agent, 'whenIdle', () => {
+        waitingForIdle.resolve()
+        return whenIdle()
+    })
+    h.adapter.scripts.push(async function* () {
+        await callCompact(h, {}).then(toolReplied.resolve, toolReplied.reject)
+        await finishOriginal.promise
+        yield* textReply('原轮结束')
+    })
+    agent.followup(userMessage('这一轮要求压缩'))
+    try {
+        assert.equal(await withTimeout(toolReplied.promise, '原轮中收到工具回执', 5_000), COMPACT_RESUME_SCHEDULED)
+        await withTimeout(waitingForIdle.promise, '压缩完成后等待当轮空闲', 5_000)
+        assert.equal((await h.turnEnds('main')).length, 0)
+        assert.equal(deliver.mock.callCount(), 0)
+    } finally {
+        finishOriginal.resolve()
+    }
+    await waitFor(async () => (await h.turnEnds('main')).length === 2, '续跑单独开轮结束')
+    assert.equal(deliver.mock.callCount(), 1)
+    assert.deepEqual((await h.turnEnds('main')).map(event => event.data.reason.kind), ['completed', 'completed'])
+    assert.deepEqual((await h.inputMessages('main')).map(message => message.source.kind), ['user', ContextModule.COMPACT_RESUME_SOURCE])
+})
+
+for (const resume of [true, false]) {
+    test(`压缩工具失败：按 resume ${resume} 报告，压缩失败不投续跑`, async (t) => {
+        const { h, state } = await setup(t)
+        const reports = []
+        h.ctx.core.onReport(item => reports.push(item), { takes: [] })
+        const deliver = t.mock.method(h.ctx.core, 'deliver')
+        state.compact = () => ({ compacted: false, reason: '压缩测试失败' })
+        assert.equal(await callCompact(h, { resume }), resume ? COMPACT_RESUME_SCHEDULED : COMPACT_SCHEDULED)
+        await waitFor(() => reports.some(item => item.kind === 'context/compact-failed'), '报告压缩失败')
+        const failures = reports.filter(item => item.kind === 'context/compact-failed')
+        assert.equal(failures.length, 1)
+        assert.equal(failures[0].sessionId, 'main')
+        const suffix = resume ? '（原计划压完自动续跑，未开新轮）' : ''
+        assert.equal(failures[0].text, `压缩没做成：压缩测试失败${suffix}`)
+        assert.equal(deliver.mock.callCount(), 0)
+    })
+}
+
+test('上下文模块卸载后，迟到的压缩结果不投续跑', async (t) => {
+    const { h, state, fiber } = await setup(t)
+    const started = Promise.withResolvers()
+    const finished = Promise.withResolvers()
+    state.compact = () => {
+        started.resolve()
+        return finished.promise
+    }
+    const deliver = t.mock.method(h.ctx.core, 'deliver')
+    const pending = h.ctx.context.compact('main', { resume: true })
+    await withTimeout(started.promise, '开始压缩', 5_000)
+    await fiber.dispose()
+    finished.resolve({ compacted: true })
+    assert.deepEqual(await pending, { compacted: true })
+    assert.equal(deliver.mock.callCount(), 0)
+})
+
 test('用量提醒：过线提醒一次，之后每涨一档再提醒；执行方的 epoch 变了（压缩、换新对话）就重计，不按涨落猜；经核心的附提醒交给会话', async (t) => {
     const { h, state, turn } = await setup(t)
     state.tokens = 100_000
@@ -203,6 +378,7 @@ test('用量提醒：过线提醒一次，之后每涨一档再提醒；执行�
     await turn('二')
     await waitFor(() => h.ctx.core.pending('main', ContextModule.USAGE_REMINDER_KEY), '过线提醒')
     assert.match(h.ctx.core.attachments('main')[0].text, /上下文已到约 32 万 token（自动压缩线 68 万，只作兜底）/)
+    assert.match(h.ctx.core.attachments('main')[0].text, /`assistant_context_compact`.*团队\/项目会话默认压完续跑.*`resume`/)
     await h.ctx.core.detach('main', ContextModule.USAGE_REMINDER_KEY)
     state.tokens = 350_000
     await turn('三')
@@ -266,6 +442,8 @@ test('recentTurns 把出口交来的中途发送并进原文；出口读不到�
     answer = [{ at: Date.now() + 1, text: '发到手机的话' }]
     const text = await h.ctx.context.recentTurns('main')
     assert.ok(text.includes('用户：第一句') && text.endsWith('你（中途发的）：发到手机的话') && !text.includes('没读到'))
+    await h.ctx.core.sessions.assign('main', 'own-time', { by: { kind: 'program', plugin: 'test' } })
+    assert.equal(await h.ctx.context.recentTurns('main'), '')
 })
 
 test('交接文档引用：交接以后存快照、附提醒，正文落在“没变化”或“查不到”', async (t) => {
@@ -339,6 +517,12 @@ test('handoffOpening：交接说明加文档全文和最近几轮；文档读不
     const opening = await h.ctx.context.handoffOpening('main', doc)
     assert.ok(opening.startsWith(`${HANDOFF_LEAD}（${doc}）\n\n进行中：第三章`), opening)
     assert.ok(opening.includes('用户：第一句'), '带最近几轮原文')
+    await turn('新对话本轮输入')
+    const inputs = await h.inputMessages('main')
+    assert.equal(h.ctx.core.handoffs.compactionOf('main', doc), null)
+    const before = await h.ctx.context.handoffOpening('main', doc, { before: [inputs.at(-1).id] })
+    assert.match(before, /用户：第一句/)
+    assert.doesNotMatch(before, /新对话本轮输入/)
     const missing = join(h.root, '没有.md')
     const unreadable = await h.ctx.context.handoffOpening('main', missing)
     assert.ok(unreadable.startsWith(`${HANDOFF_LEAD}（${missing}）\n\n（交接文档读不到：`), unreadable)

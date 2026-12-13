@@ -103,6 +103,8 @@ export const gateRecordSchema = z.object({
 export const QUOTA_DEFAULTS = Object.freeze({
     /** 额度用完期间多久查一次恢复。 */
     probeMinutes: 10,
+    /** 账号停用期间，用户输入触发探测距离上次探测至少多少秒。 */
+    userProbeCooldownSeconds: 60,
     /** 到了标注的恢复时间再等多少秒打开闸门。 */
     resetGraceSeconds: 30,
     /** 先经执行方的用量查询（不经模型）看额度。 */
@@ -313,6 +315,8 @@ export class QuotaGate {
         this.longTurns = new Set()
         this.waking = null
         this.probing = null
+        this.seenUserInputs = new Set()
+        this.userProbePending = false
         this.closed = false
         this.writes = Promise.resolve()
         /** 这次停用（`outageId`）已经报过“账号用不了”的：同一个编号只报一次，恢复时据此报 resolved。 */
@@ -426,6 +430,7 @@ export class QuotaGate {
         // 已经过去的恢复时间（上一个窗口的）不能再当作最晚时间，否则一到点就又打开：当作不知道，靠查恢复。
         if (resetsAt !== null && resetsAt <= now) resetsAt = null
         if (record.state !== 'limited') {
+            this.seenUserInputs.clear()
             const carried = {}
             for (const [sessionId, ledger] of Object.entries(record.last?.sessions ?? {})) {
                 if (ledger.answeredAt === null && ['pending', 'delivered', 'held', 'failed', 'unavailable'].includes(ledger.wake)) {
@@ -487,7 +492,7 @@ export class QuotaGate {
      * 记下一个会话这一次被拒。`delivered` 是这一轮交到执行方后才被拒的输入条数；`pending` 是闸门拦下、还留在 DSH 里的
      * 输入条数（每次被拒时都是从上次交出之后算起的全部，所以取最新的）。
      */
-    reject(sessionId, { delivered = 0, pending = 0, sources = [] } = {}) {
+    reject(sessionId, { delivered = 0, pending = 0, sources = [], userInput = false, userInputIds } = {}) {
         if (!this.limited()) return
         const now = this.now()
         const ledger = this.record.backlog[sessionId] ?? freshLedger(now)
@@ -498,6 +503,24 @@ export class QuotaGate {
         ledger.sources = [...new Set([...ledger.sources, ...sources])]
         this.record.backlog[sessionId] = ledger
         this.persist()
+
+        let hasFreshUserInput = userInput === true
+        if (Array.isArray(userInputIds)) {
+            hasFreshUserInput = false
+            // 首轮交出失败的输入也登记，避免它随后随积压再次带出时触发探测。
+            for (const id of userInputIds) {
+                if (!id || this.seenUserInputs.has(id)) continue
+                this.seenUserInputs.add(id)
+                hasFreshUserInput = true
+            }
+        }
+        if (delivered !== 0 || this.record.cause !== 'account' || !hasFreshUserInput
+            || this.closed || this.probing !== null || this.userProbePending) return
+        const cooldownMs = Math.max(0, (this.config.userProbeCooldownSeconds ?? 60) * 1000)
+        if (this.record.lastProbeAt === null || now - this.record.lastProbeAt >= cooldownMs) {
+            this.schedule({ probeNow: true })
+            this.userProbePending = true
+        }
     }
 
     /** 记下被额度打断的后台一轮（执行方自己开的一轮）。 */
@@ -623,6 +646,7 @@ export class QuotaGate {
             })
         }
         this.clearTimers()
+        this.seenUserInputs.clear()
         this.persist()
         this.schedulePoll()
         this.runWakes()
@@ -676,6 +700,7 @@ export class QuotaGate {
     }
 
     clearTimers() {
+        this.userProbePending = false
         for (const name of Object.keys(this.timers)) {
             if (this.timers[name] !== undefined) this.clearTimer(this.timers[name])
             this.timers[name] = undefined
@@ -718,6 +743,7 @@ export class QuotaGate {
     /** 查一次额度恢复没有（账号用不了时查的是号能不能接请求）。 */
     probe() {
         if (this.probing !== null || this.closed || !this.limited()) return this.probing ?? Promise.resolve()
+        this.userProbePending = false
         this.probing = (async () => {
             let result
             try {
@@ -934,6 +960,7 @@ export class QuotaGate {
     stop() {
         this.closed = true
         this.clearTimers()
+        this.seenUserInputs.clear()
         for (const waiters of [...this.endWaiters.values()]) for (const waiter of waiters) waiter.resolve('stopped')
     }
 }

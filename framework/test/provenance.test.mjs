@@ -35,6 +35,50 @@ function fromLog(events = [], declarationOf) {
     })
 }
 
+for (const [kind, step, target] of [
+    ['initialize', 'readEvents', { sessionId: 'test-session' }],
+    ['initialize', 'recover', { entry: '测试原件' }],
+    ['userSpoke', 'persist', {}],
+]) {
+    test(`provenance 慢报告定位 ${kind} 的 ${step}`, async t => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+        const entered = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        const hold = async () => {
+            entered.resolve()
+            await release.promise
+            return []
+        }
+        const reports = []
+        const provenance = createProvenance({
+            report: (topic, { data }) => reports.push({ topic, data }),
+            ...(step === 'readEvents' ? {
+                listSessions: async () => [{ header: { id: target.sessionId } }],
+                readEvents: hold,
+            } : {}),
+            ...(step === 'persist' ? { table: { get: () => undefined, put: hold } } : {}),
+        })
+        if (step === 'recover') provenance.recoverSource(target.entry, hold)
+        const running = kind === 'initialize' ? provenance.initialize() : provenance.userSpoke({ at: 1, entry: '测试' })
+        await entered.promise
+        const queued = provenance.userSpoke({ at: 2, entry: '测试' })
+        t.mock.timers.tick(59_999)
+        assert.deepEqual(reports, [])
+        t.mock.timers.tick(30_001)
+        assert.deepEqual(reports, [{
+            topic: 'core/provenance-slow',
+            data: { kind, step, ...target, queued: 1 },
+        }])
+        release.resolve()
+        await running
+        await queued
+        assert.deepEqual(reports.slice(1), [{
+            topic: 'core/provenance-slow',
+            data: { kind, elapsedMs: 90_000 },
+        }])
+    })
+}
+
 test('user 优先认 principal，缺 principal 时只认 Host 的合法作者', () => {
     const provenance = fromLog([], () => ({ speaker: user }))
     const cases = [
@@ -256,6 +300,139 @@ test('恢复先读到真实渠道原件，排队中的等值声明仍通知一�
     assert.equal(await declaration, true)
     assert.equal(await p.userSpoke(event), false)
     assert.deepEqual(notices, [event])
+})
+
+test('排着的 initialize 后来的调用合用，正在跑的照样另排一次', async () => {
+    const entered = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    let scans = 0
+    const p = createProvenance({
+        listSessions: async () => {
+            scans += 1
+            if (scans === 1) { entered.resolve(); await release.promise }
+            return []
+        },
+        readEvents: async () => [],
+    })
+    assert.equal(p.initializing(), false)
+    const first = p.initialize()
+    assert.equal(p.initialize(), first)
+    await entered.promise
+    assert.equal(p.initializing(), true)
+    const second = p.initialize()
+    assert.notEqual(second, first)
+    assert.equal(p.initialize(), second)
+    release.resolve()
+    await first
+    await second
+    assert.equal(scans, 1)
+    assert.equal(p.initializing(), false)
+})
+
+test('重新登记同一个恢复函数只重跑该入口，并持久化更新的发言', async () => {
+    const rows = new Map()
+    const calls = { listSessions: 0, readEvents: 0, channel: 0, other: 0 }
+    let at = 20
+    const p = createProvenance({
+        now: () => 100,
+        table: { get: key => rows.get(key), put: async (key, value) => { rows.set(key, value) } },
+        listSessions: async () => {
+            calls.listSessions += 1
+            return [{ header: { id: 'test-session' } }]
+        },
+        readEvents: async () => {
+            calls.readEvents += 1
+            return [event(10, { kind: 'user', speaker: user }, '历史桌面')]
+        },
+    })
+    const recover = async () => {
+        calls.channel += 1
+        return [{ at, entry: '测试渠道' }]
+    }
+    p.recoverSource('测试渠道', recover)
+    p.recoverSource('另一渠道', async () => {
+        calls.other += 1
+        return []
+    })
+    await p.initialize()
+    assert.deepEqual(calls, { listSessions: 1, readEvents: 1, channel: 1, other: 1 })
+    assert.deepEqual(p.lastUserSpoke(), { status: 'ready', last: { at: 20, entry: '测试渠道' }, coveredSince: 0 })
+
+    at = 30
+    p.recoverSource('测试渠道', recover)
+    await new Promise(resolve => setImmediate(resolve))
+    const last = { at: 30, entry: '测试渠道' }
+    assert.deepEqual(calls, { listSessions: 1, readEvents: 1, channel: 2, other: 1 })
+    assert.deepEqual(p.lastUserSpoke(), { status: 'ready', last, coveredSince: 0 })
+    assert.deepEqual(rows.get('owner'), last)
+})
+
+test('显式初始化只重试失败的入口，成功后恢复就绪', async () => {
+    const rows = new Map()
+    const calls = { listSessions: 0, failed: 0, other: 0 }
+    const p = createProvenance({
+        now: () => 100,
+        table: { get: key => rows.get(key), put: async (key, value) => { rows.set(key, value) } },
+        listSessions: async () => {
+            calls.listSessions += 1
+            return []
+        },
+    })
+    p.recoverSource('测试渠道', async () => {
+        calls.failed += 1
+        if (calls.failed === 1) throw new Error('测试原件暂不可读')
+        return [{ at: 20, entry: '测试渠道' }]
+    })
+    p.recoverSource('另一渠道', async () => {
+        calls.other += 1
+        return [{ at: 10, entry: '另一渠道' }]
+    })
+    await p.initialize()
+    assert.deepEqual(calls, { listSessions: 1, failed: 1, other: 1 })
+    assert.equal(p.lastUserSpoke().status, 'not_ready')
+
+    await p.initialize()
+    const last = { at: 20, entry: '测试渠道' }
+    assert.deepEqual(calls, { listSessions: 1, failed: 2, other: 1 })
+    assert.deepEqual(p.lastUserSpoke(), { status: 'ready', last, coveredSince: 0 })
+    assert.deepEqual(rows.get('owner'), last)
+})
+
+test('会话事件扫描失败时继续重试，成功后跳过扫描', async () => {
+    const rows = new Map()
+    const calls = { listSessions: 0, readEvents: 0, channel: 0 }
+    const p = createProvenance({
+        now: () => 100,
+        table: { get: key => rows.get(key), put: async (key, value) => { rows.set(key, value) } },
+        listSessions: async () => {
+            calls.listSessions += 1
+            return [{ header: { id: 'test-session' } }]
+        },
+        readEvents: async () => {
+            calls.readEvents += 1
+            if (calls.readEvents < 3) throw new Error('测试会话事件暂不可读')
+            return [event(20, { kind: 'user', speaker: user }, '历史桌面')]
+        },
+    })
+    p.recoverSource('测试渠道', async () => {
+        calls.channel += 1
+        return []
+    })
+    for (const attempts of [1, 2]) {
+        await p.initialize()
+        assert.deepEqual(calls, { listSessions: attempts, readEvents: attempts, channel: 1 })
+        assert.equal(p.lastUserSpoke().status, 'not_ready')
+    }
+
+    await p.initialize()
+    const last = { at: 20, entry: '桌面' }
+    assert.deepEqual(calls, { listSessions: 3, readEvents: 3, channel: 1 })
+    assert.deepEqual(p.lastUserSpoke(), { status: 'ready', last, coveredSince: 0 })
+    assert.deepEqual(rows.get('owner'), last)
+
+    await p.initialize()
+    assert.deepEqual(calls, { listSessions: 3, readEvents: 3, channel: 1 })
+    assert.deepEqual(p.lastUserSpoke(), { status: 'ready', last, coveredSince: 0 })
 })
 
 test('恢复重试实际读完原先声明的整个覆盖窗口', async () => {

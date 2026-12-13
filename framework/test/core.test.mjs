@@ -13,6 +13,7 @@ import { turnGateDomainSpec } from '../core/turn-gate.js'
 import { promptMessage, ownerPromptMessage } from './helpers/prompt-message.mjs'
 
 const BY = Object.freeze({ kind: 'program', plugin: 'test' })
+const PNG = { mediaType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWNgZGIGAAAOAAeCcsnOAAAAAElFTkSuQmCC' }
 
 /* ------------------------------------------------------------------ 核心装配 */
 
@@ -186,8 +187,11 @@ test('中枢至多一个、只能经 setHub 换；角色变化有记录、有通
     await sessions.setHub('main-a', { by: BY })
     await sessions.assign('work-1', 'worker', { label: '项目甲', by: BY })
     await sessions.assign('thinking', 'background', { by: BY })
+    await sessions.assign('personal', 'own-time', { by: BY })
     assert.equal(sessions.hub(), 'main-a')
     assert.equal(sessions.roleOf('work-1'), 'worker')
+    assert.equal(sessions.roleOf('personal'), 'own-time')
+    assert.deepEqual(sessions.withRole('own-time'), ['personal'])
     assert.equal(sessions.roleOf('nobody'), null)
 
     await sessions.setHub('main-b', { by: BY })
@@ -201,6 +205,7 @@ test('中枢至多一个、只能经 setHub 换；角色变化有记录、有通
         { sessionId: 'main-a', from: null, to: 'hub' },
         { sessionId: 'work-1', from: null, to: 'worker' },
         { sessionId: 'thinking', from: null, to: 'background' },
+        { sessionId: 'personal', from: null, to: 'own-time' },
         { sessionId: 'main-a', from: 'hub', to: null },
         { sessionId: 'main-b', from: null, to: 'hub' },
         { sessionId: 'work-1', from: 'worker', to: null },
@@ -347,33 +352,36 @@ test('部署前排空：deliver 先存着返回 held，交接整理这类写 dra
     const passed = await h.ctx.core.deliver('main', { key: 'tidy-1', text: '交接整理', source: { kind: 'note' }, speaker: BY, drain: 'pass', wake: 'next-turn' })
     assert.equal(passed.status, 'delivered')
 
-    assert.deepEqual(await h.ctx.core.drain.end(), { ended: true, replayed: 2, failed: 0, unknown: 0, waiting: 0 })
+    assert.deepEqual(await h.ctx.core.drain.end(), { ended: true, replayed: 3, failed: 0, unknown: 0, waiting: 0 })
     assert.equal(h.ctx.core.drain.active, false)
-    assert.deepEqual(ended, [{ reason: 'manual', replayed: 2, failed: 0, unknown: 0, waiting: 0 }])
+    assert.deepEqual(ended, [{ reason: 'manual', replayed: 3, failed: 0, unknown: 0, waiting: 0 }])
     // 补交可能换编号，按三条准确原文确认，避免日志总数被快照干扰。
     await waitFor(async () => {
         const texts = (await h.inputMessages('main')).map(originalText)
         return ['排空时来的第一条', '排空时来的第二条', '交接整理'].every(text => texts.includes(text))
-    }, '补交的两条放进去了')
+    }, '三条补交都已处理')
     // 正文前面带着到达时刻，按包含认。
     const texts = (await h.inputMessages('main')).map(message => message.content[0].text)
     assert.equal(texts.length, 3, '输入一共三条，补交没有重复')
     assert.deepEqual(texts.map(text => text.match(/排空时来的第.条/)?.[0]).filter(Boolean), ['排空时来的第一条', '排空时来的第二条'])
 })
 
-test('C26：undeliver 挪存往返逐字段保留图片、party 出处、reply 和原队列 wake', async (t) => {
-    const h = await makeHarness(t)
+test('C26：undeliver 挪存往返逐字段保留图片、party 出处、原发与收件时刻、reply 和原队列 wake', async (t) => {
+    const h = await makeHarness(t, { controller: true })
     const agent = await h.createSession('main')
+    const [{ attachment }] = await h.ctx.attachments.admitPromptContent([{ type: 'image', ...PNG }])
     const originals = []
     for (const [wake, queue] of [['next-turn', 'nextTurn'], ['none', 'nextStep']]) {
         const input = {
             key: `party-image-${wake}`,
             text: `群里带图片的原文 ${wake}`,
-            images: [{ mediaType: 'image/png', data: 'iVBORw0KGgo=' }],
+            images: [{ attachment }],
             source: { kind: 'channel', intent: 'context', rpcId: `party-rpc-${wake}` },
             speaker: { kind: 'party', exit: 'group-test', name: '群友' },
             via: { exit: 'group-test', label: '测试群' },
             link: `party-link-${wake}`,
+            spokeAt: 0,
+            receivedAt: 60_000,
             reply: { to: 'none' },
             wake,
         }
@@ -399,6 +407,8 @@ test('C26：undeliver 挪存往返逐字段保留图片、party 出处、reply �
         assert.deepEqual(row.message.speaker, input.speaker)
         assert.deepEqual(row.message.via, input.via)
         assert.equal(row.message.link, input.link)
+        assert.equal(row.message.spokeAt, input.spokeAt)
+        assert.equal(row.message.receivedAt, input.receivedAt)
         assert.deepEqual(row.message.reply, input.reply)
         assert.equal(row.message.wake, input.wake, '挪存保留原队列对应的 wake')
     }
@@ -415,6 +425,8 @@ test('C26：undeliver 挪存往返逐字段保留图片、party 出处、reply �
         assert.deepEqual(back.source.speaker, input.speaker, 'party 身份不能被还原成本人或程序')
         assert.deepEqual(back.source.via, input.via)
         assert.equal(back.source.link, input.link)
+        assert.equal(back.source.spokeAt, input.spokeAt)
+        assert.equal(back.source.receivedAt, input.receivedAt)
         assert.deepEqual(back.source.reply, input.reply)
         assert.deepEqual(back.source, { ...message.source, deliveryKey: `${input.key}#moved` })
     }
@@ -505,7 +517,7 @@ test('套推理强度出错时这一步照常进行', async (t) => {
 test('原生会话的 activity：没开过轮时没有输出，跑完一轮以后记下最后一次输出的时刻', async (t) => {
     const h = await makeHarness(t)
     const agent = await h.createSession('work-1')
-    assert.deepEqual(await h.ctx.core.executors.activity('work-1'), { background: 0, lastOutputAt: null, busy: false }, '还没开过轮')
+    assert.deepEqual(await h.ctx.core.executors.activity('work-1'), { background: 0, backgroundJobs: [], lastOutputAt: null, busy: false }, '还没开过轮')
     agent.followup(promptMessage('跑一轮'))
     await waitFor(async () => (await h.turnEnds('work-1')).length === 1, '跑完')
     const activity = await h.ctx.core.executors.activity('work-1')
@@ -766,6 +778,31 @@ test('core.prompt 把成对的原发与收件时刻交给上游，拒绝非法�
     assert.equal(input.source.spokeAt, spokeAt)
     assert.equal(input.source.receivedAt, receivedAt)
     assert.equal(input.source.annotation, '[发于 11-24 周二 09:22 +08:00，26 分钟后才收到]（来自 QQ 小号 私聊）')
+})
+
+test('core.deliver 校验成对的原发与收件时刻并标注用户本人的晚到群消息', async t => {
+    const h = await makeHarness(t, { coreConfig: { timezone: 'Asia/Shanghai' } })
+    const agent = await h.createSession('main')
+    const spokeAt = Date.parse('2026-11-24T01:22:05Z')
+    const receivedAt = spokeAt + 26 * 60_000
+    const delivery = { key: 'late-group', text: '晚到的群消息', source: { kind: 'team-message', intent: 'prompt' }, speaker: { kind: 'user' } }
+    for (const times of [
+        { spokeAt }, { receivedAt }, { spokeAt: receivedAt + 1, receivedAt },
+        { spokeAt: -1, receivedAt }, { spokeAt: spokeAt + 0.5, receivedAt }, { spokeAt, receivedAt: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+        await assert.rejects(h.ctx.core.deliver('main', { ...delivery, ...times }), { name: 'TypeError', message: /须成对提供/ })
+    }
+    assert.equal((await h.ctx.core.deliver('main', { ...delivery, spokeAt, receivedAt })).status, 'delivered')
+    await waitFor(async () => (await h.turnEnds('main')).length === 1, '用户的晚到群消息交给模型')
+    const [input] = await h.inputMessages('main')
+    assert.equal(input.source.spokeAt, spokeAt)
+    assert.equal(input.source.receivedAt, receivedAt)
+    assert.equal(input.source.annotation, '[发于 11-24 周二 09:22 +08:00，26 分钟后才收到]')
+
+    const equalTime = { ...delivery, key: 'equal-time', wake: 'next-turn', spokeAt, receivedAt: spokeAt }
+    assert.equal((await h.ctx.core.deliver('main', equalTime)).status, 'delivered')
+    assert.equal(agent.inbox.nextTurn[0].source.spokeAt, spokeAt)
+    assert.equal(agent.inbox.nextTurn[0].source.receivedAt, spokeAt)
 })
 
 test('到达时刻：按核心的时区写、带偏移和星期；写的是进收件箱的时刻，不是这一轮开始的时刻；当参考的不写', async (t) => {
@@ -1048,9 +1085,9 @@ test('原生会话按名单收 skill 目录：pre-step 里目录只列名单里�
 })
 
 test('deliver 带图片：图片块跟在正文后面；回复要发到出口的，目标会话没接出口时不放进去，接上以后照常', async (t) => {
-    const h = await makeHarness(t)
+    const h = await makeHarness(t, { controller: true })
     await h.createSession('grp')
-    const image = { mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+    const image = PNG
     const refused = await h.ctx.core.deliver('grp', { key: 'g-1', text: '群里转来的', images: [image], source: { kind: 'test-relay' }, speaker: BY, reply: { to: 'exit' } })
     assert.equal(refused.status, 'unavailable')
     assert.match(refused.reason, /没接任何出口/)
@@ -1065,7 +1102,8 @@ test('deliver 带图片：图片块跟在正文后面；回复要发到出口的
     await waitFor(async () => (await h.inputMessages('grp')).some(message => String(message.id) === result.messageId), '放进去了')
     const message = (await h.inputMessages('grp')).find(item => String(item.id) === result.messageId)
     assert.deepEqual(message.content.map(block => block.type), ['text', 'image'])
-    assert.equal(message.content[1].data, image.data)
+    const [stored] = await h.ctx.attachments.admitPromptContent([{ type: 'image', ...image }])
+    assert.deepEqual(message.content[1], stored)
     assert.deepEqual(message.source.reply, { to: 'exit' })
 })
 

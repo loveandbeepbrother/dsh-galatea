@@ -129,6 +129,30 @@ test('账号用不了：交 ACCOUNT_UNAVAILABLE，文字里有原因', async () 
     assert.match(finish.reason.failure.message, /重新登录/)
 })
 
+test('原生账号停用：首轮失败登记用户消息，后台带出旧消息不探测，无 ID 的新用户输入仍能触发', async t => {
+    const { h } = makeQuota()
+    t.after(() => h.stop())
+    await h.load()
+    const gate = h.gate('openai-codex')
+    const schedule = t.mock.method(gate, 'schedule')
+    const input = { ...user('在吗'), id: 'u1', source: { kind: 'user', principal: { kind: 'owner' } } }
+    const guard = (messages, next = async function* () { assert.fail('预拦时不调用上游') }) =>
+        drain(h.guard({ provider: 'openai-codex', sessionId: 'S-1', messages }, next))
+    const first = await guard([input], async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PI_AI_ERROR', message: 'Your authentication token has expired. Please try refreshing it.' } } }
+    })
+    assert.equal(first.at(-1).reason.failure.code, 'ACCOUNT_UNAVAILABLE')
+    assert.equal(gate.record.backlog['S-1'].delivered, 1)
+    assert.deepEqual(schedule.mock.calls.map(call => call.arguments), [[]])
+
+    const reflection = { ...user('后台思考'), id: 'r1', source: { kind: 'reflection' } }
+    await guard([input, reflection])
+    assert.equal(schedule.mock.callCount(), 1)
+    const blocked = await guard([input, { role: 'assistant' }, { ...input, id: undefined }])
+    assert.equal(blocked.at(-1).reason.failure.code, 'ACCOUNT_UNAVAILABLE')
+    assert.deepEqual(schedule.mock.calls.map(call => call.arguments), [[], [{ probeNow: true }]])
+})
+
 test('提供方不在配置、执行方不是原生：原样放过，闸门不动', async () => {
     const { h } = makeQuota({ executorOf: async () => ({ id: 'agent-sdk' }) })
     await h.load()

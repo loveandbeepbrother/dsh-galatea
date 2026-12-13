@@ -119,6 +119,12 @@ test('classify 的顺序：超时最先，转发认不出是版本问题，转�
     })
     assert.equal(timedOut.code, CODES.CLI_TIMEOUT)
     assert.match(timedOut.reason, /超过了时限/)
+    const idle = classify({ exitCode: 0, answered: true, timedOut: 'idle', idleMinutes: 45 })
+    assert.equal(idle.code, CODES.CLI_TIMEOUT)
+    assert.match(idle.reason, /连续 45 分钟无进展/)
+    const wall = classify({ exitCode: 0, answered: true, timedOut: 'wall', turnMinutes: 240 })
+    assert.equal(wall.code, CODES.CLI_TIMEOUT)
+    assert.match(wall.reason, /240 分钟墙钟上限/)
 
     const version = classify({
         forward: forwardRecord(400, { own: 'unrecognized', body: 'DSH 转发认不出这个模型请求，这一轮先不跑', unrecognized: { reason: 'path' } }),
@@ -194,6 +200,74 @@ test('agy 自己失败：标准错误说对话找不到归 CLI_NOT_FOUND，退�
     const objectError = classify({ exitCode: 1, result: { status: 'ERROR', error: { message: '模型返回了空回复' } }, stderr: '', version: '1.5.8' })
     assert.equal(objectError.code, CODES.CLI_TURN_FAILED)
     assert.match(objectError.reason, /模型返回了空回复/)
+})
+
+test('账号模式：网络或登录超时可以重试，登录失效才关账号闸门', () => {
+    for (const stderr of [
+        'proxyconnect: dial tcp: ECONNREFUSED',
+        'authentication failed or timed out',
+        'auth timed out',
+        'keyringAuth:  timed out',
+    ]) {
+        const failed = classify({ exitCode: 1, result: { error: 'not logged in' }, stderr, account: true })
+        assert.equal(failed.code, CODES.TRANSPORT, stderr)
+        assert.equal(failed.gate, null, stderr)
+        assert.equal(failed.recognized, true, stderr)
+    }
+
+    for (const error of ['UNAUTHENTICATED', 'invalid_grant', 'needs authentication', 'login required', 'authentication required', 'not logged in']) {
+        const failed = classify({ exitCode: 1, result: { error }, account: true })
+        assert.equal(failed.code, ACCOUNT_UNAVAILABLE, error)
+        assert.deepEqual(failed.gate, { cause: 'account', reason: error, resetsAt: null })
+    }
+})
+
+test('账号模式：容量过载优先于配额信号，普通限流保持可重试', () => {
+    for (const stderr of ['MODEL_CAPACITY_EXHAUSTED', 'PREFILL_QUEUE_OVERLOADED', '503', 'overloaded']) {
+        const failed = classify({ exitCode: 1, result: { error: 'RESOURCE_EXHAUSTED' }, stderr, account: true })
+        assert.equal(failed.code, CODES.SERVER, stderr)
+        assert.equal(failed.gate, null, stderr)
+    }
+
+    for (const stderr of [
+        'rate limit',
+        'too many requests',
+        '429',
+        '429 RESOURCE_EXHAUSTED: rate limit exceeded',
+        'RESOURCE_EXHAUSTED: too many requests per minute',
+    ]) {
+        const failed = classify({ exitCode: 1, stderr, account: true })
+        assert.equal(failed.code, CODES.RATE_LIMIT, stderr)
+        assert.equal(failed.gate, null, stderr)
+    }
+})
+
+test('账号模式：硬配额耗尽关闭额度闸门并解析重置时间', () => {
+    const now = () => Date.parse('2026-12-03T01:00:00Z')
+    for (const [stderr, resetsAt] of [
+        ['MODEL_QUOTA_EXHAUSTED', null],
+        ['ERROR_REASON_QUOTA_EXHAUSTED', null],
+        ['STOP_REASON_QUOTA_EXHAUSTED', null],
+        ['GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED', null],
+        ['QUOTA_EXHAUSTED', null],
+        ['RESOURCE_EXHAUSTED: quota exceeded', null],
+        ['429: quota exhausted, resets in 2h 30m', now() + 9_000_000],
+        ['out of quota, reset after 45m', now() + 2_700_000],
+        ['you have exhausted your capacity, resets in 90s', now() + 90_000],
+        ['quota will reset at 2026-12-03T03:30:00Z', Date.parse('2026-12-03T03:30:00Z')],
+        ['quota will reset at 2026-12-03T12:30:00.503+09:00', Date.parse('2026-12-03T03:30:00.503Z')],
+        ['quota will reset at 2026-99-03T12:30:00Z', null],
+        ['Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h48m2s.', now() + (3 * 3600 + 48 * 60 + 2) * 1000],
+    ]) {
+        const failed = classify({ exitCode: 1, stderr, account: true, now })
+        assert.equal(failed.code, USAGE_LIMIT, stderr)
+        assert.deepEqual(failed.gate, { cause: 'usage', reason: stderr, resetsAt })
+        assert.equal(failed.recognized, true, stderr)
+    }
+
+    const failed = classify({ exitCode: 1, stderr: 'QUOTA_EXHAUSTED' })
+    assert.equal(failed.code, CODES.CLI_TURN_FAILED)
+    assert.equal(failed.gate, null)
 })
 
 test('probeOutcome：通了算恢复，连不上说不清，额度还没恢复和 key 不能用算还关着，短暂限流和 5xx 说不清', () => {

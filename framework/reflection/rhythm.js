@@ -23,11 +23,7 @@ export function factsText({ now, last, continued, history = [], contact, pending
     else if (last.outcome === 'yielded' || last.outcome === 'interrupted') lines.push(`上次被打断（${clock(last.at)} 开始），先接着把没做完的部分做完。`)
     else if (continued === true) lines.push(`上次后台思考（${clock(last.at)} 开始）以 ${last.outcome} 结束、没做完；这段对话里有它做到哪，先接着把没做完的部分做完。`)
     else lines.push(`上次后台思考结束于 ${clock(last.at)}（${last.outcome}）：${last.summary || '（没有留下小结）'}`)
-    // 每次醒来是一段新对话：上次以外最近几次的结果写在这里（模板第 4 步里的 B“事实段里最近几次”指的就是上次加这几行）。
-    const earlier = history.filter(item => last === null || item.at !== last.at).slice(0, 4)
-    if (earlier.length > 0) {
-        lines.push('最近几次里再往前的（新的在前）：', ...earlier.map(item => `- ${clock(item.at)}（${item.outcome}）：${Array.from(item.summary || '（没有留下小结）').slice(0, 120).join('')}`))
-    }
+    lines.push(...earlierRuns(last, history, clock))
     lines.push(`主动联系${contact.enabled ? '已开启' : '未开启'}；还没告诉用户的留言 ${pendingContacts} 条${pendingTexts.length > 0 ? '（各一行开头，别再留重复的）：' : '。'}`)
     for (const text of pendingTexts.slice(0, 10)) lines.push(`- ${Array.from(String(text).replace(/\s+/g, ' ').trim()).slice(0, 60).join('')}`)
     lines.push(`下次间隔可以在 ${range.min}–${range.max} 分钟之间。`)
@@ -35,6 +31,50 @@ export function factsText({ now, last, continued, history = [], contact, pending
         if (contributed === null) lines.push(`${name} 这一轮读取失败。`)
         else if (contributed.length > 0) lines.push(`${name}：`, ...contributed.map(line => `- ${line}`))
     }
+    return lines.join('\n')
+}
+
+function earlierRuns(last, history, clock) {
+    const earlier = history.filter(item => last === null || item.at !== last.at).slice(0, 4)
+    return earlier.length === 0 ? [] : [
+        '最近几次里再往前的（新的在前）：',
+        ...earlier.map(item => `- ${clock(item.at)}（${item.outcome}）：${Array.from(item.summary || '（没有留下小结）').slice(0, 120).join('')}`),
+    ]
+}
+
+export function ownTimeFactsText({
+    now, last, continued, history = [], hubUser = null, hubRunning = false,
+    todaySends = [], lastSendAt = null, repliesAfterLastSend = null, range, timezone,
+}) {
+    const clock = clockIn(timezone)
+    const lines = ['【自己的时间】（系统安排，不是用户发言）', `现在是 ${clock(now)}。`]
+    if (last === null) lines.push('这是第一次自己的时间。')
+    else {
+        lines.push(`上次自己的时间结束于 ${clock(last.at)}（${last.outcome}）：${last.summary || '（没有留下小结）'}`)
+        if (last.outcome === 'interrupted') lines.push('上次被打断，先接着把没做完的部分做完。')
+        else if (continued) lines.push('上次异常结束；这段对话里有做到哪，先接着把没做完的部分做完。')
+    }
+    lines.push(...earlierRuns(last, history, clock))
+    if (hubUser !== null) {
+        const agoMinutes = Math.max(0, Math.round((now - hubUser) / 60_000))
+        lines.push(`他最近一次在主会话说话是 ${clock(hubUser)}（约 ${agoMinutes} 分钟前）；主会话现在${hubRunning ? '正在运行（可能在陪他聊）' : '空闲'}。`)
+    } else {
+        lines.push(`主会话里暂时没看到他最近的发言；主会话现在${hubRunning ? '正在运行' : '空闲'}。`)
+    }
+    lines.push(todaySends.length === 0
+        ? '今天在这个会话里还没给他发过私聊消息。'
+        : `今天在这个会话里已给他发过 ${todaySends.length} 条私聊消息，上一条在 ${clock(todaySends.at(-1))}。`)
+    if (lastSendAt !== null) {
+        const items = repliesAfterLastSend?.items ?? []
+        const more = repliesAfterLastSend?.more ?? 0
+        if (items.length === 0) {
+            lines.push(`上回在 ${clock(lastSendAt)} 主动发给他之后，他还没在主会话里说过话。`)
+        } else {
+            const quoted = items.map(item => `「${item}」`).join('；')
+            lines.push(`上回在 ${clock(lastSendAt)} 主动发给他之后，他在主会话里说过的话（前 2 条，是不是接那条你自己看）：${quoted}${more > 0 ? `（之后还有 ${more} 条）` : ''}。`)
+        }
+    }
+    lines.push(`结束时调用 assistant_own_time_done，用一两句话写下这次做了什么，并定下次多久以后再来（${range.min}–${range.max} 分钟之间）。`)
     return lines.join('\n')
 }
 

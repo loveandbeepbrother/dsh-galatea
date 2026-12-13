@@ -1,10 +1,10 @@
 /**
  * 部署前排空 `core.drain`：阶段和一条控制队共同维护入口屏障与存储中的投递。
  *
- * - `idle`、`opening`、`draining`、`closing`、`replaying` 明确表示屏障生命周期；只有 `idle` 放行新投递。
+ * - 部署排空全局挡住入口；Host 启动补交时按目标检查依赖和在先投递。
  * - `begin`、`end` 和每趟有限批补交进入同一控制队。补交每次只处理开始时到期的快照；终结行只清理、不再投递。
  * - `end` 捕获调用时的排空编号，关闭入口挪存，等待在途写落盘后清除本次标记和无键证据，再在自己的队列步骤里补交。
- * - 屏障只有在没有到期行且没有在途写时才回到 `idle`；若仍有到期行，再排一趟补交，让队列中的控制步骤有机会轮到。
+ * - 部署收尾补交到期行后回到 `idle`；启动补交等依赖就绪和所有有效暂存行交完。
  * - `start` 分两段：先读存储、清旧标记并建立屏障；核心就绪后再由 `replayHeld('restart')` 补交，避免启动等待依赖核心装配的投递。
  * - 退避行按 1、5、15、60、180 分钟重试；试满 6 次放弃并报告原文。`unknown` 完整报告后终结，不自动重交。
  *
@@ -30,6 +30,7 @@ export const drainDomainSpec = defineDomain({
                 to: z.string(),
                 key: z.string(),
                 message: z.record(z.string(), z.unknown()),
+                stashReplay: z.object({ preserveId: z.boolean(), exactTarget: z.boolean() }).strict().optional(),
                 at: z.number(),
                 order: z.number(),
                 attempts: z.number(),
@@ -56,7 +57,8 @@ export const drainDomainSpec = defineDomain({
 /** 补交失败后隔多久再试：1 分钟、5 分钟、15 分钟、1 小时、3 小时；第 6 次还失败就放弃。 */
 const BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000, 3 * 60 * 60_000]
 const MAX_ATTEMPTS = BACKOFF_MS.length + 1
-/** 启动补交停滞 10 分钟后报告，前提已满足时补交。 */
+/** 启动补交期间每分钟重查，启动满 10 分钟后报告未就绪的依赖。 */
+const STARTUP_CHECK_MS = 60_000
 const STARTUP_STALL_MS = 10 * 60_000
 /**
  * 已经到期、还没交的行，隔这么久再排一趟。不取 0：万一某一行每趟都交不出、退避也记不上，
@@ -79,13 +81,15 @@ const MARK_KEY = 'mark'
  * @param deps.now - 取当前时间（测试用）。
  * @param deps.timers - `{ set, clear }`（测试用假定时器）。
  */
-export function createDrain({ table, deliver, resolveTarget = to => to, declarationOf = () => undefined, report, now = Date.now, timers = { set: setTimeout, clear: clearTimeout }, retryStash, canReplayOnStartup = () => true }) {
+export function createDrain({ table, deliver, resolveTarget = to => to, declarationOf = () => undefined, report, now = Date.now, timers = { set: setTimeout, clear: clearTimeout }, retryStash,
+    startupStatus = () => ({ assembled: true, issues: new Map(), required: [] }), dependenciesOf = () => [], reportStartupStall }) {
     const marks = () => table('marks')
     const held = () => table('held')
     const delivered = () => table('delivered')
     const unkeyedLeft = () => table('unkeyed_left')
     const beginListeners = new Set()
     const endListeners = new Set()
+    const startupProgressListeners = new Set()
     /** 阶段表达入口屏障；`opening` 写标记期间也必须立即挡住新入口。 */
     let phase = 'idle'
     let drainId = null
@@ -101,6 +105,9 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
     /** 当前补交波次累计值；只在屏障真正释放时通知一次。 */
     let replayWave = null
     let startupReplayPending = false
+    let startupAt
+    let startupCheckPending = false
+    const reportedDependencies = new Set()
     /** 已完成的补交波次等待完整入口屏障释放；排队 begin 可能接续新排空，不能提前通知或丢掉旧波次。 */
     const pendingEnded = []
     /** `end` 等删除重试时的唤醒器；再次 end 或 dispose 可同步结束等待。 */
@@ -197,6 +204,25 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         let count = 0
         for (const [id] of held().entries()) if (!terminalHeld.has(id) && delivered().get(id) === undefined) count += 1
         return count
+    }
+
+    function missingFor(sessionId, reply, issues) {
+        return dependenciesOf(sessionId, reply).filter(dependency => issues.has(dependency))
+    }
+
+    function blocks(sessionId, reply) {
+        if (pendingBegins > 0) return true
+        if (!startupReplayPending) return phase !== 'idle'
+        const { issues } = startupStatus()
+        if (issues.has('drain') || missingFor(sessionId, reply, issues).length > 0) return true
+        for (const entry of inFlightWrites.values()) {
+            if (entry.kind === 'hold' && resolveTarget(entry.to) === sessionId) return true
+        }
+        for (const [id, row] of held().entries()) {
+            if (resolveTarget(row.to) === sessionId && !terminalHeld.has(id) && delivered().get(id) === undefined
+                && effective(id, row).attempts <= 2) return true
+        }
+        return false
     }
 
     /** 表里 `nextAt > now()` 的条数：正在等重试的。 */
@@ -334,6 +360,8 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         return enqueueStep('begin', async () => {
             if (disposed) return { fresh: false, status: 'disposed' }
             if (phase === 'draining') return { ...mark, fresh: false, drainId }
+            startupReplayPending = false
+            clearTimer('stall')
             phase = 'opening'
             drainId = randomUUID()
             const since = now()
@@ -385,7 +413,7 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         })
     }
 
-    function hold(to, message, position) {
+    function hold(to, message, position, stashReplay) {
         const id = heldId(to, message.key)
         const existing = held().get(id)
         const result = typeof message?.id === 'string' ? { status: 'held', messageId: message.id } : { status: 'held' }
@@ -394,10 +422,13 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         const order = position?.order ?? nextOrder++
         const at = position?.at ?? now()
         const flightId = `hold-${++stashSequence}`
-        registerInFlight({ id: flightId, kind: 'hold' })
+        registerInFlight({ id: flightId, kind: 'hold', to })
         return (async () => {
             try {
-                await held().put(id, { to, key: message.key, message, at, order, attempts: 0, nextAt: 0 })
+                await held().put(id, {
+                    to, key: message.key, message, at, order, attempts: 0, nextAt: 0,
+                    ...stashReplay === undefined ? {} : { stashReplay },
+                })
                 if (disposed) return result
                 if (phase === 'idle') afterIdleHold()
                 return result
@@ -443,26 +474,27 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
     async function recordUnkeyed(ticket, items) {
         const flight = inFlightWrites.get(ticket?.id)
         if (disposed || flight?.kind !== 'stash' || flight.sessionId !== ticket.sessionId || flight.drainId !== ticket.drainId) return
-        const unique = new Map()
-        for (const item of items) {
-            if (typeof item?.messageId !== 'string' || item.messageId === '') continue
-            if (!unique.has(item.messageId)) unique.set(item.messageId, typeof item.sourceKind === 'string' && item.sourceKind !== '' ? item.sourceKind : 'unknown')
+        const messageIds = new Set()
+        const bySource = {}
+        let count = 0
+        for (const { messageId, sourceKind } of items) {
+            if (messageIds.has(messageId)) continue
+            if (messageId !== '') messageIds.add(messageId)
+            bySource[sourceKind] = (bySource[sourceKind] ?? 0) + 1
+            count += 1
         }
-        const messageIds = [...unique.keys()]
         const id = recordId('unkeyed', ticket.sessionId)
-        if (messageIds.length === 0) {
+        if (count === 0) {
             await unkeyedLeft().delete(id)
             if (disposed) return
             return
         }
-        const bySource = {}
-        for (const source of unique.values()) bySource[source] = (bySource[source] ?? 0) + 1
         await unkeyedLeft().put(id, {
             sessionId: ticket.sessionId,
             drainId: ticket.drainId,
-            count: messageIds.length,
+            count,
             bySource,
-            messageIds,
+            messageIds: [...messageIds],
             at: now(),
         })
         if (disposed) return
@@ -471,7 +503,8 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
     function hasPendingHeld(sessionId) {
         for (const [id, value] of held().entries()) {
             if (resolveTarget(value.to) !== sessionId || terminalHeld.has(id) || delivered().get(id) !== undefined) continue
-            if (opensTurn(value.message, declarationOf)) return true
+            const source = value.message.source
+            if (opensTurn(value.message, declarationOf) || declarationOf(source?.kind, source?.form)?.onDrain === 'stash') return true
         }
         return false
     }
@@ -589,12 +622,13 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         if (disposed) return { status: 'disposed' }
         if (phase !== 'idle' && phase !== 'replaying') return zero
         if (reason === 'restart' && !startupReplayPending) return zero
-        if (startupReplayPending && !canReplayOnStartup()) return zero
+        const startup = startupReplayPending
+        const readiness = startup ? startupStatus() : null
+        if (readiness && (!readiness.assembled || readiness.issues.has('drain'))) return zero
         const startedPhase = phase
         let replayedCount = 0
         let failedCount = 0
         let unknownCount = 0
-        clearTimer('stall')
         // 一趟只取开始时已到期的快照，避免新 hold 不断进入而让队列中的控制步饥饿。
         await clearTerminalRows()
         if (disposed) return { status: 'disposed' }
@@ -612,6 +646,10 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
             }
             const target = resolveTarget(item.to) ?? item.to
             if (blockedSessions.has(target)) continue
+            if (readiness && missingFor(target, item.message.reply, readiness.issues).length > 0) {
+                if (item.attempts <= 2) blockedSessions.add(target)
+                continue
+            }
             replayingItem = { to: item.to, key: item.key }
             let outcome
             try {
@@ -655,13 +693,26 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         replayWave.unknown += summary.unknown
         // 先等异步 hold、挪存都落盘，再同步检查到期行；屏障不能先放开而漏掉尚未可见的行。
         await whenWritesSettled()
+        while (startupReplayPending && !disposed && inFlightWrites.size > 0) await whenWritesSettled()
         if (disposed) return
-        const due = replaySchedule().some(item => item.dueAt <= now())
+        const schedule = startupReplayPending ? startupSchedule() : replaySchedule()
+        const due = schedule.some(item => item.dueAt <= now())
         if (due) {
             runPass(reason).catch(error => {
                 if (!disposed) report('core/drain-replay-failed', { text: `继续补交出错（${describeError(error)}）` })
             })
             return
+        }
+        if (startupReplayPending) {
+            const { issues, required } = startupStatus()
+            if (heldCount() > 0 || required.some(dependency => issues.has(dependency))) {
+                scheduleRetry(schedule)
+                if (pendingBegins === 0) {
+                    for (const listener of [...startupProgressListeners]) notify(listener)
+                }
+                return
+            }
+            clearTimer('stall')
         }
         phase = 'idle'
         startupReplayPending = false
@@ -688,7 +739,7 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         const sessionId = resolveTarget(item.to)
         let result
         try {
-            result = await deliver(item.to, { ...item.message, drain: 'pass' })
+            result = await deliver(item.to, { ...item.message, drain: 'pass' }, item.stashReplay)
         } catch (error) {
             if (disposed) return 'disposed'
             await retryLater(item, describeError(error))
@@ -769,6 +820,7 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
             to: item.to,
             key: item.key,
             message: item.message,
+            ...item.stashReplay === undefined ? {} : { stashReplay: item.stashReplay },
             at: item.at,
             order: item.order,
             attempts,
@@ -834,13 +886,29 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
             })
     }
 
-    /** 清掉旧的重试定时器；所有未终结行都参与调度，到期时刻已过就立刻再排一趟有限批。 */
-    function scheduleRetry() {
+    function startupItems(issues) {
+        const blocked = new Map()
+        return replaySchedule().map(item => {
+            const target = resolveTarget(item.to) ?? item.to
+            const missing = new Set(blocked.get(target))
+            for (const dependency of missingFor(target, item.message.reply, issues)) missing.add(dependency)
+            if (issues.has('drain')) missing.add('drain')
+            if (item.attempts <= 2 && missing.size > 0) blocked.set(target, missing)
+            return { ...item, target, missing }
+        })
+    }
+
+    function startupSchedule() {
+        return startupItems(startupStatus().issues).filter(item => item.missing.size === 0)
+    }
+
+    /** 清掉旧的重试定时器；到期时刻已过就再排一趟有限批。 */
+    function scheduleRetry(schedule = replaySchedule()) {
         clearTimer('retry')
         if (disposed) return
         const n = now()
         let earliest = null
-        for (const item of replaySchedule()) {
+        for (const item of schedule) {
             if (earliest === null || item.dueAt < earliest) earliest = item.dueAt
         }
         if (earliest === null) return
@@ -851,6 +919,39 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
             })
         }, earliest > n ? earliest - n : DUE_RETRY_MS)
         retryTimer?.unref?.()
+    }
+
+    function scheduleStartupCheck() {
+        stallTimer = timers.set(() => {
+            stallTimer = null
+            if (disposed || !startupReplayPending) return
+            const { assembled, issues, required } = startupStatus()
+            if (now() - startupAt >= STARTUP_STALL_MS) {
+                const byDependency = new Map(required.map(dependency => [dependency, new Map()]))
+                for (const { target, missing } of startupItems(issues)) {
+                    for (const dependency of missing) {
+                        if (!byDependency.has(dependency)) byDependency.set(dependency, new Map())
+                        const counts = byDependency.get(dependency)
+                        counts.set(target, (counts.get(target) ?? 0) + 1)
+                    }
+                }
+                const stalled = [...byDependency]
+                    .filter(([dependency]) => issues.has(dependency) && !reportedDependencies.has(dependency))
+                    .map(([dependency, counts]) => ({ dependency, error: issues.get(dependency), targets: Object.fromEntries(counts) }))
+                if (stalled.length > 0) {
+                    for (const { dependency } of stalled) reportedDependencies.add(dependency)
+                    notify(reportStartupStall, stalled)
+                }
+            }
+            if (assembled && !startupCheckPending && !issues.has('drain')) {
+                startupCheckPending = true
+                void runPass('restart').catch(error => {
+                    if (!disposed) report('core/drain-replay-failed', { text: `启动定时补交出错（${describeError(error)}）` })
+                }).finally(() => { startupCheckPending = false })
+            }
+            scheduleStartupCheck()
+        }, STARTUP_CHECK_MS)
+        stallTimer?.unref?.()
     }
 
     async function start() {
@@ -879,22 +980,24 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         if (hadMark || heldCountValue > 0) {
             phase = 'replaying'
             startupReplayPending = true
+            startupAt = now()
             replayWave = { reason: 'restart', replayed: 0, failed: 0, unknown: 0 }
-            stallTimer = timers.set(() => {
-                stallTimer = null
-                if (disposed || !startupReplayPending) return
-                const ready = canReplayOnStartup()
-                report('core/drain-replay-stalled', {
-                    text: `启动时有 ${heldCountValue} 条存着的投递，过了 10 分钟还没开始补交，${ready ? '自己补交' : '等待启动成功'}`,
-                })
-                if (!ready) return
-                runPass('restart').catch(error => {
-                    if (!disposed) report('core/drain-replay-failed', { text: `启动兜底补交出错（${describeError(error)}）` })
-                })
-            }, STARTUP_STALL_MS)
-            stallTimer?.unref?.()
+            scheduleStartupCheck()
         }
         return { hadMark, held: heldCountValue }
+    }
+
+    /** 普通重启（无排空标记、无暂存行）但已有必选启动依赖未就绪时，同样立起启动补交屏障与 10 分钟报警。 */
+    function ensureStartupReplay() {
+        if (disposed || phase !== 'idle' || startupReplayPending || pendingBegins > 0) return false
+        const { issues, required } = startupStatus()
+        if (!required.some(dependency => issues.has(dependency))) return false
+        phase = 'replaying'
+        startupReplayPending = true
+        startupAt = now()
+        replayWave = { reason: 'restart', replayed: 0, failed: 0, unknown: 0 }
+        scheduleStartupCheck()
+        return true
     }
 
     function dispose() {
@@ -939,6 +1042,11 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         }
     }
 
+    function onStartupProgress(fn) {
+        startupProgressListeners.add(fn)
+        return () => startupProgressListeners.delete(fn)
+    }
+
     return Object.freeze({
         get active() { return phase !== 'idle' || pendingBegins > 0 },
         status,
@@ -950,11 +1058,14 @@ export function createDrain({ table, deliver, resolveTarget = to => to, declarat
         finishStash,
         recordUnkeyed,
         hasPendingHeld,
+        blocks,
         end,
         start,
+        ensureStartupReplay,
         replayHeld,
         dispose,
         onBegin,
         onEnded,
+        onStartupProgress,
     })
 }

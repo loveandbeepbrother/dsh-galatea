@@ -113,6 +113,45 @@ test('标准输入不是 JSON：端点收到 { raw: <原文> }，什么内容都
     }
 })
 
+test('插话响应多发一次确认，确认失败不影响主输出', { timeout: 20_000 }, async () => {
+    const stdout = '{"decision":"continue","reason":"新指令"}'
+    const endpoint = await startEndpoint((request, response) => {
+        if (JSON.parse(request.body).event === 'SteerAck') {
+            response.writeHead(500)
+            response.end()
+            return
+        }
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ stdout, steerAck: 'batch-1' }))
+    })
+    try {
+        assert.deepEqual(await runHook('Stop', '{}', endpointEnv(endpoint.url)), { code: 0, stdout, stderr: '' })
+        assert.equal(endpoint.requests.length, 2)
+        assert.deepEqual(JSON.parse(endpoint.requests[1].body), { event: 'SteerAck', ackId: 'batch-1' })
+        assert.equal(endpoint.requests[1].headers.authorization, `Bearer ${TOKEN}`)
+    } finally {
+        await stop(endpoint.server)
+    }
+})
+
+test('端点写出插话响应但客户端未读到完整正文时超时，不发确认', { timeout: 35_000 }, async () => {
+    const payload = JSON.stringify({ stdout: '{"decision":"continue","reason":"新指令"}', steerAck: 'batch-1' })
+    const endpoint = await startEndpoint((_request, response) => {
+        response.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) + 1 })
+        response.write(payload)
+    })
+    try {
+        const result = await runHook('PreInvocation', '{}', endpointEnv(endpoint.url))
+        assert.equal(result.code, 0)
+        assert.equal(result.stdout, '{}')
+        assert.match(result.stderr, /timeout/i)
+        assert.equal(endpoint.requests.length, 1)
+    } finally {
+        endpoint.server.closeAllConnections()
+        await stop(endpoint.server)
+    }
+})
+
 test('端点回 500：工具事件输出拒绝那一句，Stop 输出 {}，退出码都是 0', { timeout: 20_000 }, async () => {
     const endpoint = await startEndpoint((request, response) => {
         response.writeHead(500, { 'content-type': 'text/plain' })

@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { apply, Config, REFLECTION_FACT } from '../index.js'
-import { noticeText, progressText, redirectText, requestText, reviseText, roundOutcome, roundResult, taskIdOf, taskIdOfSession } from '../tasks.js'
+import { TASK_SOURCE, noticeText, progressText, redirectText, requestText, reviseText, roundOutcome, roundResult, taskIdOf, taskIdOfSession } from '../tasks.js'
 import { defaultReply } from '../../framework/core/outcome.js'
 import { createTools } from '../../framework/core/tools.js'
 import { createSettings } from '../../framework/core/settings.js'
@@ -43,8 +43,11 @@ for (const [name, notes] of [['未装', undefined], ['空服务', null], ['缺�
         const get = h.ctx.get
         t.mock.method(h.ctx, 'get', key => key === 'notes' ? notes : get(key))
         h.roles.set('sample-worker', 'worker')
-        const original = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回中枢验收。报告完整写在最后一段，不要写“见上”，过程里的发现要用的也写进去。'
-        assert.equal(await h.segments.get('project-tasks').text({ sessionId: 'sample-worker' }), `${original}交回时写明自己开过、还没收的工作树。`)
+        const expected = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回发起会话验收。'
+            + '报告完整写在最后一段，不要写“见上”；报告是给验收者做判断用的，先写结论，再写撑起结论的几步论证，每步给最关键的一处依据；不改变结论的细节不写，过程、全量数据和证据写进文件并在报告里给路径。'
+            + '要当判断依据的报告，执行方不是 GPT 的，交回前照《复核与探索模板》第五节“报告复核兼反审”派独立 GPT 复核兼反审，按意见改一轮再交，报告末尾附一句审核结论。'
+            + '交回时写明自己开过、还没收的工作树。'
+        assert.equal(await h.segments.get('project-tasks').text({ sessionId: 'sample-worker' }), expected)
         const task = await h.call('assistant_task_dispatch', { workspaceId: 'ws-1', title: '样本任务', instructions: '整理样本' })
         const delivered = h.agents.get(task.sessionId).inbox[0].content[0].text
         assert.doesNotMatch(delivered, /便签本|更新项目概述|当前状态、已完成、下一步、待用户决定的事项/, '服务不可用时只保留 git 提交约定')
@@ -252,6 +255,69 @@ test('改派：进行中的一轮被中止，新要求等它结束再发，下�
     assert.equal(view.rounds[0].report, null)
     assert.equal(view.rounds[0].review.interrupted, true)
     assert.equal(view.rounds[1].report.text, '两样交了')
+})
+
+test('内存守护接续遭拒后由守护重试，原会话下一轮只交一份报告', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let refused = false
+    const received = []
+    const h = await harness({ place: (to, message) => {
+        if (to === MAIN || message.source.round !== 2) return
+        received.push({ to, id: message.id, text: message.text })
+        if (!refused) {
+            refused = true
+            return { status: 'unavailable', reason: '样本会话拒收' }
+        }
+    } })
+    t.after(h.dispose)
+    const task = await h.call('assistant_task_dispatch', { workspaceId: 'ws-1', title: '润色', instructions: '润色样本文档' })
+    const worker = h.agents.get(task.sessionId)
+    h.startTurn(task.sessionId)
+    worker.status = 'running'
+    t.mock.method(worker, 'cancel', () => {
+        worker.status = 'idle'
+        h.endTurn(task.sessionId, '润色到一半', 'cancelled')
+    })
+    await h.provided.assistantProjectTasks.pauseForMemory(task.taskId)
+    t.mock.timers.tick(500)
+    await new Promise(resolve => setImmediate(resolve))
+
+    const paused = await h.call('assistant_task_status', { taskId: task.taskId })
+    assert.equal(paused.state, 'paused')
+    assert.equal(paused.rounds[0].report, null)
+    assert.equal(paused.rounds[0].review, null)
+    assert.equal(h.toMain().length, 0)
+
+    const resume = () => h.provided.assistantProjectTasks.resumeForMemory(task.taskId, '请接着润色后半部分')
+    await resume()
+    t.mock.timers.tick(60_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(worker.inbox.length, 0, '任务自己的定时核对没有补投接续要求')
+    assert.equal(received.length, 1)
+    assert.equal(h.toMain().length, 0)
+    await resume()
+    await resume()
+    assert.equal(received.length, 2)
+    assert.deepEqual(received[1], received[0], '重试沿用原请求编号和内容')
+    assert.equal(worker.inbox.length, 1)
+    assert.equal(received[1].to, task.sessionId)
+    assert.match(received[1].text, /请接着润色后半部分/)
+
+    h.endTurn(task.sessionId, '样本文档润色完成')
+    t.mock.timers.tick(500)
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(5_000)
+    await new Promise(resolve => setImmediate(resolve))
+
+    const done = await h.call('assistant_task_status', { taskId: task.taskId, rounds: 'all' })
+    assert.equal(done.state, 'reported')
+    assert.equal(done.rounds[0].report, null)
+    assert.equal(done.rounds[0].review, null)
+    assert.equal(done.rounds[1].report.text, '样本文档润色完成')
+    await resume()
+    assert.equal(received.length, 2)
+    assert.equal(h.toMain().length, 1)
+    assert.match(h.toMain()[0].text, /第 2 轮已结束[\s\S]*样本文档润色完成/)
 })
 
 test('任务编号由发起会话与调用编号决定；任务会话可反查任务', () => {
@@ -536,6 +602,38 @@ test('回报：经核心放进中枢（不写回复去向，出口按中枢的�
     }
 })
 
+test('终态归档跳过可舍弃的参考通知，等待箱内或排空暂存中的静默作业结果', async t => {
+    const h = await harness()
+    t.after(h.dispose)
+    const task = await h.call('assistant_task_dispatch', { workspaceId: 'ws-1', title: '样本任务', instructions: '整理样本' })
+    await h.finishTurn(task.sessionId, '样本报告')
+    const accept = () => h.call('assistant_task_review', { taskId: task.taskId, decision: 'accept' }, h.main, 'sample-accept-job')
+    const { nextTurn, nextStep } = h.agents.get(task.sessionId).inbox
+    nextTurn.push({ source: { kind: 'working-directory' } })
+    nextStep.push({ source: { kind: 'user-approval' } }, { source: { kind: 'plan-mode', form: 'notice' } })
+    const job = { id: 'sample-job', source: { kind: 'tool-jobs', form: 'notice' } }
+    nextStep.push(job)
+
+    const queued = await accept()
+    assert.equal(queued.state, 'accepted')
+    assert.equal(queued.archive.status, 'deferred')
+    assert.equal(queued.archive.reason, 'pending-input')
+    assert.deepEqual(queued.archive.detail, { held: false, inbox: true })
+    assert.deepEqual(h.workspaceRegistry.archivedSessionIds, [])
+
+    nextStep.pop()
+    const held = t.mock.method(h.ctx.core.drain, 'hasPendingHeld', id => id === task.sessionId)
+    const stashed = await accept()
+    assert.equal(stashed.archive.status, 'deferred')
+    assert.equal(stashed.archive.reason, 'pending-input')
+    assert.deepEqual(stashed.archive.detail, { held: true, inbox: false })
+    assert.deepEqual(h.workspaceRegistry.archivedSessionIds, [])
+
+    held.mock.restore()
+    assert.equal((await accept()).archive.status, 'archived')
+    assert.deepEqual(h.workspaceRegistry.archivedSessionIds, [task.sessionId])
+})
+
 test('回报放不进中枢时报出来、记录停在没送达，重启核对时用同一个消息编号再交，只交一次', async (t) => {
     let refuse = true
     const h = await harness({ reconcileDelayMs: 1_000, place: to => (to === MAIN && refuse ? { status: 'unavailable', reason: '会话取不到' } : undefined) })
@@ -604,11 +702,114 @@ test('取消：中断进行中的一轮；只有中枢能派任务（任务会�
     await flushArchive()
     assert.equal(h.ctx.get.mock.calls.filter(item => item.arguments[0] === 'workspaceRegistry').length, 0)
     assert.deepEqual(h.reports, [])
-    assert.deepEqual(h.delivered.filter(item => item.to === 'hub'), [])
+    assert.deepEqual(h.delivered.filter(item => item.source.kind === 'galatea-task-archive'), [])
 })
 
 // 独立时钟用例：不产生新的 turn/end，也不用真的等两次复查。
 const flushArchive = () => new Promise(resolve => setImmediate(resolve))
+
+test('值班的项目工具只对配置的项目生效，执行时按任务真实项目复核', async t => {
+    const h = await harness({ config: { dutyProjects: ['ws-1'] } })
+    t.after(h.dispose)
+    const dutyId = 'sample-duty'
+    const duty = h.makeAgent(dutyId)
+    h.roles.set(dutyId, 'duty')
+    const actor = h.ctx.core.caller({ agent: duty })
+    const opener = () => h.segments.get('project-tasks').text({ sessionId: dutyId })
+    assert.match(await opener(), /值班项目编号：ws-1/)
+    assert.equal(h.toolMeta.get('assistant_project_create').allow(actor), false)
+    for (const tool of ['assistant_task_dispatch', 'assistant_task_review']) {
+        assert.equal(h.toolMeta.get(tool).allow(actor), true)
+    }
+    await assert.rejects(h.call('assistant_project_create', { name: '样本', directory: '.' }, duty), /只有中枢能注册项目/)
+    const { workspace } = await h.ctx.get('workspaceController').create({ path: resolve(tmpdir(), 'sample-outside-duty') })
+    const args = { workspaceId: workspace.workspaceId, title: '样本任务', instructions: '整理样本' }
+    await assert.rejects(h.call('assistant_task_dispatch', args, duty), /不在值班白名单内/)
+    assert.deepEqual([...h.records.keys()], [])
+
+    h.roles.set(dutyId, 'hub')
+    const outside = await h.call('assistant_task_dispatch', args, duty, 'dispatch-as-hub')
+    h.roles.set(dutyId, 'duty')
+    await assert.rejects(h.call('assistant_task_dispatch', { ...args, workspaceId: 'ws-1' }, duty, 'dispatch-as-hub'),
+        /不在值班白名单内/)
+    await assert.rejects(h.call('assistant_task_review', {
+        taskId: outside.taskId, decision: 'cancel', workspaceId: 'ws-1',
+    }, duty), /不在值班白名单内/)
+    assert.equal(h.records.get(outside.taskId).state, 'running')
+    assert.equal(h.agents.get(outside.sessionId).cancels, 0)
+    assert.equal((await h.call('assistant_task_status', { taskId: outside.taskId }, duty)).taskId, outside.taskId)
+
+    const taskArgs = { ...args, workspaceId: 'ws-1' }
+    const task = await h.call('assistant_task_dispatch', taskArgs, duty, 'dispatch-sample')
+    assert.equal((await h.call('assistant_task_dispatch', taskArgs, duty, 'dispatch-sample')).taskId, task.taskId)
+    assert.equal(h.records.size, 2)
+    const verdict = await h.call('assistant_task_review', { taskId: task.taskId, decision: 'cancel' }, duty)
+    assert.equal(verdict.state, 'canceled')
+    assert.equal(h.records.get(task.taskId).rounds[0].review.by, dutyId)
+
+    h.roles.delete(dutyId)
+    assert.equal(await opener(), '')
+    assert.equal(h.toolMeta.get('assistant_task_dispatch').allow(h.ctx.core.caller({ agent: duty })), false)
+    await assert.rejects(h.call('assistant_task_dispatch', taskArgs, duty), /只有中枢/)
+    await assert.rejects(h.call('assistant_task_review', { taskId: task.taskId, decision: 'cancel' }, duty), /只有中枢/)
+})
+
+test('值班未配置白名单时不提供项目写工具和开头段', async t => {
+    const h = await harness()
+    t.after(h.dispose)
+    assert.deepEqual(h.config.dutyProjects, [])
+    const duty = h.makeAgent('sample-duty')
+    h.roles.set('sample-duty', 'duty')
+    const actor = h.ctx.core.caller({ agent: duty })
+    assert.equal(await h.segments.get('project-tasks').text({ sessionId: 'sample-duty' }), '')
+    for (const [tool, args] of [
+        ['assistant_task_dispatch', { workspaceId: 'ws-1', title: '样本', instructions: '整理样本' }],
+        ['assistant_task_review', { taskId: 'sample-task', decision: 'cancel' }],
+    ]) {
+        assert.equal(h.toolMeta.get(tool).allow(actor), false)
+        await assert.rejects(h.call(tool, args, duty), /只有中枢/)
+    }
+})
+
+for (const enabled of [true, false]) {
+    test(`在途任务的回报和归档通知使用值班逻辑目标（值班${enabled ? '启用' : '关闭'}）`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] })
+        const h = await harness({ config: { dutyProjects: ['ws-1'] } })
+        t.after(h.dispose)
+        const dutyId = 'sample-duty'
+        const duty = h.makeAgent(dutyId)
+        h.roles.set(dutyId, 'duty')
+        // development_fake：模拟软关闭后仍保留存储角色，核心实际回退由框架用例验证。
+        t.mock.method(h.ctx.core.sessions, 'isStoredDuty', id => id === dutyId)
+        const deliver = h.ctx.core.deliver
+        const delivery = t.mock.method(h.ctx.core, 'deliver', (to, message) =>
+            deliver(to === 'duty' ? (h.roles.has(dutyId) ? dutyId : MAIN) : to, message))
+        const task = await h.call('assistant_task_dispatch', { workspaceId: 'ws-1', title: '样本', instructions: '整理样本' }, duty)
+        if (!enabled) h.roles.delete(dutyId)
+        h.endTurn(task.sessionId, '样本报告')
+        t.mock.timers.tick(500)
+        await flushArchive()
+        assert.equal(h.records.get(task.taskId).rounds[0].notice.state, 'delivered')
+
+        h.ctx.core.executors = { ...h.registry, activity: async () => ({ background: 1 }) }
+        const review = await h.call('assistant_task_review', { taskId: task.taskId, decision: 'accept' }, enabled ? duty : h.main)
+        assert.equal(review.state, 'accepted')
+        assert.equal(review.archive.reason, 'activity')
+        t.mock.timers.tick(30_000)
+        await flushArchive()
+        t.mock.timers.tick(270_000)
+        await flushArchive()
+        const key = `${task.taskId}-r1`
+        const calls = delivery.mock.calls.map(({ arguments: [target, message] }) => [target, message.key])
+        assert.deepEqual(calls.filter(([target]) => target === 'duty'), [
+            ['duty', key], ['duty', `${key}-accepted-archive`],
+        ])
+        const recipient = enabled ? duty : h.main
+        const other = enabled ? h.main : duty
+        assert.deepEqual(recipient.inbox.map(message => message.source.kind), [TASK_SOURCE, 'galatea-task-archive'])
+        assert.equal(other.inbox.length, 0)
+    })
+}
 
 test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查，同号重放不重排，仍不能归档只交中枢一条', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -616,7 +817,7 @@ test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查�
     const h = await harness({
         reconcileDelayMs: 10_000_000, // 本用例只走复查，启动迁移在下一用例单独验证。
         place: (to, { key }) => {
-            if (to !== 'hub') return
+            if (to !== MAIN || !key.endsWith('-archive')) return
             // development_fake：核心会按投递键合并同一条提醒。
             if (hubKeys.has(key)) return { status: 'duplicate' }
             hubKeys.add(key)
@@ -656,14 +857,15 @@ test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查�
     t.mock.timers.tick(1)
     await flushArchive()
     assert.deepEqual(h.workspaceRegistry.archivedSessionIds, [soon.sessionId])
-    assert.equal(h.delivered.filter(item => item.to === 'hub').length, 0)
+    const archiveNotices = () => h.toMain().filter(item => item.key.endsWith('-archive'))
+    assert.equal(archiveNotices().length, 0)
     assert.deepEqual(h.reports.map(({ kind, data }) => [kind, data.taskId]), [['project-tasks/archive-deferred', late.taskId]])
     t.mock.timers.tick(269_999)
     await flushArchive()
-    assert.equal(h.delivered.filter(item => item.to === 'hub').length, 0)
+    assert.equal(archiveNotices().length, 0)
     t.mock.timers.tick(1)
     await flushArchive()
-    const [notice, ...others] = h.delivered.filter(item => item.to === 'hub')
+    const [notice, ...others] = archiveNotices()
     assert.deepEqual(others, [])
     assert.equal(notice.key, `${late.taskId}-r1-canceled-archive`)
     assert.match(notice.text, new RegExp(`${late.taskId}.*仍未归档.*background.*工作树请看最后一轮回报`))
@@ -671,7 +873,7 @@ test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查�
     assert.equal(archiveCall.mock.calls.filter(item => item.arguments[0] === late.sessionId).length, 4, '两次同步尝试，两次复查')
 
     const accepted = await dispatch('返修样本')
-    const reminders = () => h.delivered.filter(item => item.to === 'hub' && item.key.startsWith(`${accepted.taskId}-`))
+    const reminders = () => archiveNotices().filter(item => item.key.startsWith(`${accepted.taskId}-`))
     const acceptedActivity = t.mock.method(h.ctx.core.executors, 'activity', async () => ({ background: 1 }))
     for (const round of [1, 2]) {
         h.endTurn(accepted.sessionId, `样本第 ${round} 轮回报`)
@@ -712,14 +914,14 @@ test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查�
         active = false
         t.mock.timers.tick(270_000)
         await flushArchive()
-        const notices = h.delivered.filter(item => item.to === 'hub' && item.key === `${task.taskId}-r1-canceled-archive`)
+        const notices = archiveNotices().filter(item => item.key === `${task.taskId}-r1-canceled-archive`)
         rechecks.push([when, check.mock.callCount(), notices.map(item => item.text.split('复查仍未归档：')[1])])
         check.mock.restore()
     }
     assert.deepEqual(rechecks, [
         ['首查', 1, []], ['末查', 1, []], ['故障', 1, ['归档失败（样本 Host 故障）。工作树请看最后一轮回报。']],
     ], 'missing 撤掉余下复查且不提醒；普通归档故障仍提醒')
-    const noticesBeforeUnload = h.delivered.filter(item => item.to === 'hub')
+    const noticesBeforeUnload = archiveNotices()
 
     // 一轮结束本身也能启动复查；等它送进 Host 后卸载，迟到的故障不报告。
     const unloading = await dispatch('样本丙')
@@ -749,7 +951,7 @@ test('验收与取消：没有新的轮末事件时按 30 秒、5 分钟复查�
     t.mock.timers.tick(270_000)
     await flushArchive()
     assert.equal(dyingCall.mock.callCount(), 1)
-    assert.deepEqual(h.delivered.filter(item => item.to === 'hub'), noticesBeforeUnload)
+    assert.deepEqual(archiveNotices(), noticesBeforeUnload)
 })
 
 // 独立启动用例：要控制登记表就绪时序、5 分钟宽限以及迁移与返修的串行顺序。
@@ -887,6 +1089,52 @@ test('启动迁移：等登记表和启动核对，重读返修后的状态，�
         assert.deepEqual(h.workspaceRegistry.archivedSessionIds, [done.sessionId])
         assert.deepEqual(h.delivered.filter(item => item.to === 'hub'), [])
     })
+})
+
+test('项目概述大小巡检沿用候选顺序和未归档长期会话，工作区不可读时保留文件状态', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'development_fake_project_size-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const h = await harness({
+        projectDir: dir,
+        projectSessions: [
+            { id: 'archived', label: '项目会话' }, { id: 'ordinary', title: '示例书·项目会话' },
+            { id: 'wrong-role', label: '项目会话' }, { id: 'migrated', label: '迁移' }, { id: 'migrated-extra', label: '迁移' }, { id: 'owner', label: '项目会话' },
+        ],
+        sizeLimits: { limits: { 'project.overview': 2 } },
+        config: { overviewFiles: ['first.md', 'second.md'] },
+    })
+    const sizes = h.ctx.core.sizeLimits
+    t.after(async () => {
+        await h.dispose()
+        assert.equal((await sizes.scan()).unreadableKeys.size, 0)
+    })
+    for (const id of ['archived', 'ordinary', 'migrated', 'migrated-extra', 'owner']) h.roles.set(id, 'worker')
+    h.workspaceRegistry.archivedSessionIds.push('archived')
+    const first = join(dir, 'first.md')
+    const second = join(dir, 'second.md')
+    await writeFile(second, '三字长')
+    const fallback = await sizes.scan()
+    assert.deepEqual(fallback.exceeded.map(({ path, ownerSessionId }) => [path, ownerSessionId]), [[second, 'owner']])
+    assert.equal(fallback.okKeys.size, 1)
+
+    await writeFile(first, '同样长')
+    h.workspaceRegistry.archivedSessionIds.push('owner')
+    const ambiguous = await sizes.scan()
+    assert.deepEqual(ambiguous.exceeded.map(({ path, ownerSessionId }) => [path, ownerSessionId]), [[first, null]])
+    h.workspaceRegistry.archivedSessionIds.push('migrated-extra')
+    const migratedFallback = await sizes.scan()
+    assert.deepEqual(migratedFallback.exceeded.map(({ path, ownerSessionId }) => [path, ownerSessionId]), [[first, 'migrated']])
+    h.workspaceRegistry.archivedSessionIds.push('migrated')
+    const preferred = await sizes.scan()
+    assert.deepEqual(preferred.exceeded.map(({ path, ownerSessionId }) => [path, ownerSessionId]), [[first, null]])
+    await rm(first)
+    await rm(second)
+    await rmdir(dir)
+    const unavailable = await sizes.scan()
+    assert.equal(unavailable.okKeys.size, 0)
+    assert.equal(unavailable.unreadableKeys.size, 2)
+    assert.equal(unavailable.unreadableKeys.has(preferred.exceeded[0].fileKey), true)
+    assert.equal(await sizes.statusOfUnseen(join(dir, 'previous.md'), unavailable), 'unreadable')
 })
 
 test('项目列表默认不带概述正文：只给文件名、更新时间与长度；overview: true 才给正文', async (t) => {

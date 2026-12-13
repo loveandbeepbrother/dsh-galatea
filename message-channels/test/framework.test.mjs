@@ -9,7 +9,7 @@ import { createMainTextIngress } from '../channel-ingress.js'
 import { originOf, pushEntryOf } from '../runtime.js'
 import { join } from 'node:path'
 import * as ExperienceModule from '../../framework/experience/index.js'
-import { hostRestoresClaims, createUserMessage, makeHarness, textReply, waitFor, withTimeout } from '../../framework/test/harness.mjs'
+import { hostRestoresClaims, createUserMessage, makeHarness, memoryPressure, textReply, waitFor, withTimeout } from '../../framework/test/harness.mjs'
 import * as ChannelsModule from '../index.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { fixture, bounded, until } from '../../framework/test/final-reply-matrix.mjs'
@@ -467,6 +467,99 @@ test('E05：真实准入 blocked 后渠道清忙碌，没有有效回复而非 s
     assert.equal(h.adapter.requests.length, 0)
 })
 
+test('内存守护接续项目会话，回复发回原群', { timeout: 60_000 }, async t => {
+    const oldHome = process.env.DSH_HOME
+    let channelFiber
+    let storageFiber
+    let interrupted
+    t.after(async () => {
+        interrupted?.release()
+        try {
+            await channelFiber?.dispose()
+            await storageFiber?.dispose()
+        } finally {
+            if (oldHome === undefined) delete process.env.DSH_HOME
+            else process.env.DSH_HOME = oldHome
+        }
+    })
+    const pressure = memoryPressure()
+    const h = await makeHarness(t, {
+        controller: true, coreDeps: pressure.deps,
+        coreConfig: { quietHours: { start: '00:00', end: '00:00' }, memoryGuard: { reportOnly: false } },
+    })
+    process.env.DSH_HOME = join(h.root, 'channel-home')
+    const records = new Map()
+    storageFiber = await h.ctx.plugin({
+        name: 'development_fake-resume-storage',
+        apply(ctx) {
+            ctx.provide('credentials', {
+                readRecord: async key => records.get(key),
+                modifyRecord: async (key, mutate) => { const value = await mutate(records.get(key)); records.set(key, value); return value },
+                deleteRecord: async key => records.delete(key),
+            })
+        },
+    })
+    const { sessionId: hubId } = await h.ctx.sessionController.create({ cwd: h.workDirectory })
+    const { sessionId: projectId } = await h.ctx.sessionController.create({ cwd: h.workDirectory })
+    const by = { kind: 'program', plugin: 'development_fake-resume' }
+    await h.ctx.core.sessions.setHub(hubId, { by })
+    await h.ctx.core.sessions.assign(projectId, 'worker', { label: '项目会话', by })
+    channelFiber = await h.ctx.plugin(ChannelsModule, { mergeWaitSeconds: 0, health: { checkMinutes: 0 }, quotaNotices: { sweepMinutes: 0 } })
+    const runtime = h.ctx.assistantChannels
+    const platform = 'development-fake'
+    const group = { groupId: '12345', groupName: '项目-远航' }
+    const groupPeer = `group:${group.groupId}`
+    const owner = 'owner-1'
+    const sends = []
+    let listener
+    runtime.registerPlatform({ id: platform, label: '测试渠道', platform: {
+        sends: ['text'],
+        canSend: () => true,
+        pair: async () => [{ platform, accountId: 'bot-1', senderId: owner, credential: { development_fake: true } }],
+        listen(options) {
+            listener = options
+            options.onReady()
+            return new Promise(resolve => {
+                if (options.signal.aborted) resolve()
+                else options.signal.addEventListener('abort', resolve, { once: true })
+            })
+        },
+        groupList: async () => [{ groupId: group.groupId, name: group.groupName }],
+        send: async ({ peerId, text }) => {
+            sends.push({ peerId, text })
+            return { kind: 'platform-accepted', platformMessageId: `sent-${sends.length}` }
+        },
+    } })
+    await runtime.beginPair(platform)
+    await until(() => runtime.status().channels.some(view => view.platform === platform && view.connected), '测试渠道已连接')
+    assert.equal((await runtime.bindGroup({ caller: hubId, group: group.groupId, sessionId: projectId, sessionTitle: '远航·项目会话' })).status, 'bound')
+
+    const receive = (messageId, kind, conversationId, text, extra = {}) => listener.onMessage({
+        kind, platform, accountId: 'bot-1', conversationId, senderId: owner, messageId, text, ...extra,
+    }, { messageId })
+    h.adapter.scripts.push(() => textReply('中枢私聊已接通'))
+    await receive('resume-hub-anchor', 'private', owner, '测试中枢私聊')
+    await until(() => sends.some(send => send.peerId === owner && send.text === '中枢私聊已接通'), '中枢私聊可发送')
+
+    interrupted = answerWhileWaiting(h, '第三章写到一半')
+    await receive('resume-group-anchor', 'group', groupPeer, '请继续写第三章', group)
+    await bounded(interrupted.entered, '项目会话开始生成')
+    const project = h.ctx.agents.get(projectId)
+    await pressure.tick()
+    interrupted.release()
+    await bounded(project.whenIdle(), '项目会话中止')
+    assert.equal((await h.turnEnds(projectId)).at(-1)?.data.reason.kind, 'aborted')
+
+    const before = sends.length
+    const reply = '第三章已接着写完'
+    h.adapter.scripts.push(() => textReply(reply))
+    await pressure.cool()
+    await until(async () => (await h.turnEnds(projectId)).at(-1)?.data.reason.kind === 'completed', '原项目会话完成接续轮')
+    await bounded(runtime.wake(), '渠道发送接续回复')
+    await until(() => sends.length > before, '观察到接续回复')
+    assert.deepEqual(sends.slice(before), [{ peerId: groupPeer, text: reply }])
+})
+
 test('中途发送的条目经历库收得下（真的经历库）：编号照旧，中枢读得到，角色、类别、对方照写', async (t) => {
     const h = await makeHarness(t, { controller: true })
     await h.createSession('main')
@@ -482,4 +575,106 @@ test('中途发送的条目经历库收得下（真的经历库）：编号照�
     assert.ok(found, JSON.stringify(read.entries))
     assert.match(JSON.stringify(found), /好，开始读。/)
     assert.match(JSON.stringify(found), /中途发给用户/)
+})
+
+test('自己的时间经 assistant_channel_send 走中枢私聊发送并向 reflection 记账', async t => {
+    const oldHome = process.env.DSH_HOME
+    let channelFiber, credFiber, refFiber
+    t.after(async () => {
+        try {
+            await channelFiber?.dispose()
+            await refFiber?.dispose()
+            await credFiber?.dispose()
+        } finally {
+            if (oldHome === undefined) delete process.env.DSH_HOME
+            else process.env.DSH_HOME = oldHome
+        }
+    })
+    const h = await makeHarness(t, { controller: true })
+    process.env.DSH_HOME = join(h.root, 'channel-home')
+    const records = new Map()
+    credFiber = await h.ctx.plugin({
+        name: 'development_fake-own-time-creds',
+        apply(ctx) {
+            ctx.provide('credentials', {
+                readRecord: async key => records.get(key),
+                modifyRecord: async (key, mutate) => { const value = await mutate(records.get(key)); records.set(key, value); return value },
+                deleteRecord: async key => records.delete(key),
+            })
+        },
+    })
+    let recorded = 0
+    refFiber = await h.ctx.plugin({
+        name: 'development_fake-reflection-recorder',
+        apply(ctx) {
+            ctx.provide('reflection', { recordOwnTimeSend: async () => { recorded += 1 } })
+        },
+    })
+    const { sessionId: hubId } = await h.ctx.sessionController.create({ cwd: h.workDirectory })
+    const { sessionId: ownId } = await h.ctx.sessionController.create({ cwd: h.workDirectory })
+    const by = { kind: 'program', plugin: 'test' }
+    await h.ctx.core.sessions.setHub(hubId, { by })
+    await h.ctx.core.sessions.assign(ownId, 'own-time', { by })
+    channelFiber = await h.ctx.plugin(ChannelsModule, { mergeWaitSeconds: 0, health: { checkMinutes: 0 }, quotaNotices: { sweepMinutes: 0 } })
+    const runtime = h.ctx.assistantChannels
+    const platform = 'development-fake'
+    const owner = 'owner-1'
+    const sends = []
+    let listener
+    let failSend = false
+    runtime.registerPlatform({ id: platform, label: '测试渠道', platform: {
+        sends: ['text'],
+        canSend: () => true,
+        pair: async () => [{ platform, accountId: 'bot-1', senderId: owner, credential: { development_fake: true } }],
+        listen(options) {
+            listener = options
+            options.onReady()
+            return new Promise(resolve => {
+                if (options.signal.aborted) resolve()
+                else options.signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+        },
+        send: async ({ peerId, text }) => {
+            if (failSend) throw Object.assign(new Error('模拟平台明确拒发'), { definitelyRejected: true, code: 'SEND_REJECTED' })
+            sends.push({ peerId, text })
+            return { kind: 'platform-accepted', platformMessageId: `sent-${sends.length}` }
+        },
+    } })
+    await runtime.beginPair(platform)
+    await until(() => runtime.status().channels.some(view => view.platform === platform && view.connected), '测试渠道已连接')
+    // 建立私聊锚点。
+    h.adapter.scripts.push(() => textReply('中枢私聊已接通'))
+    await listener.onMessage({ kind: 'private', platform, accountId: 'bot-1', conversationId: owner, senderId: owner, messageId: 'own-anchor', text: '在吗' }, { messageId: 'own-anchor' })
+    await until(() => sends.some(item => item.text === '中枢私聊已接通'), '私聊锚点已就绪')
+
+    // 确认自己的时间经真实 core.segments.open 拿到开场渠道说明，不带中枢专属标记。
+    const opened = await h.ctx.core.segments.open('own-conv-1', String(ownId))
+    const guidance = opened.find(item => item.name === 'galatea-channels-wait')?.text ?? ''
+    assert.match(guidance, /最终回复只留在 DSH 桌面/)
+    assert.match(guidance, /assistant_channel_send/)
+    assert.doesNotMatch(guidance, /再等等|不用发/)
+
+    // 经真实工具端点调用 assistant_channel_send，应发往主会话私聊并触发 recordOwnTimeSend。
+    const before = sends.length
+    const ep = await h.ctx.core.toolEndpoint.open(String(ownId))
+    const callSend = async (text) => {
+        const response = await fetch(ep.url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${ep.token}` },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_channel_send', arguments: { text } } }),
+        })
+        return JSON.parse(await response.text())
+    }
+    const ok = await callSend('刚画了张小涂鸦给你看')
+    assert.equal(ok.error, undefined)
+    assert.match(ok.result.content[0].text, /已发/)
+    assert.equal(sends.length, before + 1)
+    assert.equal(sends.at(-1).peerId, owner)
+    assert.equal(sends.at(-1).text, '刚画了张小涂鸦给你看')
+    assert.equal(recorded, 1)
+
+    // 发送全部失败（sent === 0 && unknown === 0）时不计入主动发送次数。
+    failSend = true
+    await callSend('这条会失败')
+    assert.equal(recorded, 1, '全失败不记账')
 })

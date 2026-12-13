@@ -239,11 +239,8 @@ public static partial class GalateaMemJobs {
     public static long CommitShortfall(long free, long limit, IEnumerable<Reservation> rows, long need) {
         return Math.Max(0, (limit + 4) / 5 + need + rows.Sum(row => Math.Max(0, row.declaredMB - (row.commitMB ?? 0))) - free);
     }
-    public static long PhysicalShortfall(long free, IEnumerable<Reservation> rows, long need) {
-        return Math.Max(0, 2000 + need + rows.Sum(row => row.declaredMB) - free);
-    }
-    public static Reservation StopCandidate(IEnumerable<Reservation> rows, bool commit, long deficit) {
-        Func<Reservation, long> reclaim = row => (commit ? row.commitMB : row.workingSetMB) ?? 0;
+    public static Reservation StopCandidate(IEnumerable<Reservation> rows, long deficit) {
+        Func<Reservation, long> reclaim = row => row.commitMB ?? 0;
         var choices = rows.ToArray();
         var sufficient = choices.Where(row => reclaim(row) >= deficit).OrderByDescending(row => row.admittedAt).ThenBy(row => row.id).FirstOrDefault();
         return sufficient ?? choices.OrderByDescending(reclaim).ThenByDescending(row => row.admittedAt).ThenBy(row => row.id).FirstOrDefault();
@@ -260,6 +257,10 @@ public static partial class GalateaMemJobs {
         physical = (long)(info.PhysicalAvailable.ToUInt64() * page / 1048576UL);
         return limit > 0;
     }
+    static bool MemoryReading(out long free, out long limit) {
+        long unusedPhysical;
+        return MemoryReading(out free, out limit, out unusedPhysical);
+    }
     static StopOrder ReconcileStop(string directory, List<Reservation> rows) {
         var order = ReadStop(directory);
         if (order != null && !rows.Any(row => row.id == order.id)) { File.Delete(StopPath(directory)); return null; }
@@ -268,19 +269,18 @@ public static partial class GalateaMemJobs {
     static void Admit(HeavyRequest request) {
         if (heavyClosing || (heavyDirectory != null && heavyDirectory != request.directory)) throw new InvalidOperationException("助手的账本根不一致或正在关闭");
         heavyDirectory = request.directory;
-        long earlyFree, earlyLimit, earlyPhysical;
-        if (!MemoryReading(out earlyFree, out earlyLimit, out earlyPhysical)) throw new InvalidOperationException("查不到系统内存，未启动重活");
+        long earlyFree, earlyLimit;
+        if (!MemoryReading(out earlyFree, out earlyLimit)) throw new InvalidOperationException("查不到系统内存，未启动重活");
         var rows = ReadRows(heavyDirectory);
         var order = ReconcileStop(heavyDirectory, rows);
         long need = request.mb ?? Estimate(History(heavyDirectory), request.name, request.defaultMB.Value);
-        long free, limit, physical;
-        if (!MemoryReading(out free, out limit, out physical)) throw new InvalidOperationException("查不到系统内存，未启动重活");
+        long free, limit;
+        if (!MemoryReading(out free, out limit)) throw new InvalidOperationException("查不到系统内存，未启动重活");
         // 整机采样夹住跨作业读取；任一端余量变少均不放宽这次结果。
         long commit = Math.Max(CommitShortfall(earlyFree, earlyLimit, rows, need), CommitShortfall(free, limit, rows, need));
-        long phys = PhysicalShortfall(Math.Min(earlyPhysical, physical), rows, need);
-        if (order != null || commit > 0 || phys > 0) {
+        if (order != null || commit > 0) {
             SendHeavy(new { @event = "heavy-reply", req = request.req, admitted = false, needMB = need,
-                commitShortMB = commit, physicalShortMB = phys, occupants = rows, stop = order });
+                commitShortMB = commit, occupants = rows, stop = order });
             return;
         }
         IntPtr handle = CreateJobObject(IntPtr.Zero, null);
@@ -380,15 +380,13 @@ public static partial class GalateaMemJobs {
         // 有停单时本轮只执行，不再发第二张。下一轮重新采样以后才作下一次决定。
         var rows = ReadRows(heavyDirectory);
         if (order != null) { ReconcileStop(heavyDirectory, rows); return; }
-        long free, limit, physical;
-        bool measured = MemoryReading(out free, out limit, out physical);
+        long free, limit;
+        bool measured = MemoryReading(out free, out limit);
         long commitGap = measured ? (long)Math.Ceiling(limit * 0.15 - free) : 1;
-        long physGap = measured ? 1536 - physical : 0;
-        if (commitGap <= 0 && physGap <= 0) return;
-        bool commit = commitGap > 0;
-        var target = StopCandidate(rows.Where(row => !row.unverified), commit, commit ? commitGap : physGap);
+        if (commitGap <= 0) return;
+        var target = StopCandidate(rows.Where(row => !row.unverified), commitGap);
         if (target == null) return;
-        string reason = !measured ? "运行中查不到系统内存" : commit ? "系统提交量超过 85%" : "可用物理内存低于 1536 MB";
+        string reason = measured ? "系统提交量超过 85%" : "运行中查不到系统内存";
         Publish(StopPath(heavyDirectory), new StopOrder { id = target.id, reason = reason });
         var local = HeavyJobs.Values.FirstOrDefault(job => job.Row.id == target.id);
         if (local != null) TerminateHeavy(local, reason);

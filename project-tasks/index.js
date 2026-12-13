@@ -9,9 +9,10 @@
  * @module @loveandbeepbrother/dsh-galatea-project-tasks
  */
 
+import { openStorageDomain, sqliteDomainPath } from '@loveandbeepbrother/dsh-galatea/storage'
 import { describeError } from '@loveandbeepbrother/dsh-galatea/executor'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, stat } from 'node:fs/promises'
+import { mkdir, opendir, readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
@@ -20,7 +21,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import {
-    TASK_SOURCE, noticeText, progressText, redirectText, requestText, reviseText, roundOutcome, roundResult,
+    TASK_SOURCE, noticeText, progressText, redirectText, requestText, resumeText, reviseText, roundOutcome, roundResult,
     sessionIdOf, taskIdOf, taskIdOfSession, turnOpen,
 } from './tasks.js'
 
@@ -43,12 +44,15 @@ const needsArchiveRecheck = result => ['activity', 'session-active', 'pending-in
  */
 const PLACED = Object.freeze(['delivered', 'duplicate', 'unknown', 'held'])
 
-const STATES = ['running', 'reported', 'accepted', 'canceled']
+const STATES = ['running', 'paused', 'reported', 'accepted', 'canceled']
+const memoryResumeCall = pausedRound => `memory-guard-${pausedRound}`
 
 const roundSchema = z.object({
     round: z.number().int().positive(),
     request: z.object({ id: z.string(), text: z.string() }).strict(),
     sentAt: z.number().nullable(),
+    pausedByMemoryAt: z.number().optional(),
+    resumeCallId: z.string().optional(),
     report: z.object({
         outcome: z.string(),
         replyKind: z.enum(['reply', 'silent', 'wait', 'withheld', 'open', 'unavailable']).optional(),
@@ -106,6 +110,8 @@ export const taskDomainSpec = defineDomain({
 })
 
 export const Config = Schema.object({
+    dutyProjects: Schema.array(Schema.string()).default([])
+        .description('值班会话可以派发和验收任务的项目编号（workspaceId）'),
     overviewFiles: Schema.array(Schema.string()).default(['项目概述.md'])
         .description('项目概述文件名，按顺序取第一个存在的；都不存在时任务会新建第一个'),
     overviewChars: Schema.natural().default(1500).description('项目列表中每份概述的字数上限'),
@@ -135,8 +141,13 @@ export const HUB_GUIDANCE = [
     '接受、返修或取消，并简要告诉用户。验收过的项目任务产出（文档、报告等）用 `present`（Claude Code 里是 `mcp__dsh__present`）交给用户。',
     '项目接着聊天群时，进度也会发到那个群，完整回报仍交给你。',
 ].join('')
+const DUTY_GUIDANCE = '用 `assistant_project_list` 核对项目编号。对白名单内的项目，用 `assistant_task_dispatch` 派任务；'
+    + '回报交回本会话后，用 `assistant_task_review` 接受、返修或取消。白名单外的项目和任务可以查看，需要操作时转交中枢。'
 /** 项目会话、任务会话的开头段落。 */
-export const WORKER_GUIDANCE = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回中枢验收。报告完整写在最后一段，不要写“见上”，过程里的发现要用的也写进去。交回时写明自己开过、还没收的工作树。'
+export const WORKER_GUIDANCE = '收到“【项目任务】”或“【返修要求】”时，你就是该项目里的执行者：照要求做完，这一轮最后的那段文字作为报告交回发起会话验收。'
+    + '报告完整写在最后一段，不要写“见上”；报告是给验收者做判断用的，先写结论，再写撑起结论的几步论证，每步给最关键的一处依据；不改变结论的细节不写，过程、全量数据和证据写进文件并在报告里给路径。'
+    + '要当判断依据的报告，执行方不是 GPT 的，交回前照《复核与探索模板》第五节“报告复核兼反审”派独立 GPT 复核兼反审，按意见改一轮再交，报告末尾附一句审核结论。'
+    + '交回时写明自己开过、还没收的工作树。'
 /** 后台思考醒来时的事实段里，本插件交的一行（框架的后台思考模板不写插件的事）。 */
 export const REFLECTION_FACT = '可以用 assistant_project_list、assistant_task_status 看各项目和任务'
 
@@ -172,6 +183,7 @@ function parseModel(value) {
 
 export function apply(ctx, config) {
     const pluginDefaultModel = config.defaultModel ?? ''
+    const dutyProjects = config.dutyProjects ?? []
     // 破坏性配置升级必须在登记服务、工具和监听之前拒绝，不能静默沿用旧白名单。
     if (Object.hasOwn(config, 'provider') || Object.hasOwn(config, 'models') || (pluginDefaultModel !== '' && !isModelItem(pluginDefaultModel))) {
         throw new TypeError('project-tasks 配置已变更：删除 provider、models，把 defaultModel 改成模型菜单里的 <provider>/<model>，例如 defaultModel: agent-sdk/opus。')
@@ -192,7 +204,7 @@ export function apply(ctx, config) {
     const preparingResources = new Set()
 
     const open = () => {
-        ready ??= ctx.storageDomain.open(taskDomainSpec).then((opened) => { domain = opened }).catch((error) => {
+        ready ??= openStorageDomain(ctx, taskDomainSpec, sqliteDomainPath(ctx, taskDomainSpec)).then((opened) => { domain = opened }).catch((error) => {
             ready = undefined
             throw error
         })
@@ -258,6 +270,7 @@ export function apply(ctx, config) {
     /** 任务状态的中文说法；交接引用的一行里给人看。 */
     const STATE_WORDS = Object.freeze({
         running: '进行中',
+        paused: '被内存守护暂停',
         reported: '已回报',
         accepted: '已验收',
         canceled: '已取消',
@@ -266,13 +279,14 @@ export function apply(ctx, config) {
     /** 最后一轮自己的阶段：已验收/已回报/已发出/还没发出。值短且稳定，供交接引用比对。 */
     function roundPhase(round) {
         if (round.review !== null) return round.review.decision
+        if (round.pausedByMemoryAt !== undefined) return 'paused'
         if (round.report !== null) return 'reported'
         return round.sentAt === null ? 'pending' : 'sent'
     }
 
-    /** 最后一轮的更新时间：验收、回报、发出里最近的一个；一个都没有就不给。 */
+    /** 最后一轮的更新时间：验收、暂停、回报、发出里最近的一个；一个都没有就不给。 */
     function roundAt(round) {
-        return round.review?.at ?? round.report?.at ?? round.sentAt ?? undefined
+        return round.review?.at ?? round.pausedByMemoryAt ?? round.report?.at ?? round.sentAt ?? undefined
     }
 
     /** 交接文档里 〔task:编号〕 的解析方：按编号读任务现状。 */
@@ -288,15 +302,26 @@ export function apply(ctx, config) {
         }
     }
 
-    /**
-     * 写操作的调用者只能是中枢本身。工具声明里的 `allow` 已经只给中枢，这里执行时再核一次。
-     * 子代理写工具由核心包装统一拒绝。
-     */
-    function callerOf(exec) {
+    const canRegisterProject = who => who?.kind === 'session' && who.role === 'hub'
+    const canManageTasks = who => who?.kind === 'session' && (who.role === 'hub'
+        || (who.role === 'duty' && dutyProjects.length > 0))
+
+    /** 工具执行时再核对调用方；子代理的写调用由核心包装统一拒绝。 */
+    function callerOf(exec, allow, message = '只有中枢或获授权的值班会话能派发、验收项目任务') {
         const who = ctx.core.caller(exec)
         if (who?.kind !== 'session') throw new TaskError('无法确定调用会话')
-        if (who.role !== 'hub') throw new TaskError('只有中枢能派发、验收项目任务')
-        return who.sessionId
+        if (!allow(who)) throw new TaskError(message)
+        return who
+    }
+
+    function requireTaskWorkspace(who, workspaceId) {
+        if (who.role === 'duty' && !dutyProjects.includes(workspaceId)) {
+            throw new TaskError(`项目 ${workspaceId} 不在值班白名单内，请转交中枢`)
+        }
+    }
+
+    function originTargetOf(originId) {
+        return ctx.core.sessions.isStoredDuty(originId) ? 'duty' : originId
     }
 
     function requireTask(taskId) {
@@ -398,9 +423,10 @@ export function apply(ctx, config) {
         return [...ids.filter(id => titles.get(id) === project), ...ids.filter(id => titles.get(id) !== project)]
     }
 
-    /** 这一轮发出时的说法：第 1 轮开始，改派后重新开始，验收后返修。 */
+    /** 这一轮发出时的说法：开始、接续、改派或验收后返修。 */
     function startEvent(task, round) {
         if (round.round === 1) return 'start'
+        if (round.resumeCallId !== undefined) return 'resume'
         const previous = task.rounds.find(item => item.round === round.round - 1)
         return previous?.review?.interrupted === true ? 'redirect' : 'revise'
     }
@@ -411,7 +437,7 @@ export function apply(ctx, config) {
      * 项目里没有哪个会话接着出口（项目本来就没接群）时不发，这不算没发出。
      */
     function noticeProgress(task, round, event, at) {
-        const kind = { start: 'start', revise: 'start', redirect: 'start', done: 'end', 'no-report': 'end', failed: 'end', accepted: 'accept', canceled: 'cancel' }[event]
+        const kind = { start: 'start', revise: 'start', redirect: 'start', resume: 'start', done: 'end', 'no-report': 'end', failed: 'end', accepted: 'accept', canceled: 'cancel' }[event]
         const job = (async () => {
             const sessionIds = await projectSessionsOf(task)
             if (!sessionIds.some(id => ctx.core.exits.servedBy(id).length > 0)) return
@@ -438,7 +464,7 @@ export function apply(ctx, config) {
      * 把最新一轮的请求交给任务会话；已经进入会话的不重发。改派后被中止的回合还没结束时先不发，
      * 等它的 turn/end 触发核对再发，免得新要求混进正在中止的回合；`force` 用于等不到结束时。
      */
-    async function sendRound(taskId, { force = false, backfill = false } = {}) {
+    async function sendRound(taskId, { force = false, backfill = false, memoryResume = false } = {}) {
         let task = readTask(taskId)
         if (task === undefined || task.state !== 'running') return
         const round = latest(task)
@@ -447,12 +473,14 @@ export function apply(ctx, config) {
             if (backfill) noticeProgress(task, round, startEvent(task, round), round.sentAt)
             return
         }
-        await taskAgent(task)
+        // 守护接续的请求由守护复核水位后投递。任务的定时核对只收它的报告。
+        if (!memoryResume && round.resumeCallId === memoryResumeCall(round.round - 1)) return
+        const agent = await taskAgent(task)
         void checkResources(task.sessionId)
         // 额度用完：委派先不发，留着，隔一会儿再看；恢复后照常发出。不能直接发进去等闸门恢复：
         // 那一轮会以额度错误结束，回报会被当成"没做成"交回去。额度按任务会话的执行方问（会话要先建好）。
         if (await quotaDeferred(task)) {
-            reconcileLater(taskId, config.quotaRetryMs)
+            if (!memoryResume) reconcileLater(taskId, config.quotaRetryMs)
             return
         }
         const events = await readEvents(task.sessionId)
@@ -466,10 +494,14 @@ export function apply(ctx, config) {
             speaker: SPEAKER,
             reply: { to: 'none' },
             link: task.taskId,
-        })
+        }, memoryResume ? { expectedAgent: agent } : undefined)
         // 部署前排空时核心先存着：还没交进去，不记发出、不往群里发"开始"；隔一会儿再核对，补交以后按同一个编号认出已交过。
         if (result.status === 'held') {
-            reconcileLater(taskId, config.quotaRetryMs)
+            if (!memoryResume) reconcileLater(taskId, config.quotaRetryMs)
+            return
+        }
+        if (memoryResume && result.status === 'unavailable') {
+            if (result.cause !== 'draining') return { status: 'rejected', reason: result.reason }
             return
         }
         if (!PLACED.includes(result.status)) throw new TaskError(`委派没有放进任务会话：${result.reason ?? result.status}`)
@@ -543,9 +575,9 @@ export function apply(ctx, config) {
             }))
             round = latest(task)
         }
-        // 经核心放进会话。回复去向不写：派任务的只有中枢，回报一律进中枢，出口按中枢的规则发（休息时段里攒着）。
+        // 回复出口由接收会话的规则决定。
         // 记录里 via 一律是 session、platform 为 null；旧记录里的 channel 当历史留着。
-        const result = await ctx.core.deliver(task.originId, {
+        const result = await ctx.core.deliver(originTargetOf(task.originId), {
             key,
             id: round.notice.messageId,
             text,
@@ -700,9 +732,9 @@ export function apply(ctx, config) {
         return result
     }
 
-    async function archiveHubNotice(key, text) {
-        const result = await ctx.core.deliver('hub', { key, text, source: { kind: ARCHIVE_SOURCE }, speaker: SPEAKER })
-        if (!PLACED.includes(result.status)) throw new TaskError(`归档报告没有交给中枢：${result.reason ?? result.status}`)
+    async function deliverArchiveNotice(target, key, text) {
+        const result = await ctx.core.deliver(target, { key, text, source: { kind: ARCHIVE_SOURCE }, speaker: SPEAKER })
+        if (!PLACED.includes(result.status)) throw new TaskError(`归档报告没有交给 ${target}：${result.reason ?? result.status}`)
     }
 
     function archiveWarning(error) {
@@ -730,7 +762,8 @@ export function apply(ctx, config) {
                     if (result?.status !== 'deferred' && result?.status !== 'failed') return
                     const task = readTask(taskId)
                     const decision = task.state === 'accepted' ? '验收' : '取消'
-                    await archiveHubNotice(`${taskId}-r${latest(task).round}-${task.state}-archive`, `任务 ${taskId} ${decision}后复查仍未归档：${archiveIssue(result)}。${WORKTREE_NOTE}`)
+                    await deliverArchiveNotice(originTargetOf(task.originId), `${taskId}-r${latest(task).round}-${task.state}-archive`,
+                        `任务 ${taskId} ${decision}后复查仍未归档：${archiveIssue(result)}。${WORKTREE_NOTE}`)
                 }).catch(archiveWarning)
             }, delay)
             handles.push(handle)
@@ -766,7 +799,7 @@ export function apply(ctx, config) {
         const { archived, skipped, failed, key } = migration
         if (archived === 0 && skipped.length === 0 && failed.length === 0) return
         const listIds = ids => ids.length > 0 ? `（${ids.join('、')}）` : ''
-        await archiveHubNotice(key,
+        await deliverArchiveNotice('hub', key,
             `项目任务会话归档核对：归档 ${archived} 个，因仍有活动、等待或待处理输入跳过 ${skipped.length} 个${listIds(skipped)}，失败 ${failed.length} 个${listIds(failed)}。${WORKTREE_NOTE}`)
     }
 
@@ -817,6 +850,50 @@ export function apply(ctx, config) {
      */
     const projectSessionIds = new Set()
     const isProjectSession = id => ctx.core.sessions.roleOf(id) === 'worker' && ctx.core.sessions.labelOf(id) === '项目会话'
+    const activeProjectSession = (workspace, archived) => (workspace?.sessionIds ?? []).map(String)
+        .find(id => !archived.has(id) && isProjectSession(id)) ?? null
+    const overviewOwnerSession = (workspace, archived) => {
+        const ids = (workspace?.sessionIds ?? []).map(String).filter(id => !archived.has(id))
+        const project = ids.find(isProjectSession)
+        if (project !== undefined) return project
+        const migrated = ids.filter(id => ctx.core.sessions.roleOf(id) === 'worker' && ctx.core.sessions.labelOf(id) === '迁移')
+        return migrated.length === 1 ? migrated[0] : null
+    }
+    async function scanProjectOverviews() {
+        const registry = ctx.get('workspaceRegistry')
+        const archived = new Set((registry?.archivedSessionIds ?? []).map(String))
+        const candidates = []
+        const unreadableRoots = []
+        for (const workspace of registry?.list() ?? []) {
+            const ownerSessionId = overviewOwnerSession(workspace, archived)
+            const ownerLabel = `${workspace.title}·项目会话`
+            let workspaceReadable = true
+            try {
+                await (await opendir(workspace.path)).close()
+            } catch {
+                workspaceReadable = false
+                unreadableRoots.push(workspace.path)
+            }
+            for (const file of config.overviewFiles) {
+                const path = join(workspace.path, file)
+                const candidate = { categoryId: 'project.overview', path, label: file, ownerSessionId, ownerLabel }
+                if (!workspaceReadable) {
+                    candidates.push({ ...candidate, status: 'unreadable' })
+                    continue
+                }
+                try {
+                    if ((await stat(path)).isFile()) {
+                        candidates.push(candidate)
+                        break
+                    }
+                    candidates.push({ ...candidate, status: 'unreadable' })
+                } catch (error) {
+                    candidates.push({ ...candidate, status: error?.code === 'ENOENT' ? 'missing' : 'unreadable' })
+                }
+            }
+        }
+        return { candidates, unreadableRoots }
+    }
     let projectSessionsScan
     function scanProjectSessions() {
         projectSessionsScan ??= (async () => {
@@ -870,16 +947,13 @@ export function apply(ctx, config) {
         const registry = ctx.get('workspaceRegistry')
         const workspace = typeof registry?.get === 'function' ? registry.get(workspaceId) : undefined
         const archived = new Set((registry?.archivedSessionIds ?? []).map(String))
-        const ids = (workspace?.sessionIds ?? []).map(String).filter(id => !archived.has(id))
         const name = `${projectTitle}·项目会话`
         const controller = sessionController()
-        if (ids.length > 0) {
-            const found = ids.find(isProjectSession)
-            if (found !== undefined) {
-                projectSessionIds.add(found)
-                void checkResources(found)
-                return { sessionId: found, created: false }
-            }
+        const found = activeProjectSession(workspace, archived)
+        if (found !== null) {
+            projectSessionIds.add(found)
+            void checkResources(found)
+            return { sessionId: found, created: false }
         }
         const { value } = await ctx.core.settings.resolveProject(workspaceId, 'project-tasks.model')
         const selection = value === null ? null : await validateModel(value)
@@ -913,7 +987,7 @@ export function apply(ctx, config) {
      * 两种情况都保证项目有一个长期的项目会话（早先登记、还没有项目会话的，这时补上）。
      */
     async function createProject(exec, args) {
-        callerOf(exec)
+        callerOf(exec, canRegisterProject, '只有中枢能注册项目')
         const title = String(args.name ?? '').trim()
         const directory = String(args.directory ?? '').trim()
         if (title === '' || directory === '') throw new TaskError('name 与 directory 不能为空')
@@ -950,7 +1024,8 @@ export function apply(ctx, config) {
     }
 
     async function dispatch(exec, args) {
-        const originId = callerOf(exec)
+        const who = callerOf(exec, canManageTasks)
+        const originId = who.sessionId
         const callId = String(exec.callId ?? '')
         if (callId === '') throw new TaskError('缺少工具调用编号')
         const title = String(args.title ?? '').trim()
@@ -959,11 +1034,17 @@ export function apply(ctx, config) {
         const deliverables = (args.deliverables ?? []).map(item => String(item).trim()).filter(item => item !== '')
         const taskId = taskIdOf(originId, callId)
         await serial(taskId, async () => {
-            if (readTask(taskId) !== undefined) return
+            const existing = readTask(taskId)
+            if (existing !== undefined) {
+                requireTaskWorkspace(who, existing.workspaceId)
+                return
+            }
             const workspace = service('workspaceRegistry').get(args.workspaceId)
             if (workspace === undefined) throw new TaskError(`没有项目 ${args.workspaceId}；用 assistant_project_list 查看已注册的项目`)
+            const workspaceId = String(workspace.id)
+            requireTaskWorkspace(who, workspaceId)
             // 任务会话尚未创建，只按项目解析；每次新派任务现取有效默认。
-            const { value: defaultModel } = await ctx.core.settings.resolveProject(String(workspace.id), 'project-tasks.model')
+            const { value: defaultModel } = await ctx.core.settings.resolveProject(workspaceId, 'project-tasks.model')
             const model = args.model ?? defaultModel
             const selection = model === null ? null : await validateModel(model)
             const modelReason = String(args.modelReason ?? '').trim()
@@ -973,7 +1054,7 @@ export function apply(ctx, config) {
                 taskId,
                 originId,
                 callId,
-                workspaceId: String(workspace.id),
+                workspaceId,
                 workspaceTitle: workspace.title,
                 directory: workspace.path,
                 overviewFile: overview?.file ?? config.overviewFiles[0],
@@ -1014,7 +1095,7 @@ export function apply(ctx, config) {
     }
 
     async function review(exec, args) {
-        const reviewer = callerOf(exec)
+        const who = callerOf(exec, canManageTasks)
         const callId = String(exec.callId ?? '')
         if (callId === '') throw new TaskError('缺少工具调用编号')
         const decision = args.decision
@@ -1024,12 +1105,13 @@ export function apply(ctx, config) {
         const taskId = requireTask(args.taskId).taskId
         return serial(taskId, async () => {
             const task = readTask(taskId)
+            requireTaskWorkspace(who, task.workspaceId)
             const round = latest(task)
-            if (task.rounds.some(item => item.review?.callId === callId)) {
+            if (task.rounds.some(item => item.review?.callId === callId || item.resumeCallId === callId)) {
                 const archive = round.review?.callId === callId ? await archiveAfterReview(taskId) : null
                 return { ...summaryOf(task), ...(archive && { archive }) }
             }
-            const verdict = { decision, feedback, by: reviewer, callId, at: now() }
+            const verdict = { decision, feedback, by: who.sessionId, callId, at: now() }
             if (decision === 'cancel') {
                 if (isTerminal(task)) throw new TaskError(`任务已${task.state === 'accepted' ? '接受' : '取消'}`)
                 ctx.agents.get(SessionId(task.sessionId))?.cancel({ kind: 'user' })
@@ -1040,7 +1122,11 @@ export function apply(ctx, config) {
             }
             // 进行中的一轮可以改派：中止它，新要求等它结束后发出。
             const redirect = decision === 'revise' && task.state === 'running'
-            if (task.state !== 'reported' && !redirect && !(decision === 'revise' && task.state === 'accepted')) {
+            const resume = decision === 'revise' && task.state === 'paused'
+            if (task.state === 'paused' && !resume) {
+                throw new TaskError('任务被内存守护暂停，请用 revise 接续，完成后再验收')
+            }
+            if (task.state !== 'reported' && !redirect && !resume && !(decision === 'revise' && task.state === 'accepted')) {
                 throw new TaskError(task.state === 'running'
                     ? '这一轮还没有结束，等回报后再接受；要改要求就用 revise 改派'
                     : `任务已${task.state === 'accepted' ? '接受' : '取消'}`)
@@ -1050,37 +1136,52 @@ export function apply(ctx, config) {
                 noticeProgress(accepted, latest(accepted), 'accepted', verdict.at)
                 return { ...summaryOf(accepted), archive: await archiveAfterReview(taskId) }
             }
-            if (task.state === 'accepted') {
-                const registry = service('workspaceRegistry')
-                if (isArchived(registry, task.sessionId)) {
-                    try {
-                        await registry.unarchiveSession(SessionId(task.sessionId))
-                    } catch (error) {
-                        throw new TaskError(`任务 ${taskId} 的会话取消归档失败：${describeError(error)}`)
-                    }
+            return summaryOf(await reviseRound(task, verdict))
+        })
+    }
+
+    /** 在任务自己的串行段内，为同一个会话开下一轮。 */
+    async function reviseRound(task, verdict, { memoryResume = false } = {}) {
+        const { taskId } = task
+        const round = latest(task)
+        const redirect = task.state === 'running'
+        const resume = task.state === 'paused'
+        if (task.state === 'accepted') {
+            const registry = service('workspaceRegistry')
+            if (isArchived(registry, task.sessionId)) {
+                try {
+                    await registry.unarchiveSession(SessionId(task.sessionId))
+                } catch (error) {
+                    throw new TaskError(`任务 ${taskId} 的会话取消归档失败：${describeError(error)}`)
                 }
             }
-            if (redirect && round.sentAt !== null) {
-                ctx.agents.get(SessionId(task.sessionId))?.cancel({ kind: 'user' })
-                reconcileLater(taskId, config.redirectWaitMs, { force: true })
-            }
-            const next = round.round + 1
-            const hasNotes = notesService() !== null
-            const text = redirect ? redirectText(task, next, feedback, hasNotes) : reviseText(task, next, feedback, hasNotes)
-            const message = messageOf(task, next, undefined, text)
-            const reviewed = withRound(task, { ...round, review: redirect ? { ...verdict, interrupted: true } : verdict })
-            await saveTask({
-                ...reviewed,
-                state: 'running',
-                rounds: [
-                    ...reviewed.rounds,
-                    { round: next, request: { id: String(message.id), text }, sentAt: null, report: null, notice: null, review: null },
-                ],
-            })
-            if (task.state === 'accepted') clearArchiveRecheck(taskId)
-            await sendRound(taskId)
-            return summaryOf(readTask(taskId))
+        }
+        if (redirect && round.sentAt !== null) {
+            ctx.agents.get(SessionId(task.sessionId))?.cancel({ kind: 'user' })
+        }
+        if (!memoryResume && (redirect || resume) && round.sentAt !== null) reconcileLater(taskId, config.redirectWaitMs, { force: true })
+        const next = round.round + 1
+        const hasNotes = notesService() !== null
+        const textForRound = resume ? resumeText : redirect ? redirectText : reviseText
+        const text = textForRound(task, next, verdict.feedback, hasNotes)
+        const message = messageOf(task, next, undefined, text)
+        const reviewed = resume ? task : withRound(task, { ...round, review: redirect ? { ...verdict, interrupted: true } : verdict })
+        await saveTask({
+            ...reviewed,
+            state: 'running',
+            rounds: [
+                ...reviewed.rounds,
+                {
+                    round: next,
+                    request: { id: String(message.id), text },
+                    sentAt: null, report: null, notice: null, review: null,
+                    ...(resume ? { resumeCallId: verdict.callId } : {}),
+                },
+            ],
         })
+        if (task.state === 'accepted') clearArchiveRecheck(taskId)
+        if (!memoryResume) await sendRound(taskId)
+        return readTask(taskId)
     }
 
     function summaryOf(task) {
@@ -1106,6 +1207,7 @@ export function apply(ctx, config) {
             round: round.round,
             request: round.round === 1 ? null : clip(round.request.text, 2000),
             sent: round.sentAt !== null,
+            ...(round.pausedByMemoryAt === undefined ? {} : { pausedByMemoryAt: round.pausedByMemoryAt }),
             report: round.report,
             noticeVia: round.notice?.via ?? null,
             noticeDelivered: round.notice?.state === 'delivered',
@@ -1173,6 +1275,75 @@ export function apply(ctx, config) {
         return found
     }
 
+    async function memoryCandidates() {
+        await open()
+        return allTasks().filter(task => task.state === 'running').map(({ taskId, sessionId }) => ({ taskId, sessionId }))
+    }
+
+    async function pauseForMemory(taskId) {
+        await open()
+        return serial(taskId, async () => {
+            const task = readTask(taskId)
+            if (task?.state !== 'running') return false
+            const sessionId = SessionId(task.sessionId)
+            const agent = ctx.agents.get(sessionId)
+            if (agent?.status !== 'running') return false
+            const round = latest(task)
+            if (round.sentAt === null) return false
+            // 先落盘再中止，回合结束触发的核对排在这个串行段后面。
+            await saveTask({ ...withRound(task, { ...round, pausedByMemoryAt: now() }), state: 'paused' })
+            if (ctx.agents.get(sessionId) !== agent || agent.status !== 'running') {
+                // 落盘期间可能已自然结束，还原任务，使原轮次照常交回报告。
+                await table().put(taskId, task)
+                return false
+            }
+            try {
+                agent.cancel({ kind: 'hook', reason: '内存守护' }, { keepInbox: true })
+            } catch (error) {
+                await table().put(taskId, task)
+                throw error
+            }
+            return { round: round.round }
+        })
+    }
+
+    /** 接上指定的内存暂停。守护重试和人工接续核对沿用任务记录里的请求编号。 */
+    async function resumeForMemory(taskId, text, pausedRound) {
+        if (typeof text !== 'string' || text.trim() === '') throw new TaskError('任务接续需要说明从哪里继续')
+        await open()
+        return serial(taskId, async () => {
+            let task = requireTask(taskId)
+            const pauseIndex = task.rounds.findLastIndex(round => round.pausedByMemoryAt !== undefined
+                && (pausedRound === undefined || round.round === pausedRound))
+            if (pauseIndex === -1) throw new TaskError(`任务 ${taskId} 没有被内存守护暂停`)
+            if (task.state === 'canceled') return { status: 'canceled' }
+            let round = task.rounds[pauseIndex + 1]
+            const callId = memoryResumeCall(task.rounds[pauseIndex].round)
+            if (task.state === 'paused' && round === undefined) {
+                task = await reviseRound(task, { feedback: text, callId }, { memoryResume: true })
+                round = latest(task)
+            } else if (round?.resumeCallId === undefined) {
+                throw new TaskError(`任务 ${taskId} 没有可核对的接续轮`)
+            }
+            if (round.sentAt === null) {
+                if (round !== latest(task)) return { status: 'superseded' }
+                if (round.resumeCallId === callId) {
+                    const rejected = await sendRound(taskId, { memoryResume: true })
+                    if (rejected !== undefined) return rejected
+                    round = latest(readTask(taskId))
+                }
+            }
+            return round.sentAt === null ? { status: 'deferred' } : { status: 'sent', messageId: round.request.id }
+        })
+    }
+
+    async function memoryResumeExit(taskId, requestId) {
+        await open()
+        const task = requireTask(taskId)
+        if (isTerminal(task)) return task.state
+        if (latest(task).request.id !== requestId) return 'superseded'
+    }
+
     /* ------------------------------ 注册 ------------------------------ */
 
     const output = {
@@ -1185,10 +1356,12 @@ export function apply(ctx, config) {
         return json(await body(args ?? {}, exec))
     }
 
-    // 工具经核心注册：读的 3 个谁都能用（外部调用方也给）；写的 3 个只给中枢。
+    // 读工具也给外部调用方；写工具按项目操作分配权限。
     const core = ctx.core
     const READ = { effect: 'read' }
-    const WRITE = { effect: 'write', allow: who => who?.kind === 'session' && who.role === 'hub' }
+    const REGISTER_PROJECT = { effect: 'write', allow: canRegisterProject }
+    const MANAGE_TASKS = { effect: 'write', allow: canManageTasks }
+    ctx.effect(() => core.sizeLimits.registerScanner('project-overview', scanProjectOverviews), 'project-tasks-framework: overview sizes')
     ctx.effect(() => core.declareSource(TASK_SOURCE, { intent: 'prompt', annotate: false, speaker: SPEAKER }), 'project-tasks-framework: task source')
     ctx.effect(() => core.declareSource(ARCHIVE_SOURCE, { intent: 'prompt', annotate: true, speaker: SPEAKER }), 'project-tasks-framework: archive source')
     // 怎么派、怎么做任务，由本插件经会话开头段落交代（执行方的系统提示里不写）：装了才出现。
@@ -1200,6 +1373,9 @@ export function apply(ctx, config) {
         text: async ({ sessionId }) => {
             const role = core.sessions.roleOf(String(sessionId))
             if (role === 'hub') return HUB_GUIDANCE
+            if (role === 'duty' && dutyProjects.length > 0) {
+                return `${DUTY_GUIDANCE}\n值班项目编号：${dutyProjects.join('、')}。`
+            }
             if (role !== 'worker') return ''
             const guidance = notesService() === null ? WORKER_GUIDANCE
                 : `${WORKER_GUIDANCE}\n项目的待办、进度、等用户定的事记在本项目的便签本里（assistant_note_write，不用填 book）；项目概述只写项目是什么、文件在哪、怎么跑、决定记录在哪。`
@@ -1368,7 +1544,7 @@ export function apply(ctx, config) {
         },
         output,
         execute: run((args, exec) => createProject(exec, args)),
-    }), WRITE)
+    }), REGISTER_PROJECT)
     core.tool(defineTool({
         name: 'assistant_task_dispatch',
         description: 'Dispatch a task to a project. A new session is created inside that project and works on it in the project directory; when its turn ends, its final reply comes back to the calling session as a 【项目任务回报】 for review with assistant_task_review. Retrying the same tool call does not dispatch twice. Avoid running two tasks that edit the same files of one project at the same time.',
@@ -1382,12 +1558,12 @@ export function apply(ctx, config) {
         },
         output,
         execute: run((args, exec) => dispatch(exec, args)),
-    }), WRITE)
+    }), MANAGE_TASKS)
     core.tool(defineTool({
         name: 'assistant_task_status',
         description: 'Read project tasks. With taskId: one task (instructions, deliverables, the latest round with its complete report and review, and one line per earlier round with round number, state and the first 80 characters of the report); pass round: <number> for that round in full, or rounds: "all" for every round in full. '
-            + 'Without taskId: the list of tasks, newest first; optional filters workspaceId and state (running, reported, accepted, canceled). '
-            + '"reported" means the latest round has ended and awaits review.',
+            + 'Without taskId: the list of tasks, newest first; optional filters workspaceId and state (running, paused, reported, accepted, canceled). '
+            + '"paused" means the memory guard paused the task. "reported" means the latest round has ended and awaits review.',
         parameters: {
             taskId: { type: 'string', description: 'Task id; omit to list.' },
             round: { type: 'integer', description: 'With taskId: return this round in full.' },
@@ -1408,7 +1584,7 @@ export function apply(ctx, config) {
     }), READ)
     core.tool(defineTool({
         name: 'assistant_task_review',
-        description: 'Review a project task. After its report arrives: "accept" closes it; "revise" sends feedback back into the same task session for another round (also allowed after accept). While a round is still running, "revise" redirects it: the round is interrupted and the feedback becomes the next round, so use it as soon as the user changes the requirements instead of waiting for the report. "cancel" stops the task and interrupts a running round. Accept and cancel return the task session\'s archive result; active work, pending waits or queued inputs can defer archiving. Revising an accepted task unarchives its session first if needed. The executor\'s report and this review are stored separately.',
+        description: 'Review a project task. After its report arrives: "accept" closes it; "revise" sends feedback back into the same task session for another round (also allowed after accept). While a round is still running, "revise" redirects it: the round is interrupted and the feedback becomes the next round, so use it as soon as the user changes the requirements instead of waiting for the report. Use "revise" to resume a memory-paused task in its original session. "cancel" stops the task and interrupts a running round. Accept and cancel return the task session\'s archive result; active work, pending waits or queued inputs can defer archiving. Revising an accepted task unarchives its session first if needed. The executor\'s report and this review are stored separately.',
         parameters: {
             taskId: { type: 'string', required: true, description: 'Task id.' },
             decision: { type: 'string', required: true, description: '"accept", "revise" or "cancel".' },
@@ -1416,7 +1592,7 @@ export function apply(ctx, config) {
         },
         output,
         execute: run((args, exec) => review(exec, args)),
-    }), WRITE)
+    }), MANAGE_TASKS)
 
     ctx.effect(() => {
         // 任务会话一轮结束时收取报告；稍候再读，确保该回合的事件已经可见，读不到时再补一次。
@@ -1462,5 +1638,5 @@ export function apply(ctx, config) {
         }
     }, 'project-tasks-framework')
 
-    ctx.provide('assistantProjectTasks', { running: runningTasks })
+    ctx.provide('assistantProjectTasks', { running: runningTasks, memoryCandidates, pauseForMemory, resumeForMemory, memoryResumeExit })
 }

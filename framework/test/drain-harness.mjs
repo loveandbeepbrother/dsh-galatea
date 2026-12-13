@@ -29,7 +29,7 @@ function makeTableOf() {
 }
 
 /** 搭一套 drain：可控 now、deliver、假定时器（只记下回调，不真等）和异常收集。 */
-function makeDrain({ deliver, now, retryStash, resolveTarget, canReplayOnStartup, table: sharedTable } = {}) {
+function makeDrain({ deliver, now, retryStash, resolveTarget, table: sharedTable, startupStatus, dependenciesOf, reportStartupStall } = {}) {
     const reports = []
     const timers = []
     const table = sharedTable ?? makeTableOf()
@@ -41,7 +41,9 @@ function makeDrain({ deliver, now, retryStash, resolveTarget, canReplayOnStartup
         now: now ?? (() => 0),
         retryStash,
         resolveTarget,
-        canReplayOnStartup,
+        startupStatus,
+        dependenciesOf,
+        reportStartupStall,
         timers: {
             set: (fn, ms) => {
                 const timer = { fn, ms, unref() { this.unrefed = true } }
@@ -54,6 +56,28 @@ function makeDrain({ deliver, now, retryStash, resolveTarget, canReplayOnStartup
     return { drain, reports, timers, table }
 }
 
+function startupClock(at = 0) {
+    const pending = new Set()
+    return {
+        now: () => at,
+        timers: {
+            set(fn, delay) {
+                const timer = { fn, at: at + delay }
+                pending.add(timer)
+                return timer
+            },
+            clear: timer => pending.delete(timer),
+        },
+        async advance(duration) {
+            at += duration
+            for (const timer of [...pending].sort((a, b) => a.at - b.at)) {
+                if (timer.at <= at && pending.delete(timer)) timer.fn()
+            }
+            await settle()
+        },
+    }
+}
+
 /** 让到点自动解除触发的那次补交跑完（全程是微任务，setImmediate 前会先清空微任务队列）。 */
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
@@ -64,4 +88,4 @@ async function seedHeld(table, to, message, { nextAt = 0, attempts = 0 } = {}) {
     return id
 }
 
-export { makeTableOf, makeDrain, settle, seedHeld }
+export { makeTableOf, makeDrain, settle, seedHeld, startupClock }

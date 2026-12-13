@@ -1,6 +1,6 @@
 {
     "name": "@loveandbeepbrother/dsh-galatea-channels",
-    "version": "0.1.0-preview.5",
+    "version": "0.1.0-preview.6",
     "description": "Galatea message channels: talk to your assistant from QQ (official bot) and WeChat; other chat apps plug in as platforms through registerPlatform. Replies follow the framework's routing, quiet hours hold non-urgent messages. 经 QQ、微信和助手说话，别的聊天软件可以接进来。",
     "keywords": [
         "dsh-plugin",
@@ -36,6 +36,7 @@
         "channel-ingress.js",
         "routes.js",
         "runtime.js",
+        "storage-spec.js",
         "replies.js",
         "media.js",
         "compose.js",
@@ -105,7 +106,7 @@
         "react": "^18.3.1"
     },
     "peerDependencies": {
-        "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.5 <0.2.0",
+        "@loveandbeepbrother/dsh-galatea": ">=0.1.0-preview.6 <0.2.0",
         "@deepseek-ai/cordis": ">=4.0.5",
         "@deepseek-ai/dsh-api-session-controller": ">=0.2.2-rc.5 <0.3.0-0",
         "@deepseek-ai/dsh-credentials": ">=0.2.2-rc.5 <0.3.0-0",

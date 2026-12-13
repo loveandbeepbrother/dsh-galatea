@@ -11,11 +11,8 @@
  * @module @loveandbeepbrother/dsh-galatea/context/recent
  */
 
-import { pluginRecordOf } from '@deepseek-ai/dsh-session'
 import { withoutAnnotation } from '../core/classify.js'
 
-/** 边界的插件记录。 */
-export const BOUNDARY_RECORD = 'plugin:mind-framework/boundary'
 export const RECENT_LEAD ='（以下是交接之前最近几轮对话的原文记录，不是用户这次说的话，不用回应；用来接上语气和细节。）'
 export const RECENT_CUT = '（更早的部分超过上限，截掉了；需要时去经历库查。）'
 export const RECENT_SENDS_UNREAD = '（中途发到手机的话这次没读到，没写出来不等于没发过；需要时去经历库查。）'
@@ -52,14 +49,14 @@ export function byArrival(events) {
  * @param options.turns - 带几轮；0 不带。
  * @param options.chars - 上限（字）；0 不带。
  * @param options.before - 这些消息编号（这一轮要交的输入）和它们之后的不算。
- * @param options.handoffDocument - 这份交接文档的边界落下之后的记录不算：那是交接之后的事，由别的路径交。
+ * @param options.handoffCompactionId - 最近一次交接的压缩编号，近况在其成功结束事件处截止。
  * @param options.sends - 中途发到用户手上的话 `[{ at, text }]`，按时间并进所属的一轮；上面两条截止点之后的不算。
  * @param options.resolve - 必填的核心消息作者解释函数 `(message) => { speaker }`。
  * @param options.replyOf - 必填的同步函数 `(turn) => Reply`，查询核心预读的回复结果。
  * @param options.sendsUnread - 有中途发送没读到：写明一句，免得下一段对话把没写出来当成没发过。
  * @returns 要带的一段文字；没有可带的时为空串。
  */
-export function recentTurnsText(events, { turns, chars, before = [], handoffDocument, sends = [], sendsUnread = false, replyOf, resolve } = {}) {
+export function recentTurnsText(events, { turns, chars, before = [], handoffCompactionId = null, sends = [], sendsUnread = false, replyOf, resolve } = {}) {
     if (typeof replyOf !== 'function') throw new TypeError('recentTurnsText 需要同步的 replyOf(turn) 函数')
     if (typeof resolve !== 'function') throw new TypeError('recentTurnsText 需要 resolve(message) 函数')
     if (!(turns > 0) || !(chars > 0)) return ''
@@ -79,12 +76,10 @@ export function recentTurnsText(events, { turns, chars, before = [], handoffDocu
     let stopped = false
     for (const event of byArrival(events)) {
         if (Number.isFinite(timeOf(event))) takeSendsBefore(timeOf(event))
-        if (handoffDocument !== undefined) {
-            const record = pluginRecordOf(event)
-            if (record?.type === BOUNDARY_RECORD && record.data?.kind === 'handoff' && record.data?.document === handoffDocument) {
-                stopped = true
-                break
-            }
+        if (handoffCompactionId !== null && event?.type === 'compaction/end'
+            && event.data?.error === undefined && event.data?.compactionId === handoffCompactionId) {
+            stopped = true
+            break
         }
         if (event?.type === 'user/message') {
             if (stop.has(String(event.data?.id))) {

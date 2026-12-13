@@ -9,9 +9,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import * as RetryModule from '@deepseek-ai/dsh-llm-retry'
@@ -19,7 +21,7 @@ import * as RetryModule from '@deepseek-ai/dsh-llm-retry'
 import { wire, inject } from '../index.js'
 import * as ContextModule from '../../framework/context/index.js'
 import { AGY_MODELS, Config } from '../config.js'
-import { agyModel } from '../adapter.js'
+import { agyModel, TIMEOUT_RESUME_SOURCE } from '../adapter.js'
 import { COMPACT_REPLY, OPENING_LEAD } from '../prompt.js'
 import { cliDomainSpec } from '../store.js'
 import { REASK_PROMPT } from '@loveandbeepbrother/dsh-galatea/executor'
@@ -99,8 +101,8 @@ async function allText(dir) {
  * @param options.overrides - 换给 `wire` 的（默认换掉 jobs、verify、apiKey、startupDelayMs）。
  * @param options.before - 装执行方之前做的事（预先写存储）。
  */
-async function setup(t, { config = {}, overrides = {}, before } = {}) {
-    const h = await makeHarness(t)
+async function setup(t, { config = {}, overrides = {}, before, controller = false } = {}) {
+    const h = await makeHarness(t, { controller })
     const upstream = await startUpstream(t)
     const dir = join(h.root, 'fake')
     await mkdir(dir, { recursive: true })
@@ -181,14 +183,15 @@ async function setup(t, { config = {}, overrides = {}, before } = {}) {
          * 发一条用户消息、按剧情跑完一轮（等到这一轮结束）。
          * @returns `{ log, events }`：假 agy 这一轮的日志（这一轮起了几次进程就有几份 start），会话的全部事件。
          */
-        async turn(handle, text, scenario, source = { kind: 'user' }) {
+        async turn(handle, input, scenario, source = { kind: 'user' }) {
             const id = String(handle.agent.session.id)
             counter += 1
             const files = { scenario: join(dir, `scenario-${counter}.json`), log: join(dir, `log-${counter}.jsonl`) }
             await writeFile(files.scenario, JSON.stringify(scenario))
             current.set(id, files)
             const before = (await h.turnEnds(id)).length
-            handle.agent.followup(createUserMessage({ content: [{ type: 'text', text }], source }))
+            const content = typeof input === 'string' ? [{ type: 'text', text: input }] : input
+            handle.agent.followup(createUserMessage({ content, source }))
             try {
                 await waitFor(async () => (await h.turnEnds(id)).length > before, `${id} 第 ${counter} 轮结束`, 400)
             } catch (error) {
@@ -281,6 +284,303 @@ function assertHookTurnsSettled(flow, sessionId, expectedCount) {
 }
 
 const ok = (overrides = {}) => ({ conversationId: 'conv-a', steps: [], ...overrides })
+
+test('CLI 无进展截断后等失败轮退出再续接，第三次仅报熔断，本人或中枢输入复位', async t => {
+    const conversation = 'development-fake-timeout'
+    const attempts = []
+    let now = Date.now()
+    const jobs = {
+        close() {},
+        end: async () => false,
+        prepare: async () => ({ args }) => {
+            const child = new EventEmitter()
+            child.stdin = new PassThrough()
+            child.stdout = new PassThrough()
+            const emit = value => child.stdout.write(`${JSON.stringify(value)}\n`)
+            const finish = code => { child.stdout.end(); child.emit('close', code, null) }
+            child.kill = () => finish(null)
+            const attempt = { args, succeed: () => {
+                emit({ event: 'step_update', step_update: { conversation_id: conversation, step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: '继续完成。' } })
+                emit({ event: 'result', result: { conversation_id: conversation, status: 'SUCCESS' } })
+                finish(0)
+            } }
+            child.stdin.on('data', chunk => { attempt.prompt = JSON.parse(chunk).message.content })
+            child.stdin.on('finish', () => emit({ event: 'init', conversation_id: conversation }))
+            attempts.push(attempt)
+            return child
+        },
+    }
+    const flow = await setup(t, { overrides: { jobs, now: () => now } })
+    const id = 'cli-timeout-hub'
+    const handle = await flow.session(id)
+    const { core, llm } = flow.h.ctx
+    await core.sessions.setHub(id, { by: { kind: 'program', plugin: 'test' } })
+    const adapter = llm.adapters.get('cli-agy').adapter
+    assert.equal(adapter.config.idleMinutes, 30)
+    assert.equal(adapter.config.turnMinutes, 480)
+    assert.equal(adapter.config.maxTimeoutResumes, 3)
+    // 只加速测试进程的无进展检查，Host 仍运行真实轮驱动和投递。
+    adapter.config = { ...adapter.config, idleMinutes: 0.001 }
+    const idleGates = []
+    adapter.deps.agentOf = () => ({ whenIdle: () => {
+        let release
+        const gate = new Promise(resolve => { release = resolve })
+        idleGates.push(release)
+        return handle.agent.whenIdle().then(() => gate)
+    } })
+    const deliveries = []
+    const deliver = adapter.deps.deliver
+    adapter.deps.deliver = async (...args) => {
+        deliveries.push(args)
+        return await deliver(...args)
+    }
+    const binding = () => adapter.deps.store.binding(id)
+    const start = text => handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text }], source: { kind: 'user', principal: { kind: 'owner' } },
+    }))
+    const started = count => waitFor(() => attempts.length === count && binding()?.runningSince === now, `CLI 第 ${count} 次启动`)
+
+    start('从当前断点继续')
+    for (let count = 1; count <= 3; count++) {
+        await started(count)
+        if (count === 1) {
+            const { hookToken } = adapter.activeSteer.get(id)
+            const { handle: run } = adapter.running.get(id)
+            const touch = run.touch
+            const progress = []
+            run.touch = at => { progress.push(at); touch(at) }
+            now += 55
+            await adapter.hookEvent(hookToken, { event: 'PreInvocation', input: { conversationId: conversation } })
+            assert.deepEqual(progress, [now])
+            assert.equal(adapter.activity(id).lastOutputAt, now)
+            const ackId = 'development-fake-steer-ack'
+            adapter.pendingAcks.set(ackId, { hookToken, sessionId: id, messageIds: [] })
+            now += 20
+            adapter.ackSteer('development-fake-stale-token', ackId)
+            assert.equal(progress.length, 1)
+            adapter.ackSteer(hookToken, ackId)
+            assert.deepEqual(progress, [now - 20, now])
+            assert.equal(adapter.activity(id).lastOutputAt, now)
+        } else {
+            assert.ok(attempts.at(-1).args.includes('--conversation'))
+            assert.match(attempts.at(-1).prompt, new RegExp(`第 ${count - 1}/2 次自动续跑`))
+        }
+        now += 1000
+        await waitFor(async () => (await flow.h.turnEnds(id)).length === count, `第 ${count} 次无进展截断`)
+        assert.equal(binding().consecutiveTimeouts, count)
+        assert.equal(binding().conversationId, conversation)
+        if (count < 3) {
+            await waitFor(() => idleGates.length === count, '等失败轮退出')
+            assert.equal(deliveries.length, count - 1)
+            idleGates.at(-1)()
+        }
+    }
+    const open = flow.reports.filter(entry => entry.kind === 'cli/timeout-circuit-open' && !entry.data.resolved)
+    assert.equal(open.length, 1)
+    assert.equal(open[0].data.count, 3)
+    assert.equal(open[0].data.persistent, true)
+    assert.match(open[0].data.reason, /无进展/)
+    assert.equal(deliveries.length, 2)
+    assert.equal(idleGates.length, 2)
+    for (const [sessionId, payload] of deliveries) {
+        assert.equal(sessionId, id)
+        assert.equal(payload.source.kind, TIMEOUT_RESUME_SOURCE)
+        assert.equal(payload.wake, 'now')
+    }
+    assert.notEqual(deliveries[0][1].key, deliveries[1][1].key)
+
+    start('本人核对过了，现在接着处理')
+    await started(4)
+    assert.equal(binding().consecutiveTimeouts, 0)
+    assert.ok(flow.reports.some(entry => entry.kind === 'cli/timeout-circuit-open' && entry.data.resolved))
+    attempts.at(-1).succeed()
+    await waitFor(async () => (await flow.h.turnEnds(id)).length === 4, '人工恢复完成')
+
+    await adapter.writeBinding(id, binding(), { consecutiveTimeouts: 1 })
+    start('正常完成一轮后也清零')
+    await started(5)
+    assert.equal(binding().consecutiveTimeouts, 1)
+    attempts.at(-1).succeed()
+    await waitFor(async () => (await flow.h.turnEnds(id)).length === 5, '正常轮完成')
+    assert.equal(binding().consecutiveTimeouts, 0)
+    assert.equal(flow.reports.filter(entry => entry.kind === 'cli/timeout-circuit-open' && entry.data.resolved).length, 2)
+
+    const hubId = 'cli-timeout-new-hub'
+    await flow.session(hubId)
+    const by = { kind: 'program', plugin: 'test' }
+    await core.sessions.setHub(hubId, { by })
+    await core.sessions.assign(id, 'worker', { by })
+    await adapter.writeBinding(id, binding(), { consecutiveTimeouts: 3 })
+    handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: '中枢确认，从断点继续' }],
+        source: { kind: 'agent-message', senderSessionId: hubId, intent: 'prompt' },
+    }))
+    await started(6)
+    assert.equal(binding().consecutiveTimeouts, 0)
+    assert.equal(flow.reports.filter(entry => entry.kind === 'cli/timeout-circuit-open' && entry.data.resolved).length, 3)
+    attempts.at(-1).succeed()
+    await waitFor(async () => (await flow.h.turnEnds(id)).length === 6, '中枢恢复完成')
+
+    adapter.deps.deliver = async () => ({ status: 'unavailable', reason: 'development-fake-unavailable' })
+    start('续跑投递不可用')
+    await started(7)
+    now += 1000
+    await waitFor(() => idleGates.length === 3, '等投递失败测试轮退出')
+    idleGates.at(-1)()
+    await waitFor(() => flow.reports.some(entry => entry.kind === 'cli/timeout-resume-failed' && entry.data.reason === 'development-fake-unavailable'), '续跑投递失败上报')
+    assert.equal(binding().consecutiveTimeouts, 1)
+
+    await core.sessions.assign(id, 'external', { by })
+    start('外部会话超时保持原计数')
+    await started(8)
+    now += 1000
+    await waitFor(async () => (await flow.h.turnEnds(id)).length === 8, '外部会话超时')
+    assert.equal(binding().consecutiveTimeouts, 1)
+
+    await core.sessions.assign(id, 'worker', { by })
+    start('由用户停止')
+    await started(9)
+    handle.agent.cancel({ kind: 'user' })
+    await waitFor(async () => (await flow.h.turnEnds(id)).length === 9, '用户停止轮结束')
+    assert.equal(binding().consecutiveTimeouts, 1)
+    assert.equal(idleGates.length, 3)
+})
+
+test('development_fake CLI 图片：本轮与新对话历史带路径，续接可复看，未交付和卸载的图片无只读权限', async t => {
+    const exchanges = []
+    let imagePath
+    let neighbor
+    const jobs = {
+        close() {},
+        end: async () => false,
+        prepare: async () => ({ args, cwd, env }) => {
+            const child = new EventEmitter()
+            child.stdin = new PassThrough()
+            child.stdout = new PassThrough()
+            const resumed = args.includes('--conversation')
+            const conversation = resumed ? args[args.indexOf('--conversation') + 1] : `conv-images-${exchanges.length}`
+            const exchange = { resumed, decisions: [] }
+            exchanges.push(exchange)
+            const emit = event => child.stdout.write(`${JSON.stringify(event)}\n`)
+            child.stdin.on('data', chunk => { exchange.prompt = JSON.parse(chunk).message.content })
+            child.stdin.on('finish', async () => {
+                try {
+                    emit({ event: 'init', conversation_id: conversation })
+                    for (const [stepIdx, path] of [imagePath, neighbor].entries()) {
+                        const response = await fetch(env.DSH_CLI_HOOK_URL, {
+                            method: 'POST',
+                            headers: { Authorization: `Bearer ${env.DSH_CLI_HOOK_TOKEN}`, 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ event: 'PreToolUse', input: {
+                                conversationId: conversation, cwd, stepIdx,
+                                toolCall: { name: 'read_file', args: JSON.stringify({ Path: path }) },
+                            } }),
+                        })
+                        exchange.decisions.push(JSON.parse((await response.json()).stdout).decision)
+                    }
+                    emit({ event: 'step_update', step_update: { conversation_id: conversation, step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: '收到。' } })
+                    emit({ event: 'result', result: { conversation_id: conversation, status: 'SUCCESS' } })
+                    child.stdout.on('end', () => child.emit('close', 0, null))
+                    child.stdout.end()
+                } catch (error) {
+                    child.emit('error', error)
+                }
+            })
+            return child
+        },
+    }
+    const flow = await setup(t, { controller: true, overrides: { jobs } })
+    const { attachments, core, llm } = flow.h.ctx
+    const adapter = llm.adapters.get('cli-agy').adapter
+    const models = await adapter.listModels('cli-agy')
+    assert.ok(models.some(model => model.id === MODEL))
+    for (const model of models) assert.deepEqual(model.inputModalities, ['text', 'image'])
+    assert.deepEqual((await adapter.resolveModel('cli-agy', MODEL)).inputModalities, ['text', 'image'])
+    const [image] = await attachments.admitPromptContent([{
+        type: 'image', mediaType: 'image/png',
+        data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWNgZGIGAAAOAAeCcsnOAAAAAElFTkSuQmCC',
+    }])
+    imagePath = await realpath(attachments.imageHostPath(image.attachment))
+    neighbor = join(dirname(imagePath), 'development_fake_neighbor')
+    await writeFile(neighbor, 'development_fake')
+    t.after(core.sessionPolicy.add(() => ({ deny: [{ kinds: ['read'], under: dirname(imagePath) }] })))
+    const id = 'cli-images'
+    const handle = await flow.session(id)
+    const turn = async (session, input) => {
+        const { events } = await flow.turn(session, input, ok())
+        assert.equal(lastTurnEnd(events).data.reason.kind, 'completed')
+        return exchanges.at(-1)
+    }
+    const hint = `[图片附件（只读，请用 read_file 读取查看内容）：${imagePath}]`
+    const first = await turn(handle, [{ type: 'text', text: '请看图' }, image])
+    assert.ok(first.prompt.includes(hint))
+    assert.deepEqual(first.decisions, ['allow', 'deny'])
+
+    const second = await turn(handle, '再看上一轮那张图')
+    assert.equal(second.resumed, true)
+    assert.equal(second.prompt.includes(hint), false)
+    assert.deepEqual(second.decisions, ['allow', 'deny'])
+
+    const binding = adapter.deps.store.binding(id)
+    await adapter.writeBinding(id, binding, { conversationId: null, lastMessageId: null, knownBoundary: null })
+    const third = await turn(handle, '换新对话再看')
+    assert.equal(third.resumed, false)
+    assert.match(third.prompt, /以下是这段对话在交给你之前的记录/)
+    assert.ok(third.prompt.includes(hint))
+    assert.deepEqual(third.decisions, ['allow', 'deny'])
+
+    const offloaded = await turn(await flow.session('cli-offloaded-image'), [{ type: 'text', text: '卸载后' }, { ...image, offloaded: true }])
+    assert.equal(offloaded.prompt.includes(hint), false)
+    assert.deepEqual(offloaded.decisions, ['deny', 'deny'])
+
+    await rm(imagePath)
+    const missing = await turn(handle, [{ type: 'text', text: '文件已经移除' }, image])
+    assert.match(missing.prompt, /图片附件读取失败：取不到可读的附件文件/)
+    assert.deepEqual(missing.decisions, ['deny', 'deny'])
+    assert.equal(flow.reports.find(entry => entry.kind === 'cli/image-unavailable')?.data.attachmentId, image.attachment.attachmentId)
+})
+
+test('CLI 知会：下一轮带入，成功后签收，后续轮不再收到', async t => {
+    const prompts = []
+    const conversation = 'conv-notice'
+    const jobs = {
+        close() {},
+        end: async () => false,
+        prepare: async () => () => {
+            const child = new EventEmitter()
+            child.stdin = new PassThrough()
+            child.stdout = new PassThrough()
+            child.stdin.on('data', chunk => prompts.push(JSON.parse(chunk).message.content))
+            child.stdin.on('finish', () => {
+                const events = [
+                    { event: 'init', conversation_id: conversation },
+                    { event: 'step_update', step_update: { conversation_id: conversation, step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: '好了' } },
+                    { event: 'result', result: { conversation_id: conversation, status: 'SUCCESS' } },
+                ]
+                child.stdout.on('end', () => child.emit('close', 0, null))
+                child.stdout.end(events.map(event => JSON.stringify(event) + '\n').join(''))
+            })
+            return child
+        },
+    }
+    const flow = await setup(t, { overrides: { jobs } })
+    const id = 'cli-notice'
+    const handle = await flow.session(id)
+    const core = flow.h.ctx.core
+    await core.sessions.setHub(id, { by: { kind: 'program', plugin: 'test' } })
+    await core.attach('hub', 'notice', 'development_fake CLI 知会正文', {
+        speaker: { kind: 'session', sessionId: 'development-fake-member' },
+    })
+    assert.deepEqual(prompts, [])
+    const first = await flow.turn(handle, '第一轮', ok())
+    assert.equal(lastTurnEnd(first.events).data.reason.kind, 'completed')
+    assert.match(prompts[0], /development_fake CLI 知会正文/)
+    await waitFor(() => !core.pending('hub', 'notice'), 'CLI 知会已签收')
+    const second = await flow.turn(handle, '第二轮', ok())
+    assert.equal(lastTurnEnd(second.events).data.reason.kind, 'completed')
+    assert.doesNotMatch(prompts[1], /development_fake CLI 知会正文/)
+    assert.match(prompts[0], /^（以下来自会话 development-fake-member，[^\n]*不是用户本人发言[^\n]*\n[^\n]*知会[^\n]*不用回[^\n]*\ndevelopment_fake CLI 知会正文$/m)
+    assert.doesNotMatch(prompts[0], /【知会·/)
+})
 
 test('交接 resume true：CLI 换完对话自动收到提示，新进程不续接旧编号且带整理后的文档', { timeout: 60_000 }, async (t) => {
     const flow = await setup(t)

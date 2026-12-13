@@ -113,6 +113,82 @@ test('进程位：maxProcesses 是 2，三个会话依次 acquire，前两个马
     await pendingC
 })
 
+test('免进程位：共享位已满且有人排队，主会话仍能放行', async () => {
+    const { capacity } = setup({ max: 1 })
+    const releaseHolder = await capacity.acquire('worker')
+    const queued = capacity.acquire('team')
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 1)
+
+    let releaseHub
+    const hub = capacity.acquire('hub', { bypassSlots: true }).then(release => { releaseHub = release })
+    await flush()
+    assert.equal(typeof releaseHub, 'function')
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 1)
+
+    releaseHub()
+    releaseHub()
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 1)
+
+    releaseHolder()
+    const releaseQueued = await queued
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 0)
+    releaseQueued()
+    assert.equal(capacity.running(), 0)
+    await hub
+})
+
+test('免进程位：主会话仍等内存、报告，并在余量恢复后放行', async () => {
+    const { capacity, state, clock, sleeper, reports } = setup({ max: 1 })
+    const releaseHolder = await capacity.acquire('worker')
+    state.free = 512
+    const hub = capacity.acquire('hub', { bypassSlots: true })
+    await flush()
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 0)
+    assert.equal(sleeper.waits.length, 1)
+    assert.equal(sleeper.waits[0].ms, 15_000)
+
+    clock.advance(10 * 60_000 - 15_000)
+    await stepOnce(sleeper)
+    assert.deepEqual(reports.map(({ kind, detail }) => [kind, detail.data]), [
+        ['cli/waiting-memory', { subject: 'hub', waitedMs: 600_000, freeMB: 512, minFreeMB: 1024 }],
+    ])
+    assert.equal(capacity.running(), 1)
+
+    state.free = 1024
+    await stepOnce(sleeper)
+    assert.equal(capacity.waiting(), 0)
+    const releaseHub = await hub
+    assert.equal(sleeper.waits.length, 0)
+    releaseHub()
+    assert.equal(capacity.running(), 1)
+    releaseHolder()
+    assert.equal(capacity.running(), 0)
+})
+
+test('免进程位：主会话等待内存时可中止，共享位计数不变', async () => {
+    const { capacity, state, sleeper } = setup({ max: 1 })
+    const releaseHolder = await capacity.acquire('worker')
+    state.free = 512
+    const controller = new AbortController()
+    const hub = capacity.acquire('hub', { signal: controller.signal, bypassSlots: true })
+    await flush()
+    assert.equal(sleeper.waits.length, 1)
+
+    const reason = new Error('主会话停止等待内存')
+    controller.abort(reason)
+    await assert.rejects(hub, error => error === reason)
+    assert.equal(sleeper.waits.length, 0)
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.waiting(), 0)
+    releaseHolder()
+    assert.equal(capacity.running(), 0)
+})
+
 test('先来后到：排着的两个会话，先排的先拿到进程位', async () => {
     const { capacity } = setup({ max: 1 })
     const releaseFirst = await capacity.acquire('s-1')
@@ -263,4 +339,262 @@ test('内存余量可以异步给；查不出来（抛错）时当作够，不�
     const again = await broken.acquire('s-broken')
     assert.equal(broken.running(), 1)
     again()
+})
+
+function deferred() {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+}
+
+function queueFixture(t, overrides = {}) {
+    const records = new Map()
+    const wakes = []
+    const reports = []
+    const clock = createClock(1_000_000)
+    const store = {
+        waiters: async () => [...records.values()],
+        putWaiter: async (id, record) => { records.set(id, record) },
+        deleteWaiter: async id => { records.delete(id) },
+    }
+    const capacity = createCapacity({
+        maxProcesses: () => 1,
+        minFreeMB: () => 100,
+        freeMB: async () => 200,
+        now: clock.now,
+        titleOf: id => `标题 ${id}`,
+        report: (kind, detail) => reports.push({ kind, ...detail }),
+        onWake: (id, { key }) => { wakes.push({ id, key }); return { status: 'woken' } },
+        pendingInput: async () => ({ inbox: true, held: false }),
+        store,
+        ...overrides,
+    })
+    t.after(() => capacity.close())
+    return { capacity, records, store, wakes, reports, clock }
+}
+
+test('统一分配：异步内存检查完成后，轮前领位和旧 acquire 共享上限', async t => {
+    const memory = deferred()
+    const { capacity } = queueFixture(t, { freeMB: () => memory.promise })
+    const first = capacity.tryReserveForTurn('first', { turn: 1 })
+    const second = capacity.tryReserveForTurn('second', { turn: 1 })
+    let releaseLegacy
+    const legacy = capacity.acquire('legacy').then(release => { releaseLegacy = release })
+    memory.resolve(200)
+    assert.deepEqual(await first, { ok: true })
+    assert.deepEqual(await second, { ok: false, reason: 'slot' })
+    assert.equal(capacity.running(), 1)
+    assert.equal(releaseLegacy, undefined)
+    const release = capacity.claimTurn('first', 1)
+    assert.equal(capacity.claimTurn('first', 1), null)
+    assert.equal(capacity.running(), 1)
+    assert.equal(capacity.snapshot().holders[0].sessionId, 'first')
+    release()
+    await legacy
+    assert.equal(capacity.running(), 1)
+    releaseLegacy()
+})
+
+test('会话卸载时取消尚未完成的轮前内存检查', async t => {
+    const memory = deferred()
+    const { capacity } = queueFixture(t, { freeMB: () => memory.promise })
+    const pending = capacity.tryReserveForTurn('session', { turn: 1 })
+    capacity.disposeSession('session')
+    memory.resolve(200)
+    await assert.rejects(pending, /aborted/)
+    assert.equal(capacity.running(), 0)
+    assert.equal(capacity.claimTurn('session', 1), null)
+})
+
+test('回箱刷盘期间释放的槽会马上重排，等 whenIdle 后只叫醒一次', async t => {
+    const saved = deferred()
+    const idle = deferred()
+    const wakes = []
+    const records = new Map()
+    const { capacity, clock } = queueFixture(t, {
+        store: {
+            waiters: () => [...records.values()],
+            async putWaiter(id, record) {
+                if (id === 'first') await saved.promise
+                records.set(id, record)
+            },
+            deleteWaiter: async id => { records.delete(id) },
+        },
+        onWake: (id, { key }) => { wakes.push({ id, key }); return { status: 'woken' } },
+    })
+    const release = await capacity.acquire('holder')
+    assert.deepEqual(await capacity.tryReserveForTurn('first', { turn: 1 }), { ok: false, reason: 'slot' })
+    release()
+    await flush()
+    const enqueued = capacity.enqueueWaiter('first', { reason: 'slot', agent: { whenIdle: () => idle.promise } })
+    await flush()
+    assert.equal(capacity.running(), 0)
+    assert.equal(wakes.length, 0)
+    saved.resolve()
+    await enqueued
+    await capacity.enqueueWaiter('second', { reason: 'slot' })
+    assert.equal(capacity.running(), 1)
+    assert.equal(wakes.length, 0)
+    assert.equal(capacity.queueOf('first').position, 1)
+    assert.equal(capacity.queueOf('first').since, clock.now())
+    idle.resolve()
+    await flush()
+    assert.equal(wakes.length, 1)
+    assert.match(wakes[0].key, /^cli-slot-wake:first:/)
+    assert.deepEqual(await capacity.tryReserveForTurn('unrelated', { turn: 1 }), { ok: false, reason: 'slot' })
+    assert.deepEqual(await capacity.tryReserveForTurn('first', { turn: 2 }), { ok: true })
+    assert.equal(records.has('first'), false)
+    assert.equal(capacity.queueOf('first'), null)
+    assert.equal(capacity.queueOf('second').position, 1)
+    capacity.releaseTurn('first', 2)
+    await flush()
+    assert.deepEqual(wakes.map(({ id }) => id), ['first', 'second'])
+})
+
+test('预约 TTL 和 held 归还槽位，保留 FIFO、since 与持久等待责任', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const wakes = []
+    const { capacity, records, clock } = queueFixture(t, {
+        onWake(id, { key }) {
+            wakes.push({ id, key })
+            return { status: id === 'held' ? 'held' : 'woken' }
+        },
+    })
+    const release = await capacity.acquire('holder')
+    await capacity.enqueueWaiter('expired', { reason: 'slot' })
+    const original = clock.now()
+    clock.advance(1)
+    await capacity.enqueueWaiter('held', { reason: 'slot' })
+    await capacity.enqueueWaiter('last', { reason: 'slot' })
+    await capacity.enqueueWaiter('expired', { reason: 'slot' })
+    release()
+    await flush()
+    assert.deepEqual(wakes.map(({ id }) => id), ['expired'])
+    t.mock.timers.tick(30_000)
+    await flush()
+    assert.deepEqual(wakes.map(({ id }) => id), ['expired', 'held', 'last'])
+    assert.equal(capacity.queueOf('expired').since, original)
+    assert.equal(capacity.queueOf('expired').position, 1)
+    assert.equal(records.get('held').reason, 'slot')
+    assert.deepEqual(await capacity.tryReserveForTurn('last', { turn: 2 }), { ok: true })
+    capacity.releaseTurn('last', 2)
+    await capacity.restoreWaiters()
+    await flush()
+    assert.equal(wakes.at(-1).id, 'expired')
+    assert.notEqual(wakes.at(-1).key, wakes[0].key)
+})
+
+test('TTL 只覆盖投递到领位，轮前领位经任意长准备仍可 claim，dispose 释放该会话其余轮位', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const idle = deferred()
+    const { capacity, wakes } = queueFixture(t, { maxProcesses: () => 2 })
+    await capacity.enqueueWaiter('session', { reason: 'slot', agent: { whenIdle: () => idle.promise } })
+    t.mock.timers.tick(45_000)
+    assert.equal(capacity.running(), 1)
+    assert.deepEqual(wakes, [])
+    idle.resolve()
+    await flush()
+    assert.deepEqual(await capacity.tryReserveForTurn('session', { turn: 2 }), { ok: true })
+    assert.deepEqual(await capacity.tryReserveForTurn('session', { turn: 3 }), { ok: true })
+    t.mock.timers.tick(60_000)
+    assert.equal(capacity.running(), 2)
+    const release = capacity.claimTurn('session', 2)
+    capacity.disposeSession('session')
+    assert.equal(capacity.claimTurn('session', 3), null)
+    assert.equal(capacity.running(), 1)
+    release()
+    assert.equal(capacity.running(), 0)
+})
+
+test('重启核对待开轮输入，空记录消警，按 since 恢复，未知状态保留持久记录', async t => {
+    const { capacity, records, reports, wakes } = queueFixture(t, {
+        pendingInput(id) {
+            if (id === 'unknown') throw new Error('读取失败')
+            return { inbox: id === 'inbox', held: id === 'held' }
+        },
+    })
+    for (const [sessionId, since] of [['inbox', 30], ['gone', 10], ['held', 20], ['unknown', 15]]) {
+        records.set(sessionId, { sessionId, since, reason: 'slot' })
+    }
+    await capacity.restoreWaiters()
+    await flush()
+    assert.deepEqual(wakes.map(({ id }) => id), ['held'])
+    assert.deepEqual(capacity.snapshot().waiters.map(({ sessionId }) => sessionId), ['held', 'inbox'])
+    assert.equal(records.has('gone'), false)
+    assert.equal(records.has('unknown'), true)
+    assert.deepEqual(reports.find(report => report.sessionId === 'gone')?.data, { subject: 'gone', resolved: true })
+})
+
+test('唤醒 unavailable 时，仅清除核对过没有真实输入的等待项', async t => {
+    const { capacity, records, reports } = queueFixture(t, {
+        pendingInput: async id => ({ inbox: id === 'pending', held: false }),
+        onWake: async () => ({ status: 'unavailable' }),
+    })
+    await capacity.enqueueWaiter('pending', { reason: 'slot' })
+    await capacity.enqueueWaiter('gone', { reason: 'slot' })
+    await flush()
+    assert.equal(capacity.running(), 0)
+    assert.equal(records.has('pending'), true)
+    assert.equal(records.has('gone'), false)
+    assert.equal(capacity.queueOf('pending').position, 1)
+    assert.deepEqual(reports.find(report => report.sessionId === 'gone')?.data, { subject: 'gone', resolved: true })
+})
+
+test('主会话的内存等待在共享槽满时也能恢复和领位', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let free = 200
+    const { capacity, wakes } = queueFixture(t, {
+        freeMB: () => free,
+        bypassSlotsOf: id => id === 'hub',
+    })
+    const release = await capacity.acquire('holder')
+    free = 10
+    assert.deepEqual(await capacity.tryReserveForTurn('hub', { turn: 1, bypassSlots: true }), { ok: false, reason: 'memory' })
+    await capacity.enqueueWaiter('hub', { reason: 'memory' })
+    await flush()
+    assert.deepEqual(wakes, [])
+    free = 200
+    t.mock.timers.tick(15_000)
+    await flush()
+    assert.equal(wakes.at(-1).id, 'hub')
+    assert.equal(capacity.running(), 1)
+    assert.deepEqual(await capacity.tryReserveForTurn('hub', { turn: 2, bypassSlots: true }), { ok: true })
+    capacity.claimTurn('hub', 2)()
+    assert.equal(capacity.running(), 1)
+    release()
+})
+
+test('等位满 30 分钟发占位和排队名单，去重、刷新，领位时消警', async t => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const { capacity, clock, reports } = queueFixture(t)
+    const release = await capacity.acquire('holder')
+    await capacity.enqueueWaiter('first', { reason: 'slot' })
+    clock.advance(29 * 60_000)
+    t.mock.timers.tick(60_000)
+    assert.deepEqual(reports, [])
+    clock.advance(60_000)
+    t.mock.timers.tick(60_000)
+    assert.equal(reports[0].kind, 'cli/waiting-slot')
+    assert.match(reports[0].text, /占位：标题 holder（holder） 30 分钟。排队：标题 first（first） 30 分钟/)
+    assert.deepEqual(reports[0].data, {
+        subject: 'first',
+        persistent: true,
+        waitedMs: 30 * 60_000,
+        position: 1,
+        maxProcesses: 1,
+        holders: capacity.snapshot().holders,
+        waiters: capacity.snapshot().waiters,
+    })
+    t.mock.timers.tick(60_000)
+    assert.equal(reports.length, 1)
+    await capacity.enqueueWaiter('second', { reason: 'slot' })
+    t.mock.timers.tick(60_000)
+    assert.equal(reports.length, 2)
+    assert.match(reports[1].text, /标题 second/)
+    clock.advance(60 * 60_000)
+    t.mock.timers.tick(60_000)
+    assert.equal(reports.filter(report => report.sessionId === 'first').length, 3)
+    release()
+    await capacity.tryReserveForTurn('first', { turn: 2 })
+    assert.deepEqual(reports.at(-1).data, { subject: 'first', resolved: true })
 })

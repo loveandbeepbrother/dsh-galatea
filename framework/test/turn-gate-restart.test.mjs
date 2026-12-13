@@ -150,7 +150,7 @@ test('G06-22：拒绝、叫醒、再拒绝，真实 Host 重启后使用最后�
         if (message.source?.kind === 'turn-gate') keys.push(message.source.deliveryKey)
     }))
     assert.equal((await bounded(h.ctx.core.deliver(id, { key: 'restart-real', text: 'development_fake 跨重启输入',
-        source: { kind: 'note' }, speaker: BY }), '交入真实输入')).status, 'delivered')
+        source: { kind: 'note' }, speaker: BY, wake: 'steer' }), '交入真实输入')).status, 'delivered')
     await until(async () => (await bounded(h.turnEnds(id), '读首次拒绝')).length === 1, '首次拒绝结束')
     await bounded(agent.whenIdle(), '首次拒绝后空闲')
     const blocked1 = h.ctx.core.turnGate.waiting('team')[0].blockedTurn

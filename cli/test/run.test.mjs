@@ -8,9 +8,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 
 import { startRun } from '../run.js'
 
@@ -105,6 +107,58 @@ test('超过时限：到时限就 stop(timeout)，进程结束', { timeout: 20_0
     const result = await run.done
     assert.equal(result.stoppedBy, 'timeout')
     assert.equal(result.spawnError, undefined)
+})
+
+function idleRun(t, options = {}) {
+    let now = 0
+    const child = new EventEmitter()
+    child.stdout = new PassThrough()
+    child.kill = () => child.emit('close', null, null)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const run = startRun({ spawn: () => child, now: () => now, idleTimeoutMs: 200, ...options })
+    return {
+        run,
+        stdout: child.stdout,
+        async advance(ms) {
+            now += ms
+            t.mock.timers.tick(ms)
+            await Promise.resolve()
+        },
+    }
+}
+
+for (const progress of ['stdout', 'touch', 'probeProgress']) {
+    test(`无进展计时：${progress} 推迟判定，之后静默仍会超时`, async t => {
+        let mtime = 0
+        const { run, stdout, advance } = idleRun(t, { probeProgress: async () => mtime })
+        const outcomes = []
+        run.done.then(outcome => outcomes.push(outcome))
+        await advance(150)
+        if (progress === 'stdout') stdout.write('尚无换行的数据')
+        if (progress === 'touch') run.touch()
+        if (progress === 'probeProgress') mtime = 150
+        await advance(100)
+        assert.equal(outcomes.length, 0)
+        await advance(150)
+        assert.equal((await run.done).stoppedBy, 'idle-timeout')
+    })
+}
+
+test('无进展计时：探测文件失败时按静默超时，挂起的探测不挡墙钟', async t => {
+    await t.test('探测抛错', async t => {
+        const { run, advance } = idleRun(t, { probeProgress: async () => { throw new Error('development_fake') } })
+        await advance(200)
+        assert.equal((await run.done).stoppedBy, 'idle-timeout')
+    })
+    await t.test('探测尚未返回', async t => {
+        let resolveProbe
+        const probe = new Promise(resolve => { resolveProbe = resolve })
+        const { run, advance } = idleRun(t, { timeoutMs: 300, probeProgress: () => probe })
+        await advance(200)
+        await advance(100)
+        assert.equal((await run.done).stoppedBy, 'timeout')
+        resolveProbe(300)
+    })
 })
 
 test('用户中止：signal 中止以后 stoppedBy 是 abort', { timeout: 20_000 }, async () => {

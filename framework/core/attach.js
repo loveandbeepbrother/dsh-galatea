@@ -27,9 +27,9 @@ import { describeError } from '../executor/errors.js'
 import { createHash } from 'node:crypto'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
-import { ATTACHMENT_MESSAGE_SOURCE } from './classify.js'
+import { annotationText, ATTACHMENT_MESSAGE_SOURCE } from './classify.js'
 import { modelRan } from './outcome.js'
-import { messageText } from './provenance.js'
+import { messageText, validSpeaker } from './provenance.js'
 
 export const turnsDomainSpec = defineDomain({
     name: 'mind_framework_core_turns',
@@ -37,10 +37,19 @@ export const turnsDomainSpec = defineDomain({
     layout: 'per-record',
     tables: {
         attachments: {
-            valueSchema: z.object({ sessionId: z.string(), key: z.string(), text: z.string(), at: z.number() }).strict(),
+            valueSchema: z.object({
+                sessionId: z.string(), key: z.string(), text: z.string(), at: z.number(),
+                speaker: z.custom(validSpeaker).optional(),
+            }).strict(),
         },
         failures: {
             valueSchema: z.object({ sessionId: z.string(), turn: z.number(), code: z.string(), at: z.number() }).strict(),
+        },
+        routes: {
+            valueSchema: z.object({ sessionId: z.string(), turn: z.number(), trigger: z.string().nullable(), route: z.record(z.string(), z.unknown()), at: z.number() }).strict(),
+        },
+        handoffs: {
+            valueSchema: z.object({ sessionId: z.string(), document: z.string(), compactionId: z.string(), at: z.number() }).strict(),
         },
     },
 })
@@ -50,9 +59,15 @@ const FAILED_REASONS = new Set(['error', 'blocked', 'interrupted'])
 const SUMMARY_LENGTH = 100
 
 /** 存储域的键只能用字母、数字、`_`、`-`：会话编号加提醒键（或轮次）取 sha256，原值记在记录里。 */
-const recordId = (...parts) => createHash('sha256').update(parts.map(String).join('\u0000')).digest('hex')
+export const recordId = (...parts) => createHash('sha256').update(parts.map(String).join('\u0000')).digest('hex')
 const attachmentId = (sessionId, key) => recordId('attachment', sessionId, key)
 const failureId = (sessionId, turn) => recordId('failure', sessionId, turn)
+
+function formatNotice(text, speaker) {
+    const source = { kind: ATTACHMENT_MESSAGE_SOURCE, form: 'notice', intent: 'context', speaker }
+    const annotation = annotationText(source)
+    return { text: `${annotation}\n（这是知会，不用回复。）\n${text}`, source: { ...source, annotation } }
+}
 
 /** 一轮结束的错误码。 */
 /** 一轮结束的错误说明（截到 200 字）；没有为空串。 */
@@ -95,7 +110,7 @@ export function failureNotice(turn, code, inputs, why = '') {
  * @param deps.now - 取当前时间（测试用）。
  * @param deps.timezone - 输入时间按哪个时区写（核心的 `timezone`）。
  */
-export function createAttachments(domain, { readEvents, resolve, report, gatedFailure = async () => false, now = Date.now, timezone }) {
+export function createAttachments(domain, { readEvents, resolve, report, hub = () => null, duty = () => null, dutyEnabled = () => true, gatedFailure = async () => false, now = Date.now, timezone }) {
     if (typeof resolve !== 'function') throw new TypeError('resolve 必须是消息出处解析函数')
     const attachments = () => domain.table('attachments')
     const failures = () => domain.table('failures')
@@ -162,13 +177,13 @@ export function createAttachments(domain, { readEvents, resolve, report, gatedFa
         return currentOf(id)?.version ?? 0
     }
 
-    function attach(sessionId, key, text, { onTaken } = {}) {
+    function attach(sessionId, key, text, { onTaken, speaker } = {}) {
         if (typeof key !== 'string' || key === '') throw new TypeError('attach 需要 key')
         if (typeof text !== 'string' || text.trim() === '') throw new TypeError('attach 需要 text')
         const id = attachmentId(String(sessionId), key)
         // 重新附上就是新正文：之前现算的作废；换了一版，执行方之前取走的旧版不算交到新的。
         refreshed.delete(id)
-        const item = { sessionId: String(sessionId), key, text, at: now() }
+        const item = { sessionId: String(sessionId), key, text, at: now(), ...speaker === undefined ? {} : { speaker } }
         return write(id, item, () => attachments().put(id, item), typeof onTaken === 'function' ? onTaken : undefined)
     }
 
@@ -225,47 +240,63 @@ export function createAttachments(domain, { readEvents, resolve, report, gatedFa
         return change !== undefined ? change.item !== null : attachments().get(id) !== undefined
     }
 
-    /** 这个会话还没交到的提醒，按附上的先后；delivering 时记下本轮实际取走的版本。 */
-    function list(sessionId, { delivering = false } = {}) {
-        const id = String(sessionId)
-        const current = new Map([...attachments().entries()].filter(([, item]) => item.sessionId === id))
+    /** 这个会话还没交到的提醒，按附上的先后。 */
+    function listRecords(id) {
+        const isHub = id === hub()
+        const dutyId = duty()
+        const matches = item => item.sessionId === id || (isHub && item.sessionId === 'hub')
+            || (item.sessionId === 'duty' && (!dutyEnabled() ? isHub : dutyId !== null && id === dutyId))
+        const current = new Map([...attachments().entries()].filter(([, item]) => matches(item)))
         for (const [recordId, change] of unsettled) {
             if (change.item === null) current.delete(recordId)
-            else if (change.item.sessionId === id) current.set(recordId, change.item)
+            else if (matches(change.item)) current.set(recordId, change.item)
         }
         const textOf = (recordId, text) => {
             const done = refreshed.get(recordId)
             return done?.version === versionOf(recordId) && done.text !== undefined ? done.text : text
         }
-        const items = [...current.entries()].sort(([, a], [, b]) => a.at - b.at)
-            .map(([recordId, { key, text, at }]) => ({ key, text: textOf(recordId, text), at }))
+        return [...current.entries()].sort(([, a], [, b]) => a.at - b.at)
+            .map(([recordId, { key, text, at, speaker }]) => ({
+                recordId, key, text: textOf(recordId, text), at, ...speaker === undefined ? {} : { speaker },
+            }))
+    }
+
+    /** delivering 时记下本轮实际取走的版本，并在知会正文前加来源标注。 */
+    function list(sessionId, { delivering = false } = {}) {
+        const id = String(sessionId)
         const open = delivering ? delivered.get(id) : undefined
-        if (open !== undefined) {
-            for (const item of items) {
-                const recordId = attachmentId(id, item.key)
+        return listRecords(id).map(({ recordId, ...item }) => {
+            if (open !== undefined) {
                 const version = currentOf(recordId)
                 if (version !== undefined) open.taken.set(version, recordId)
             }
-        }
-        return items
+            return delivering && item.speaker !== undefined ? { ...item, text: formatNotice(item.text, item.speaker).text } : item
+        })
     }
 
-    /** 原生准入后，把这一轮还没交出的版本一起追加成功，再记入本轮账本。 */
+    /** 原生准入后按顺序追加：相邻的普通提醒合在一起，知会按各自的发送方单独写，再记入本轮账本。 */
     function deliverNative(sessionId, turn, append) {
         const id = String(sessionId)
         const open = delivered.get(id)
         if (open?.turn !== turn) return
         const batch = new Map()
-        const texts = []
-        for (const item of list(id)) {
-            const recordId = attachmentId(id, item.key)
+        let texts = []
+        for (const { recordId, text, speaker } of listRecords(id)) {
             const version = currentOf(recordId)
             if (open.taken.has(version)) continue
             batch.set(version, recordId)
-            texts.push(item.text)
+            if (speaker === undefined) {
+                texts.push(text)
+                continue
+            }
+            if (texts.length > 0) {
+                append(texts)
+                texts = []
+            }
+            const notice = formatNotice(text, speaker)
+            append([notice.text], notice.source)
         }
-        if (texts.length === 0) return
-        append(texts)
+        if (texts.length > 0) append(texts)
         for (const [version, recordId] of batch) open.taken.set(version, recordId)
     }
 
@@ -315,11 +346,11 @@ export function createAttachments(domain, { readEvents, resolve, report, gatedFa
     async function refresh(sessionId, { timeoutMs = 5000, minIntervalMs = 30_000 } = {}) {
         const id = String(sessionId)
         // 正文和版本在同一刻取下：等前面几条现算的时候，后面的可能又被附上、撤掉，取下的正文就不是那时的版本了。
-        const items = list(id).map(item => ({ item, version: versionOf(attachmentId(id, item.key)) }))
+        const items = listRecords(id).map(item => ({ item, version: versionOf(item.recordId) }))
         for (const { item, version } of items) {
             const prefix = prefixOf(item.key)
             if (prefix === null) continue
-            const recordId = attachmentId(id, item.key)
+            const { recordId } = item
             if (versionOf(recordId) !== version) continue
             const last = refreshed.get(recordId)?.version === version ? refreshed.get(recordId) : undefined
             if (now() - (last?.at ?? -Infinity) < minIntervalMs) continue

@@ -15,7 +15,7 @@
  *     后台轮来源是 `surface: { source }`，其余写 `true`；没有的能力就不写。钩子缺哪个时机按 `hooks.<时机>` 报。
  *     `detail(sessionId)` 只交补充的字段 `{ since, resetsAt, window, outageId, windows }`（`windows`：`{ <窗口>: { utilization, resetsAt } }`，
  *     `utilization` 是 0–1 的占比）；状态只从 `state` 一处来，两边不会说法不一致。
- *     会话的活动是 `activity(sessionId)` → `{ background, lastOutputAt, busy? }`（`busy`：进程正在跑一轮，包括执行方自己开的）（会话里还在跑的后台任务数、进程最后一次输出的时间），
+ *     会话的活动是 `activity(sessionId)` → `{ background, backgroundJobs?, lastOutputAt, busy? }`（还在跑的后台任务数和明细、进程最后一次输出的时间、是否正在跑一轮），
  *     Watchdog 看"项目任务多久没活动"时用；没有这项能力的执行方，只能看日志的时间。
  * - 原生由核心自己登记；它的换新对话、用量、主动压缩、兜底压缩线由上下文模块的压缩引擎提供（`provideNative`），
  *   没装那个引擎时，换新对话写明做不了、用量为 `null`、没有主动压缩；启动完成时还是这样就报一次 `core/native-engine-missing`
@@ -31,7 +31,7 @@ import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import { HOOK_EVENTS } from './hooks.js'
 
-/** 各执行方上次报过缺哪些可选能力（按执行方编号）。 */
+/** 执行方登记与会话选择各自报告过的能力缺失。 */
 export const executorsDomainSpec = defineDomain({
     name: 'mind_framework_core_executors',
     version: 1,
@@ -39,6 +39,9 @@ export const executorsDomainSpec = defineDomain({
     tables: {
         capabilities: {
             valueSchema: z.object({ missing: z.array(z.string()), at: z.number() }).strict(),
+        },
+        session_capabilities: {
+            valueSchema: z.object({ executor: z.string(), missing: z.array(z.string()), at: z.number() }).strict(),
         },
     },
 })
@@ -67,6 +70,21 @@ function surfaceSource(value) {
     return source === '' ? null : source
 }
 
+/** 校验明细的来源、类型和摘要，并规整可空字段。 */
+function normalizeBackgroundJobs(jobs) {
+    return jobs.flatMap(job => {
+        if (typeof job?.source !== 'string' || job.source.trim() === ''
+            || typeof job.kind !== 'string' || job.kind.trim() === '' || typeof job.summary !== 'string') return []
+        return [{
+            id: typeof job.id === 'string' && job.id.trim() !== '' ? job.id : null,
+            source: job.source,
+            kind: job.kind,
+            summary: job.summary.replace(/\s+/g, ' ').trim().slice(0, 200),
+            startedAt: Number.isFinite(job.startedAt) ? job.startedAt : null,
+        }]
+    })
+}
+
 /** 可选能力里值的样子：函数，或带某些方法的对象；其余写 `true`。 */
 const OPTIONAL_SHAPES = Object.freeze({
     compact: value => typeof value === 'function',
@@ -77,6 +95,10 @@ const OPTIONAL_SHAPES = Object.freeze({
         && (value.handedOver === undefined || typeof value.handedOver === 'function'),
     surface: value => surfaceSource(value) !== null,
     activity: value => typeof value === 'function',
+    queueState: value => typeof value === 'function',
+    slotGate: value => typeof value?.acquire === 'function' && typeof value?.enqueue === 'function'
+        && (value.releaseTurn === undefined || typeof value.releaseTurn === 'function'),
+    steer: value => value === true || typeof value === 'function',
     steerSeen: value => typeof value === 'function',
     boundary: value => typeof value?.landed === 'function',
     handoffTurn: value => typeof value === 'function',
@@ -99,15 +121,21 @@ export const OPTIONAL = Object.freeze({
     'hooks.turnEnd': '回复前核对、说了没做不生效',
     'hooks.turnSettled': '回复前核对、说了没做的记录记不下',
     surface: '不支持后台自己开的一轮',
+    skills: '不加载用户级外部 skill 目录',
     skillFilter: '交全部 skill',
     imageAccounting: '不做图片累计提醒',
     activity: '看不出会话里有没有后台任务在跑、进程最后一次输出在什么时候，只能看日志的时间',
+    queueState: '会话没有执行方进程排队状态',
+    slotGate: '开轮前不检查执行方进程容量',
     boundary: 'DSH 记录里落下边界以后执行方不知道，下一轮按从头交接处理',
     handoffTurn: '切到别的执行方、历史放不下时不能先写交接，只能用最近的记录裁剪着交过去',
     finalDisplay: '桌面上的最终答案显示模型的原文（比如 [照发]），不按定稿另显示一段；手机、经历库、交接照定稿',
     resourceGuard: '按会话查询资源保险时无法确认满足哪些需求，由需求方逐项报告降级',
     processDeny: '路径禁止规则继续由核心检查工具目标路径',
 })
+
+const UNCHECKED_OPTIONAL = new Set(['queueState', 'slotGate'])
+const SESSION_CAPABILITIES = Object.freeze(['skills', 'steer', 'compact', 'surface', 'imageAccounting', 'resendAfterCompaction'])
 
 /**
  * @param deps.selectionOf - 读会话持久的模型选择（异步；读不出来时为 `undefined`）。
@@ -180,7 +208,7 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
             .filter(([name, value]) => name !== 'hooks' && value !== false && value !== undefined && (OPTIONAL_SHAPES[name] ?? (v => v === true))(value) !== true)
             .map(([name]) => name)
         if (malformed.length > 0) {
-            throw new TypeError(`执行方 ${id} 的可选能力写得不对：${malformed.join('、')}（compact、activity、handoffTurn、resourceGuard、steerSeen 是函数，fallbackThreshold 要有 set，quotaGate 要有 state、handedOver 要么没有要么是函数，boundary 要有 landed，surface 要 { source }，其余写 true）`)
+            throw new TypeError(`执行方 ${id} 的可选能力写得不对：${malformed.join('、')}（compact、activity、queueState、handoffTurn、resourceGuard、steerSeen 是函数，steer 写 true 或函数，fallbackThreshold 要有 set，quotaGate 要有 state、handedOver 可选，slotGate 要有 acquire 和 enqueue、releaseTurn 可选，boundary 要有 landed，surface 要 { source }，其余写 true）`)
         }
         // 钩子声明的是它会调的时机：`HOOK_EVENTS` 的子集，每一项写一次。
         const hookEvents = optional.hooks === undefined || optional.hooks === false ? [] : optional.hooks
@@ -208,6 +236,7 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         // 原生的可选能力由上下文模块随后补上，登记这一刻缺的不算数。
         if (!isNative) {
             const missingNow = Object.keys(OPTIONAL).filter((name) => {
+                if (UNCHECKED_OPTIONAL.has(name)) return false
                 if (!name.startsWith('hooks.')) return optional[name] === undefined || optional[name] === false
                 return !hookEvents.includes(name.slice('hooks.'.length))
             })
@@ -225,9 +254,9 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         }
     }
 
-    /** 这个会话归哪个执行方；模型选择读不出来时为 `undefined`，并报一条。 */
-    async function executorOf(sessionId) {
-        return readExecutor(String(sessionId), report)
+    /** 这个会话归哪个执行方；模型选择读不出来时为 `undefined`，默认报一条（`quiet: true` 时静默）。 */
+    async function executorOf(sessionId, { quiet = false } = {}) {
+        return readExecutor(String(sessionId), quiet ? () => {} : report)
     }
 
     /** 归属只读一次，资源查询可接管诊断提交；归属算法与普通查询相同。 */
@@ -308,6 +337,62 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
 
     function registeredOf(executorId) {
         return registered.find(item => item.id === executorId) ?? (native?.id === executorId ? native : undefined)
+    }
+
+    /** 查询特定消息的插话状态。给出运行轮执行方时，始终按该登记查询。 */
+    async function steerState(sessionId, { messageId, executorId } = {}) {
+        const id = String(sessionId)
+        const executor = executorId === undefined ? await executorOf(id) : registeredOf(executorId)
+        const steer = executor?.optional.steer
+        if (steer === true) return 'ready'
+        if (typeof steer !== 'function') return 'unsupported'
+        try {
+            return await steer(id, { messageId, executorId })
+        } catch {
+            return 'unsupported'
+        }
+    }
+
+    const sessionChecks = new Map()
+    function selectionApplied(sessionId, next, previous) {
+        if (next === undefined || domain === undefined || disposed) return
+        // 派发事件时记录能力。排队期间可有后续选择，原生压缩引擎也可能装卸。
+        const available = new Set(SESSION_CAPABILITIES.filter(name => hasCapability(next, name)))
+        const previouslyAvailable = SESSION_CAPABILITIES.filter(name => hasCapability(previous, name))
+        const pending = (sessionChecks.get(sessionId) ?? Promise.resolve())
+            .then(() => checkSessionCapabilities(sessionId, next.id, available, previous?.id, previouslyAvailable))
+            .catch(error => report('core/internal', { sessionId, text: `核对会话执行方的缺失能力出错（${describeError(error)}）` }))
+        sessionChecks.set(sessionId, pending)
+        void pending.finally(() => {
+            if (sessionChecks.get(sessionId) === pending) sessionChecks.delete(sessionId)
+        })
+    }
+
+    async function checkSessionCapabilities(sessionId, executor, available, previousId, previouslyAvailable) {
+        const table = domain.table('session_capabilities')
+        const before = await table.get(sessionId)
+        const from = before?.executor ?? previousId
+        const previous = from === previousId
+            ? previouslyAvailable
+            : SESSION_CAPABILITIES.filter(name => hasFor(from, name))
+        const known = new Set(before?.missing)
+        const added = from === executor ? [] : previous.filter(name => !available.has(name) && !known.has(name))
+        const recovered = SESSION_CAPABILITIES.filter(name => known.has(name) && available.has(name))
+        if (before?.executor === executor && added.length === 0 && recovered.length === 0) return
+        const missing = SESSION_CAPABILITIES.filter(name => !available.has(name) && (known.has(name) || added.includes(name)))
+        await table.put(sessionId, { executor, missing, at: now() })
+        for (const capability of added) {
+            report('core/executor-capability-missing', {
+                sessionId, text: `会话 ${sessionId} 从 ${from} 切到 ${executor}，缺少"${capability}"，所以${OPTIONAL[capability]}`,
+                data: { subject: `session:${sessionId}/${capability}`, sessionId, from, to: executor, capability, persistent: true },
+            })
+        }
+        for (const capability of recovered) {
+            report('core/executor-capability-missing', {
+                sessionId, text: `会话 ${sessionId} 的执行方 ${executor} 恢复了"${capability}"`,
+                data: { subject: `session:${sessionId}/${capability}`, sessionId, from, to: executor, capability, resolved: true },
+            })
+        }
     }
 
     const RESOURCE_FIELDS = Object.freeze(['processTreeMemoryLimit', 'sessionMemoryLimit', 'sessionEnv'])
@@ -409,11 +494,11 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
     /**
      * 额度现状加上补充的字段（出口说额度用完、用量提醒时用）：`state` 取 `quotaState`，其余取闸门的 `detail`；
      * `cause`、`reason` 说明这次停用是额度用完（`'usage'`）还是账号用不了（`'account'`，`reason` 是执行方认的错误码），
-     * 没停用时都是 null。没有 `detail`、或读不出时，补充的字段都是 null。只交这几个字段，执行方多给的不往外传。
+     * 没停用时都是 null。`label` 是执行方给通知用的名称。没有 `detail`、或读不出时，补充的字段都是 null。
      */
     async function quotaDetail(sessionId) {
         const state = await quotaState(sessionId)
-        const empty = { since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null }
+        const empty = { since: null, resetsAt: null, window: null, outageId: null, windows: null, cause: null, reason: null, label: null }
         const gate = (await executorOf(sessionId))?.optional.quotaGate
         if (typeof gate?.detail !== 'function') return { state, ...empty }
         let detail
@@ -424,14 +509,17 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
             return { state, ...empty }
         }
         const pick = key => (detail?.[key] === undefined ? null : detail[key])
+        const label = detail?.label
         return {
             state, since: pick('since'), resetsAt: pick('resetsAt'), window: pick('window'), outageId: pick('outageId'),
             windows: pick('windows'), cause: pick('cause'), reason: pick('reason'),
+            label: typeof label === 'string' ? label.trim() || null : null,
         }
     }
 
     /**
-     * 会话的活动（执行方的可选能力 `activity`）：`{ background, lastOutputAt, busy? }`，`background` 是还在跑的后台任务数，
+     * 会话的活动（执行方的可选能力 `activity`）：`{ background, backgroundJobs?, lastOutputAt, busy? }`，
+     * `background` 是还在跑的后台任务数；旧版执行方只提供正计数时省略 `backgroundJobs`。
      * `lastOutputAt` 是进程最后一次输出的时间（没有为 null）。`busy` 是进程是否正在跑一轮，由执行方提供布尔值时返回。
      * 执行方没有这项能力、认不出执行方、或读不出时为 null。
      */
@@ -449,7 +537,22 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         const background = Number.isInteger(value.background) && value.background > 0 ? value.background : 0
         const lastOutputAt = Number.isFinite(value.lastOutputAt) ? value.lastOutputAt : null
         const busy = value.busy
-        return { background, lastOutputAt, ...(typeof busy === 'boolean' ? { busy } : {}) }
+        const result = { background, lastOutputAt }
+        if (typeof busy === 'boolean') result.busy = busy
+        if (Array.isArray(value.backgroundJobs)) result.backgroundJobs = normalizeBackgroundJobs(value.backgroundJobs)
+        else if (background === 0) result.backgroundJobs = []
+        return result
+    }
+
+    /** 读取执行方当前的进程排队状态。 */
+    async function queueState(sessionId) {
+        try {
+            const id = String(sessionId)
+            const optional = (await executorOf(id))?.optional
+            return typeof optional?.queueState === 'function' ? await optional.queueState(id) ?? null : null
+        } catch {
+            return null
+        }
     }
 
     /**
@@ -497,5 +600,5 @@ export function createExecutors({ selectionOf, report, domain, now = Date.now })
         return [...registered, ...native === undefined ? [] : [native]].map(({ id, optional }) => ({ id, optional: Object.keys(optional).filter(name => optional[name] !== false) }))
     }
 
-    return Object.freeze({ register, executorOf, executorFor, has, hasFor, resourceGuardOf, surfaceSourceOf, quotaState, quotaDetail, activity, gatedFailure, provideNative, checkNative, list, dispose })
+    return Object.freeze({ register, executorOf, executorFor, has, hasCapability, hasFor, steerState, selectionApplied, resourceGuardOf, surfaceSourceOf, quotaState, quotaDetail, activity, queueState, gatedFailure, provideNative, checkNative, list, dispose })
 }
